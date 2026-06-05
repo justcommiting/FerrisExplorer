@@ -1,0 +1,1000 @@
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use crate::core::{LocalFileProvider, FileProvider, VNode};
+use crate::search::QueryCompiler;
+use crate::analyzer::{StorageAnalyzer, TreemapNode};
+use crate::db::DbManager;
+
+static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub current_dir: PathBuf,
+    pub items: Vec<VNode>,
+    pub selected_node: Option<VNode>,
+    pub search_query: String,
+    pub analyzing: bool,
+    pub analyzer_result: Option<TreemapNode>,
+    pub analyzer_target: Option<PathBuf>,
+    
+    // System Search State
+    pub system_search_active: bool,
+    pub system_search_query: String,
+    pub system_search_results: Vec<VNode>,
+    pub system_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Tab {
+    pub fn refresh(&mut self, provider: &LocalFileProvider) {
+        if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&self.current_dir)) {
+            self.items = nodes;
+        } else {
+            self.items = Vec::new();
+        }
+        self.selected_node = None;
+        self.analyzer_result = None;
+        self.analyzing = false;
+        
+        // Clear search states on folder change
+        self.system_search_active = false;
+        self.system_search_results.clear();
+        if let Some(cancel) = &self.system_search_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.system_search_cancel = None;
+    }
+}
+
+pub enum ViewportMessage {
+    Remerge(Tab),
+    UpdateTab(egui::ViewportId, Tab),
+    Close(egui::ViewportId),
+}
+
+pub struct FerrisExplorerApp {
+    tabs: Vec<Tab>,
+    active_tab_idx: usize,
+    provider: LocalFileProvider,
+    detached_tabs: Vec<(egui::ViewportId, Tab)>,
+    
+    // Communication channels
+    tx: std::sync::mpsc::Sender<ViewportMessage>,
+    rx: std::sync::mpsc::Receiver<ViewportMessage>,
+    search_tx: std::sync::mpsc::Sender<(String, Vec<VNode>)>,
+    search_rx: std::sync::mpsc::Receiver<(String, Vec<VNode>)>,
+
+    // Disk Indexer State
+    indexing_status: String,
+    indexing_in_progress: bool,
+    indexing_cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    progress_rx: Option<std::sync::mpsc::Receiver<usize>>,
+    done_rx: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    disk_index_active: bool,
+
+    // Compressed Format / In-Memory Cache States
+    use_compressed_format: bool,
+    compressed_index_cache: Option<Vec<VNode>>,
+    loading_cache_in_progress: bool,
+    loading_cache_done_rx: Option<std::sync::mpsc::Receiver<Result<Vec<VNode>, String>>>,
+    search_needs_update: bool,
+}
+
+impl FerrisExplorerApp {
+    fn get_indexing_status(use_compressed_format: bool) -> String {
+        let home = crate::sys::get_home_dir();
+        let path = if use_compressed_format {
+            home.join(".ferris_explorer_index.json.gz")
+        } else {
+            home.join(".ferris_explorer_index.db")
+        };
+
+        if path.exists() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                format!("Ready ({} KB)", meta.len() / 1024)
+            } else {
+                "Ready".to_string()
+            }
+        } else {
+            "Not Indexed".to_string()
+        }
+    }
+
+    pub fn new() -> Self {
+        let current_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"));
+        
+        let provider = LocalFileProvider;
+        let mut first_tab = Tab {
+            current_dir: current_dir.clone(),
+            items: Vec::new(),
+            selected_node: None,
+            search_query: String::new(),
+            analyzing: false,
+            analyzer_result: None,
+            analyzer_target: None,
+            system_search_active: false,
+            system_search_query: String::new(),
+            system_search_results: Vec::new(),
+            system_search_cancel: None,
+        };
+
+        first_tab.refresh(&provider);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (search_tx, search_rx) = std::sync::mpsc::channel();
+
+        let mut app = Self {
+            tabs: vec![first_tab],
+            active_tab_idx: 0,
+            provider,
+            detached_tabs: Vec::new(),
+            tx,
+            rx,
+            search_tx,
+            search_rx,
+            indexing_status: String::new(),
+            indexing_in_progress: false,
+            indexing_cancel_flag: None,
+            progress_rx: None,
+            done_rx: None,
+            disk_index_active: false,
+            use_compressed_format: true,
+            compressed_index_cache: None,
+            loading_cache_in_progress: false,
+            loading_cache_done_rx: None,
+            search_needs_update: false,
+        };
+        app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
+        app
+    }
+
+
+    pub fn format_size(bytes: u64) -> String {
+        if bytes == 0 {
+            return "0 B".to_string();
+        }
+        let units = ["B", "KB", "MB", "GB", "TB"];
+        let mut size = bytes as f64;
+        let mut idx = 0;
+        while size >= 1024.0 && idx < units.len() - 1 {
+            size /= 1024.0;
+            idx += 1;
+        }
+        format!("{:.2} {}", size, units[idx])
+    }
+
+    fn launch_file(path: &Path) {
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(path).spawn();
+        
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd")
+            .args(&["/C", "start", &path.to_string_lossy()])
+            .spawn();
+
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+impl eframe::App for FerrisExplorerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Handle incoming tab updates/merges from detached viewports
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                ViewportMessage::Remerge(mut tab) => {
+                    tab.refresh(&LocalFileProvider);
+                    self.tabs.push(tab);
+                    self.active_tab_idx = self.tabs.len() - 1;
+                }
+                ViewportMessage::UpdateTab(vp_id, updated_tab) => {
+                    if let Some(pos) = self.detached_tabs.iter().position(|(id, _)| *id == vp_id) {
+                        self.detached_tabs[pos].1 = updated_tab;
+                    }
+                }
+                ViewportMessage::Close(vp_id) => {
+                    self.detached_tabs.retain(|(id, _)| *id != vp_id);
+                }
+            }
+        }
+
+        // Handle incoming system search progressive streams
+        while let Ok((query_id, results)) = self.search_rx.try_recv() {
+            let active_tab = &mut self.tabs[self.active_tab_idx];
+            if active_tab.system_search_query == query_id {
+                active_tab.system_search_results = results;
+            }
+        }
+
+        // Handle completion of compressed index cache loading
+        if let Some(rx) = &self.loading_cache_done_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.loading_cache_in_progress = false;
+                self.loading_cache_done_rx = None;
+                match res {
+                    Ok(nodes) => {
+                        self.compressed_index_cache = Some(nodes);
+                        let active_tab = &mut self.tabs[self.active_tab_idx];
+                        if !active_tab.search_query.is_empty() {
+                            let query = active_tab.search_query.clone();
+                            if let Some(cached_nodes) = &self.compressed_index_cache {
+                                let mut results = Vec::new();
+                                for node in cached_nodes {
+                                    if QueryCompiler::fuzzy_match(&node.name, &query) {
+                                        results.push(node.clone());
+                                        if results.len() >= 200 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                active_tab.system_search_results = results;
+                                active_tab.system_search_query = query;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.indexing_status = format!("Load Error: {}", err);
+                    }
+                }
+            }
+        }
+
+        // Handle incoming progress updates from indexer background worker
+        if let Some(rx) = &self.progress_rx {
+            while let Ok(count) = rx.try_recv() {
+                self.indexing_status = format!("Indexing: {} files...", count);
+            }
+        }
+
+        // Handle completion of indexer background worker
+        if let Some(rx) = &self.done_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.indexing_in_progress = false;
+                self.progress_rx = None;
+                self.done_rx = None;
+                self.indexing_cancel_flag = None;
+                match res {
+                    Ok(count) => {
+                        let fmt_size = if self.use_compressed_format {
+                            let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                            std::fs::metadata(&gz_path).map(|m| format!("{} KB", m.len() / 1024)).unwrap_or_default()
+                        } else {
+                            let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                            std::fs::metadata(&db_path).map(|m| format!("{} KB", m.len() / 1024)).unwrap_or_default()
+                        };
+                        self.indexing_status = format!("Ready ({} files, {})", count, fmt_size);
+                        
+                        // Clear the cache since the index has been rebuilt!
+                        if self.use_compressed_format {
+                            self.compressed_index_cache = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.indexing_status = format!("Failed: {}", err);
+                    }
+                }
+            }
+        }
+
+        // Adjust UI visuals to match high-premium theme (dark background + orange accent)
+        let mut visuals = egui::Visuals::dark();
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(224, 90, 71));
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(224, 90, 71));
+        ctx.set_visuals(visuals);
+
+        // Share the provider reference to satisfy disjoint borrows in closures
+        let provider = &LocalFileProvider;
+
+        // --- TOP TAB BAR PANEL ---
+        egui::TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut tab_to_close = None;
+                let mut tab_to_detach = None;
+
+                for (idx, tab) in self.tabs.iter().enumerate() {
+                    let folder_name = tab.current_dir.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".to_string());
+                    
+                    let is_active = idx == self.active_tab_idx;
+                    
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(is_active, format!(" {} ", folder_name)).clicked() {
+                            self.active_tab_idx = idx;
+                        }
+
+                        // Detach button
+                        if ui.small_button("[^]").on_hover_text("Drag tab out (Detach)").clicked() {
+                            tab_to_detach = Some(idx);
+                        }
+
+                        // Close button
+                        if self.tabs.len() > 1 {
+                            if ui.small_button("x").clicked() {
+                                tab_to_close = Some(idx);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                // Add tab button
+                if ui.button("[+]").on_hover_text("New Tab").clicked() {
+                    let home = crate::sys::get_home_dir();
+                    let mut new_tab = Tab {
+                        current_dir: home.clone(),
+                        items: Vec::new(),
+                        selected_node: None,
+                        search_query: String::new(),
+                        analyzing: false,
+                        analyzer_result: None,
+                        analyzer_target: None,
+                        system_search_active: false,
+                        system_search_query: String::new(),
+                        system_search_results: Vec::new(),
+                        system_search_cancel: None,
+                    };
+                    new_tab.refresh(provider);
+                    self.tabs.push(new_tab);
+                    self.active_tab_idx = self.tabs.len() - 1;
+                }
+
+                if let Some(idx) = tab_to_close {
+                    self.tabs.remove(idx);
+                    if self.active_tab_idx >= self.tabs.len() {
+                        self.active_tab_idx = self.tabs.len() - 1;
+                    }
+                }
+
+                if let Some(idx) = tab_to_detach {
+                    let tab = self.tabs.remove(idx);
+                    let counter = VIEWPORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let viewport_id = egui::ViewportId::from_hash_of(&format!("detached_tab_{}", counter));
+                    self.detached_tabs.push((viewport_id, tab));
+                    
+                    if self.tabs.is_empty() {
+                        let home = crate::sys::get_home_dir();
+                        let mut new_tab = Tab {
+                            current_dir: home.clone(),
+                            items: Vec::new(),
+                            selected_node: None,
+                            search_query: String::new(),
+                            analyzing: false,
+                            analyzer_result: None,
+                            analyzer_target: None,
+                            system_search_active: false,
+                            system_search_query: String::new(),
+                            system_search_results: Vec::new(),
+                            system_search_cancel: None,
+                        };
+                        new_tab.refresh(provider);
+                        self.tabs.push(new_tab);
+                    }
+                    if self.active_tab_idx >= self.tabs.len() {
+                        self.active_tab_idx = self.tabs.len() - 1;
+                    }
+                }
+            });
+        });
+
+        // --- TOP PANEL: Search & Navigation ---
+        egui::TopBottomPanel::top("top_navigation").show(ctx, |ui| {
+            let active_tab = &mut self.tabs[self.active_tab_idx];
+            ui.horizontal(|ui| {
+                ui.style_mut().spacing.item_spacing.x = 8.0;
+                
+                // Navigate Up button
+                if ui.button("[^] Up").clicked() {
+                    if let Some(parent) = active_tab.current_dir.parent() {
+                        active_tab.current_dir = parent.to_path_buf();
+                        active_tab.refresh(provider);
+                    }
+                }
+
+                // Breadcrumb path rendering
+                let mut current_build = PathBuf::new();
+                let components: Vec<_> = active_tab.current_dir.components().collect();
+                
+                for (idx, comp) in components.iter().enumerate() {
+                    let segment_name = match comp {
+                        std::path::Component::RootDir => "/",
+                        c => c.as_os_str().to_str().unwrap_or(""),
+                    };
+                    
+                    if segment_name.is_empty() {
+                        continue;
+                    }
+                    
+                    if idx > 0 && comp != &components[1] && segment_name != "/" {
+                        ui.label(">");
+                    }
+                    
+                    current_build.push(comp);
+                    let target_path = current_build.clone();
+                    
+                    if ui.selectable_label(false, segment_name).clicked() {
+                        active_tab.current_dir = target_path;
+                        active_tab.refresh(provider);
+                        break;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut trigger_search = false;
+
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut active_tab.search_query)
+                            .hint_text("Search here...")
+                            .desired_width(180.0),
+                    );
+
+                    if search_resp.changed() {
+                        trigger_search = true;
+                    }
+
+                    // Toggles system background crawler (Fuzzy crawl)
+                    if ui.checkbox(&mut active_tab.system_search_active, "System").changed() {
+                        if active_tab.system_search_active {
+                            self.disk_index_active = false; // mutually exclusive
+                        }
+                        trigger_search = true;
+                    }
+
+                    // Toggles instant SQL pre-indexed query
+                    if ui.checkbox(&mut self.disk_index_active, "Disk Index").changed() {
+                        if self.disk_index_active {
+                            active_tab.system_search_active = true; // active search layout
+                        } else {
+                            active_tab.system_search_active = false;
+                        }
+                        trigger_search = true;
+                    }
+
+                    if self.search_needs_update {
+                        trigger_search = true;
+                        self.search_needs_update = false;
+                    }
+
+                    if trigger_search {
+                        // Cancel previous active search crawler
+                        if let Some(cancel) = &active_tab.system_search_cancel {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        active_tab.system_search_cancel = None;
+
+                        if active_tab.system_search_active {
+                            let query = active_tab.search_query.clone();
+                            if query.is_empty() {
+                                active_tab.system_search_results.clear();
+                                active_tab.system_search_query.clear();
+                            } else if self.disk_index_active {
+                                if self.use_compressed_format {
+                                    // 1a. Instant fuzzy query from in-memory compressed cache
+                                    if let Some(nodes) = &self.compressed_index_cache {
+                                        let mut results = Vec::new();
+                                        for node in nodes {
+                                            if QueryCompiler::fuzzy_match(&node.name, &query) {
+                                                results.push(node.clone());
+                                                if results.len() >= 200 {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        active_tab.system_search_results = results;
+                                        active_tab.system_search_query = query;
+                                    } else if !self.loading_cache_in_progress {
+                                        self.loading_cache_in_progress = true;
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        self.loading_cache_done_rx = Some(rx);
+                                        let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                                        std::thread::spawn(move || {
+                                            let res = DbManager::load_compressed_index(&gz_path)
+                                                .map_err(|e| e.to_string());
+                                            let _ = tx.send(res);
+                                        });
+                                        active_tab.system_search_results.clear();
+                                        active_tab.system_search_query = query;
+                                    }
+                                } else {
+                                    // 1b. Instant SQL Query from disk file (no crawler thread needed)
+                                    let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                    if db_path.exists() {
+                                        if let Ok(res) = DbManager::query_disk_index(&db_path, &query) {
+                                            active_tab.system_search_results = res;
+                                            active_tab.system_search_query = query;
+                                        }
+                                    } else {
+                                        active_tab.system_search_results = Vec::new();
+                                        active_tab.system_search_query = query;
+                                    }
+                                }
+                            } else {
+                                // 2. Async System Crawler thread (real-time walk)
+                                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                active_tab.system_search_cancel = Some(cancel.clone());
+                                active_tab.system_search_query = query.clone();
+                                active_tab.system_search_results.clear();
+
+                                let root = crate::sys::get_home_dir();
+                                let tx = self.search_tx.clone();
+                                let query_id = query.clone();
+
+                                std::thread::spawn(move || {
+                                    walk_dir_search(root, query, cancel, tx, query_id);
+                                });
+                            }
+                        } else {
+                            active_tab.system_search_results.clear();
+                            active_tab.system_search_query.clear();
+                        }
+                    }
+
+                    ui.label("Search:");
+                });
+            });
+        });
+
+        // --- LEFT PANEL: Favorites & Settings ---
+        egui::SidePanel::left("favorites_panel")
+            .resizable(true)
+            .default_width(160.0)
+            .show(ctx, |ui| {
+                let active_tab = &mut self.tabs[self.active_tab_idx];
+                ui.heading("Favorites");
+                ui.separator();
+                ui.add_space(4.0);
+
+                let home = crate::sys::get_home_dir();
+                let documents = home.join("Documents");
+                let downloads = home.join("Downloads");
+                let desktop = home.join("Desktop");
+
+                if ui.selectable_label(false, "Home").clicked() {
+                    active_tab.current_dir = home;
+                    active_tab.refresh(provider);
+                }
+                if ui.selectable_label(false, "Documents").clicked() {
+                    active_tab.current_dir = documents;
+                    active_tab.refresh(provider);
+                }
+                if ui.selectable_label(false, "Downloads").clicked() {
+                    active_tab.current_dir = downloads;
+                    active_tab.refresh(provider);
+                }
+                if ui.selectable_label(false, "Desktop").clicked() {
+                    active_tab.current_dir = desktop;
+                    active_tab.refresh(provider);
+                }
+                if ui.selectable_label(false, "FerrisExplorer Project").clicked() {
+                    active_tab.current_dir = PathBuf::from("/Users/kat/FerrisExplorer");
+                    active_tab.refresh(provider);
+                }
+
+                ui.add_space(30.0);
+                ui.heading("Offline Index");
+                ui.separator();
+                ui.add_space(4.0);
+                ui.weak(format!("Status:\n{}", self.indexing_status));
+                ui.add_space(6.0);
+
+                ui.vertical(|ui| {
+                    ui.label("Format:");
+                    let mut format_changed = false;
+                    if ui.radio_value(&mut self.use_compressed_format, true, "Compressed (.json.gz)").changed() {
+                        format_changed = true;
+                    }
+                    if ui.radio_value(&mut self.use_compressed_format, false, "SQLite (.db)").changed() {
+                        format_changed = true;
+                    }
+                    if format_changed {
+                        self.indexing_status = Self::get_indexing_status(self.use_compressed_format);
+                        if self.disk_index_active {
+                            self.search_needs_update = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                if self.indexing_in_progress {
+                    if ui.button("[Cancel Index]").clicked() {
+                        if let Some(cancel) = &self.indexing_cancel_flag {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    if ui.button("Build Index").clicked() {
+                        self.indexing_in_progress = true;
+                        self.indexing_status = "Starting indexer...".to_string();
+                        
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.indexing_cancel_flag = Some(cancel.clone());
+                        
+                        let (p_tx, p_rx) = std::sync::mpsc::channel();
+                        let (d_tx, d_rx) = std::sync::mpsc::channel();
+                        
+                        self.progress_rx = Some(p_rx);
+                        self.done_rx = Some(d_rx);
+                        
+                        let search_root = crate::sys::get_home_dir();
+                        let use_compressed = self.use_compressed_format;
+                        
+                        std::thread::spawn(move || {
+                            let res = if use_compressed {
+                                let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                                DbManager::build_compressed_index(&gz_path, &search_root, cancel, p_tx)
+                            } else {
+                                let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                DbManager::index_directory_to_sqlite(&db_path, &search_root, cancel, p_tx)
+                            }.map_err(|e| e.to_string());
+                            let _ = d_tx.send(res);
+                        });
+                    }
+                }
+            });
+
+        // --- RIGHT PANEL: Previews & Disk Analyzer ---
+        egui::SidePanel::right("preview_panel")
+            .resizable(true)
+            .default_width(220.0)
+            .show(ctx, |ui| {
+                let active_tab = &mut self.tabs[self.active_tab_idx];
+                ui.heading("Details & Analyzer");
+                ui.separator();
+                ui.add_space(6.0);
+
+                if let Some(node) = &active_tab.selected_node {
+                    ui.label(format!("Name: {}", node.name));
+                    ui.label(format!("Path: {}", node.path.to_string_lossy()));
+                    ui.label(format!("Size: {}", Self::format_size(node.size)));
+                    ui.label(format!("Type: {}", if node.is_dir { "Directory" } else { "File" }));
+                    ui.add_space(8.0);
+                    
+                    if !node.is_dir {
+                        if ui.button("Launch File").clicked() {
+                            Self::launch_file(&node.path);
+                        }
+                    } else {
+                        if ui.button("[Scan Folder]").clicked() {
+                            active_tab.analyzing = true;
+                            active_tab.analyzer_target = Some(node.path.clone());
+                            let path = node.path.clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let res = StorageAnalyzer::scan_directory_parallel(&path);
+                                let _ = tx.send(res);
+                            });
+                            
+                            if let Ok(res) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                                active_tab.analyzer_result = Some(res);
+                                active_tab.analyzing = false;
+                            }
+                        }
+                    }
+                } else {
+                    ui.weak("Select a file or folder to view details.");
+                }
+
+                ui.add_space(10.0);
+                if active_tab.analyzing {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Calculating size...");
+                    });
+                } else if let Some(res) = &active_tab.analyzer_result {
+                    ui.separator();
+                    ui.heading("Folder Scan Results");
+                    ui.label(format!("Target: {}", res.name));
+                    ui.label(format!("Total Size: {}", Self::format_size(res.size)));
+                    if let Some(children) = &res.children {
+                        ui.add_space(4.0);
+                        ui.label("Largest subfolders:");
+                        let mut sorted_children = children.clone();
+                        sorted_children.sort_by(|a, b| b.size.cmp(&a.size));
+                        
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for child in sorted_children.iter().take(5) {
+                                ui.label(format!("* {} ({})", child.name, Self::format_size(child.size)));
+                            }
+                        });
+                    }
+                }
+            });
+
+        // --- MAIN CENTER PANEL: Files Grid/Table ---
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let active_tab = &mut self.tabs[self.active_tab_idx];
+            if active_tab.system_search_active && !active_tab.search_query.is_empty() {
+                let source_name = if self.disk_index_active { "Disk Index File" } else { "System Live Crawl" };
+                ui.heading(format!("Search: '{}' (via {}, Found: {})", active_tab.system_search_query, source_name, active_tab.system_search_results.len()));
+            } else {
+                ui.heading(format!("Contents: {}", active_tab.current_dir.to_string_lossy()));
+            }
+            ui.separator();
+            ui.add_space(4.0);
+
+            // Fetch file nodes
+            let filtered_items: Vec<VNode> = if active_tab.system_search_active && !active_tab.search_query.is_empty() {
+                if self.disk_index_active {
+                    if self.use_compressed_format {
+                        let path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                        if !path.exists() {
+                            ui.weak("Compressed index file (.json.gz) has not been built yet.");
+                            ui.weak("Please click 'Build Index' in the left sidebar to generate the search cache.");
+                            Vec::new()
+                        } else if self.loading_cache_in_progress {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Loading index into memory...");
+                            });
+                            Vec::new()
+                        } else {
+                            active_tab.system_search_results.clone()
+                        }
+                    } else {
+                        let path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                        if !path.exists() {
+                            ui.weak("SQLite index file (.db) has not been built yet.");
+                            ui.weak("Please click 'Build Index' in the left sidebar to generate the search cache.");
+                            Vec::new()
+                        } else {
+                            active_tab.system_search_results.clone()
+                        }
+                    }
+                } else {
+                    active_tab.system_search_results.clone()
+                }
+            } else {
+                active_tab.items
+                    .iter()
+                    .filter(|node| QueryCompiler::fuzzy_match(&node.name, &active_tab.search_query))
+                    .cloned()
+                    .collect()
+            };
+
+            if !filtered_items.is_empty() {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("files_grid")
+                        .num_columns(4)
+                        .spacing([20.0, 8.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Name");
+                            ui.strong("Size");
+                            ui.strong("Type");
+                            ui.strong("Actions");
+                            ui.end_row();
+
+                            for node in filtered_items {
+                                let is_selected = active_tab.selected_node.as_ref()
+                                    .map_or(false, |s| s.path == node.path);
+                                
+                                let prefix = if node.is_dir { "[D] " } else { "[F] " };
+                                let label_text = format!("{}{}", prefix, node.name);
+                                
+                                let response = ui.selectable_label(is_selected, &label_text);
+                                if response.clicked() {
+                                    active_tab.selected_node = Some(node.clone());
+                                }
+                                if response.double_clicked() {
+                                    if node.is_dir {
+                                        active_tab.system_search_active = false;
+                                        self.disk_index_active = false;
+                                        active_tab.search_query.clear();
+                                        active_tab.current_dir = node.path.clone();
+                                        active_tab.refresh(provider);
+                                    } else {
+                                        Self::launch_file(&node.path);
+                                    }
+                                }
+
+                                ui.label(if node.is_dir { "-".to_string() } else { Self::format_size(node.size) });
+                                ui.label(if node.is_dir { "Folder" } else { "File" });
+
+                                ui.horizontal(|ui| {
+                                    if node.is_dir {
+                                        if ui.small_button("Open").clicked() {
+                                            active_tab.system_search_active = false;
+                                            self.disk_index_active = false;
+                                            active_tab.search_query.clear();
+                                            active_tab.current_dir = node.path.clone();
+                                            active_tab.refresh(provider);
+                                        }
+                                    } else {
+                                        if ui.small_button("Open").clicked() {
+                                            Self::launch_file(&node.path);
+                                        }
+                                    }
+                                });
+
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+        });
+
+        // --- SECONDARY WINDOWS (DETACHED TABS) ---
+        let tx = self.tx.clone();
+        for (vp_id, tab) in &self.detached_tabs {
+            let vp_id = *vp_id;
+            let mut tab = tab.clone();
+            let provider = LocalFileProvider;
+            let tx = tx.clone();
+            
+            ctx.show_viewport_immediate(
+                vp_id,
+                egui::ViewportBuilder::default()
+                    .with_title(format!("FerrisExplorer (Detached) - {}", tab.current_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".to_string())))
+                    .with_inner_size([800.0, 500.0]),
+                move |ctx, _| {
+                    let mut visuals = egui::Visuals::dark();
+                    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(224, 90, 71));
+                    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(224, 90, 71));
+                    ctx.set_visuals(visuals);
+
+                    egui::TopBottomPanel::top("detached_top").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("[^] Up").clicked() {
+                                if let Some(parent) = tab.current_dir.parent() {
+                                    tab.current_dir = parent.to_path_buf();
+                                    if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
+                                        tab.items = nodes;
+                                    }
+                                    let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                }
+                            }
+                            
+                            ui.label(format!("Path: {}", tab.current_dir.to_string_lossy()));
+                            
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("[Merge Back]").clicked() {
+                                    let _ = tx.send(ViewportMessage::Remerge(tab.clone()));
+                                    let _ = tx.send(ViewportMessage::Close(vp_id));
+                                }
+                                
+                                ui.label("Search:");
+                                if ui.add(egui::TextEdit::singleline(&mut tab.search_query).desired_width(120.0)).changed() {
+                                    let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                }
+                            });
+                        });
+                    });
+                    
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let filtered: Vec<VNode> = tab.items.iter()
+                            .filter(|n| QueryCompiler::fuzzy_match(&n.name, &tab.search_query))
+                            .cloned()
+                            .collect();
+                            
+                        if filtered.is_empty() {
+                            ui.weak("No files found.");
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                egui::Grid::new("detached_grid").num_columns(4).spacing([20.0, 8.0]).show(ui, |ui| {
+                                    ui.strong("Name");
+                                    ui.strong("Size");
+                                    ui.strong("Type");
+                                    ui.strong("Actions");
+                                    ui.end_row();
+                                    
+                                    for node in filtered {
+                                        let prefix = if node.is_dir { "[D] " } else { "[F] " };
+                                        
+                                        let response = ui.selectable_label(false, format!("{}{}", prefix, node.name));
+                                        if response.double_clicked() {
+                                            if node.is_dir {
+                                                tab.current_dir = node.path.clone();
+                                                if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
+                                                    tab.items = nodes;
+                                                }
+                                                let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                            } else {
+                                                Self::launch_file(&node.path);
+                                            }
+                                        }
+                                        
+                                        ui.label(if node.is_dir { "-".to_string() } else { FerrisExplorerApp::format_size(node.size) });
+                                        ui.label(if node.is_dir { "Folder" } else { "File" });
+                                        
+                                        if node.is_dir {
+                                            if ui.small_button("Open").clicked() {
+                                                tab.current_dir = node.path.clone();
+                                                if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
+                                                    tab.items = nodes;
+                                                }
+                                                let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                            }
+                                        } else {
+                                            if ui.small_button("Open").clicked() {
+                                                Self::launch_file(&node.path);
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        let _ = tx.send(ViewportMessage::Close(vp_id));
+                    }
+                }
+            );
+        }
+    }
+}
+
+/// Asynchronous filesystem crawler search function.
+/// Traverses directory trees, checks cancel signals, and streams results.
+fn walk_dir_search(
+    path: PathBuf,
+    query: String,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<(String, Vec<VNode>)>,
+    query_id: String,
+) {
+    let mut stack = vec![path];
+    let mut results = Vec::new();
+    
+    while let Some(current_path) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        
+        let read_res = std::fs::read_dir(&current_path);
+        if let Ok(entries) = read_res {
+            for entry in entries.filter_map(|e| e.ok()) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                
+                let path = entry.path();
+                let file_name = path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                    
+                if QueryCompiler::fuzzy_match(&file_name, &query) {
+                    if let Ok(meta) = entry.metadata() {
+                        let node = VNode {
+                            name: file_name,
+                            path: path.clone(),
+                            size: meta.len(),
+                            is_dir: meta.is_dir(),
+                            is_symlink: meta.file_type().is_symlink(),
+                            modified_at: meta.modified().ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs()).unwrap_or(0),
+                            created_at: meta.created().ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs()).unwrap_or(0),
+                            readonly: meta.permissions().readonly(),
+                            mime_type: if meta.is_dir() { "inode/directory".to_string() } else { "application/octet-stream".to_string() },
+                        };
+                        results.push(node);
+                        
+                        // Progressive batches of 20
+                        if results.len() % 20 == 0 {
+                            let _ = tx.send((query_id.clone(), results.clone()));
+                        }
+                        if results.len() >= 200 {
+                            let _ = tx.send((query_id.clone(), results));
+                            return;
+                        }
+                    }
+                }
+                
+                if path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if !name.starts_with('.') && name != "Library" && name != "node_modules" && name != "target" {
+                            stack.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    // Final check-in
+    let _ = tx.send((query_id, results));
+}

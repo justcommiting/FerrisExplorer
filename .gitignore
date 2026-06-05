@@ -1,0 +1,29 @@
+# Build artifacts
+/target/
+
+# IDE and Editor configurations
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Offline index files and database caches
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.json.gz
+*.tmp
