@@ -1,7 +1,7 @@
 mod core;
 mod db;
 mod search;
-mod watcher;
+mod tab;
 mod analyzer;
 mod sys;
 mod gui;

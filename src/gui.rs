@@ -2,62 +2,11 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use crate::core::{LocalFileProvider, FileProvider, VNode};
 use crate::search::QueryCompiler;
+use crate::tab::{Tab, DirectorySizeState, ViewportMessage};
 use crate::analyzer::{StorageAnalyzer, TreemapNode};
 use crate::db::DbManager;
 
 static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirectorySizeState {
-    Calculating,
-    Done(u64),
-    Failed,
-}
-
-
-#[derive(Clone, Debug)]
-pub struct Tab {
-    pub current_dir: PathBuf,
-    pub items: Vec<VNode>,
-    pub selected_node: Option<VNode>,
-    pub search_query: String,
-    pub analyzing: bool,
-    pub analyzer_result: Option<TreemapNode>,
-    pub analyzer_target: Option<PathBuf>,
-    
-    // System Search State
-    pub system_search_active: bool,
-    pub system_search_query: String,
-    pub system_search_results: Vec<VNode>,
-    pub system_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-}
-
-impl Tab {
-    pub fn refresh(&mut self, provider: &LocalFileProvider) {
-        if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&self.current_dir)) {
-            self.items = nodes;
-        } else {
-            self.items = Vec::new();
-        }
-        self.selected_node = None;
-        self.analyzer_result = None;
-        self.analyzing = false;
-        
-        // Clear search states on folder change
-        self.system_search_active = false;
-        self.system_search_results.clear();
-        if let Some(cancel) = &self.system_search_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.system_search_cancel = None;
-    }
-}
-
-pub enum ViewportMessage {
-    Remerge(Tab),
-    UpdateTab(egui::ViewportId, Tab),
-    Close(egui::ViewportId),
-}
 
 pub struct FerrisExplorerApp {
     tabs: Vec<Tab>,
@@ -97,6 +46,12 @@ pub struct FerrisExplorerApp {
     dir_sizes: std::collections::HashMap<PathBuf, DirectorySizeState>,
     dir_size_tx: std::sync::mpsc::Sender<(PathBuf, Result<u64, String>)>,
     dir_size_rx: std::sync::mpsc::Receiver<(PathBuf, Result<u64, String>)>,
+
+    // Folder Scanner (fixed timeout bug: use persistent receiver instead of blocking recv_timeout)
+    analyzer_rx: Option<std::sync::mpsc::Receiver<TreemapNode>>,
+
+    // One-time visuals setup flag (avoids set_visuals every frame)
+    visuals_initialized: bool,
 }
 
 impl FerrisExplorerApp {
@@ -172,6 +127,8 @@ impl FerrisExplorerApp {
             dir_sizes: std::collections::HashMap::new(),
             dir_size_tx,
             dir_size_rx,
+            analyzer_rx: None,
+            visuals_initialized: false,
         };
         app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
 
@@ -298,6 +255,16 @@ impl eframe::App for FerrisExplorerApp {
             }
         }
 
+        // Handle completion of folder scanner (persistent receiver, no more 500ms timeout bug)
+        if let Some(rx) = &self.analyzer_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.analyzer_rx = None;
+                let active_tab = &mut self.tabs[self.active_tab_idx];
+                active_tab.analyzer_result = Some(res);
+                active_tab.analyzing = false;
+            }
+        }
+
         // Process incoming directory size calculations
         while let Ok((path, res)) = self.dir_size_rx.try_recv() {
             match res {
@@ -367,10 +334,14 @@ impl eframe::App for FerrisExplorerApp {
         }
 
         // Adjust UI visuals to match high-premium theme (dark background + orange accent)
-        let mut visuals = egui::Visuals::dark();
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(224, 90, 71));
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(224, 90, 71));
-        ctx.set_visuals(visuals);
+        // Only set on first frame to avoid redundant work every ~60fps
+        if !self.visuals_initialized {
+            let mut visuals = egui::Visuals::dark();
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(224, 90, 71));
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(224, 90, 71));
+            ctx.set_visuals(visuals);
+            self.visuals_initialized = true;
+        }
 
         // Share the provider reference to satisfy disjoint borrows in closures
         let provider = &LocalFileProvider;
@@ -610,7 +581,7 @@ impl eframe::App for FerrisExplorerApp {
                                 let query_id = query.clone();
 
                                 std::thread::spawn(move || {
-                                    walk_dir_search(root, query, cancel, tx, query_id);
+                                    crate::search::walk_dir_search(root, query, cancel, tx, query_id);
                                 });
                             }
                         } else {
@@ -657,7 +628,7 @@ impl eframe::App for FerrisExplorerApp {
                     active_tab.refresh(provider);
                 }
                 if ui.selectable_label(false, "FerrisExplorer Project").clicked() {
-                    active_tab.current_dir = PathBuf::from("/Users/kat/FerrisExplorer");
+                    active_tab.current_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
                     active_tab.refresh(provider);
                 }
 
@@ -857,6 +828,29 @@ impl eframe::App for FerrisExplorerApp {
                 ui.separator();
                 ui.add_space(6.0);
 
+                // ── Current Directory Info & Reveal ──
+                ui.label(format!("📁 Current: {}", active_tab.current_dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".to_string())));
+                ui.label(format!("Path: {}", active_tab.current_dir.to_string_lossy()));
+                ui.label(format!("Items: {}", active_tab.items.len()));
+
+                let reveal_label = if cfg!(target_os = "windows") {
+                    "📂 Reveal in Explorer"
+                } else if cfg!(target_os = "macos") {
+                    "📂 Reveal in Finder"
+                } else {
+                    "📂 Reveal in File Manager"
+                };
+                if ui.button(reveal_label).clicked() {
+                    let _ = crate::sys::reveal_in_finder(&active_tab.current_dir);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // ── Selected Node Details ──
                 if let Some(node) = &active_tab.selected_node {
                     ui.label(format!("Name: {}", node.name));
                     ui.label(format!("Path: {}", node.path.to_string_lossy()));
@@ -884,17 +878,14 @@ impl eframe::App for FerrisExplorerApp {
                         if ui.button("[Scan Folder]").clicked() {
                             active_tab.analyzing = true;
                             active_tab.analyzer_target = Some(node.path.clone());
+                            active_tab.analyzer_result = None;
                             let path = node.path.clone();
                             let (tx, rx) = std::sync::mpsc::channel();
+                            self.analyzer_rx = Some(rx);
                             std::thread::spawn(move || {
                                 let res = StorageAnalyzer::scan_directory_parallel(&path);
                                 let _ = tx.send(res);
                             });
-                            
-                            if let Ok(res) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                                active_tab.analyzer_result = Some(res);
-                                active_tab.analyzing = false;
-                            }
                         }
                     }
                     
@@ -1349,78 +1340,4 @@ impl eframe::App for FerrisExplorerApp {
             self.show_space_hoggers = open;
         }
     }
-}
-
-/// Asynchronous filesystem crawler search function.
-/// Traverses directory trees, checks cancel signals, and streams results.
-fn walk_dir_search(
-    path: PathBuf,
-    query: String,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tx: std::sync::mpsc::Sender<(String, Vec<VNode>)>,
-    query_id: String,
-) {
-    let mut stack = vec![path];
-    let mut results = Vec::new();
-    
-    while let Some(current_path) = stack.pop() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        
-        let read_res = std::fs::read_dir(&current_path);
-        if let Ok(entries) = read_res {
-            for entry in entries.filter_map(|e| e.ok()) {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                
-                let path = entry.path();
-                let file_name = path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                    
-                if QueryCompiler::fuzzy_match(&file_name, &query) {
-                    if let Ok(meta) = entry.metadata() {
-                        let node = VNode {
-                            name: file_name,
-                            path: path.clone(),
-                            size: meta.len(),
-                            is_dir: meta.is_dir(),
-                            is_symlink: meta.file_type().is_symlink(),
-                            modified_at: meta.modified().ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs()).unwrap_or(0),
-                            created_at: meta.created().ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs()).unwrap_or(0),
-                            readonly: meta.permissions().readonly(),
-                            mime_type: if meta.is_dir() { "inode/directory".to_string() } else { "application/octet-stream".to_string() },
-                        };
-                        results.push(node);
-                        
-                        // Progressive batches of 20
-                        if results.len() % 20 == 0 {
-                            let _ = tx.send((query_id.clone(), results.clone()));
-                        }
-                        if results.len() >= 200 {
-                            let _ = tx.send((query_id.clone(), results));
-                            return;
-                        }
-                    }
-                }
-                
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if !name.starts_with('.') && name != "Library" && name != "node_modules" && name != "target" {
-                            stack.push(path);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    
-    // Final check-in
-    let _ = tx.send((query_id, results));
 }

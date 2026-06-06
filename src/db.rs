@@ -33,6 +33,140 @@ CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
 CREATE INDEX IF NOT EXISTS idx_files_metadata ON files(extension, size, modified_at);
 "#;
 
+// ── Shared filesystem walk helpers ──────────────────────────────────────────
+// These eliminate ~400 lines of duplicated walk logic across 7 index functions.
+
+/// Construct a VNode from a directory entry's metadata.
+fn vnode_from_entry(
+    path: &Path,
+    name: &str,
+    meta: &std::fs::Metadata,
+    is_dir: bool,
+) -> crate::core::VNode {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if is_dir {
+        crate::core::VNode {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            size: 0,
+            is_dir: true,
+            is_symlink: meta.file_type().is_symlink(),
+            modified_at: modified,
+            created_at: created,
+            readonly: meta.permissions().readonly(),
+            mime_type: "inode/directory".to_string(),
+        }
+    } else {
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+        let mime_type = match ext.as_deref() {
+            Some("rs") => "text/rust".to_string(),
+            Some("toml") => "text/toml".to_string(),
+            Some("txt") => "text/plain".to_string(),
+            Some("md") => "text/markdown".to_string(),
+            Some("png") => "image/png".to_string(),
+            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
+            Some("json") => "application/json".to_string(),
+            _ => "application/octet-stream".to_string(),
+        };
+        crate::core::VNode {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            size: meta.len(),
+            is_dir: false,
+            is_symlink: meta.file_type().is_symlink(),
+            modified_at: modified,
+            created_at: created,
+            readonly: meta.permissions().readonly(),
+            mime_type,
+        }
+    }
+}
+
+/// Should a directory be skipped (hidden, build artifacts)?
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "Library" || name == "node_modules" || name == "target"
+}
+
+/// Core directory tree walker. Calls `on_node` for every file and directory found.
+/// Skips hidden/bulk dirs. Checks cancel signal. Reports progress every 5000 files.
+/// Returns the total number of file entries processed.
+fn walk_directories<F>(
+    roots: &[PathBuf],
+    cancel: &std::sync::atomic::AtomicBool,
+    progress_tx: &std::sync::mpsc::Sender<usize>,
+    mut on_node: F,
+) -> usize
+where
+    F: FnMut(crate::core::VNode),
+{
+    let mut stack: Vec<PathBuf> = roots.iter().cloned().rev().collect();
+    let mut total_files = 0;
+
+    while let Some(current_dir) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return total_files;
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&current_dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return total_files;
+                }
+
+                let path = entry.path();
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+
+                if path.is_dir() {
+                    if skip_dir(&name) {
+                        continue;
+                    }
+                    if let Ok(meta) = entry.metadata() {
+                        let node = vnode_from_entry(&path, &name, &meta, true);
+                        on_node(node);
+                    }
+                    stack.push(path);
+                } else if let Ok(meta) = entry.metadata() {
+                    let node = vnode_from_entry(&path, &name, &meta, false);
+                    on_node(node);
+                    total_files += 1;
+                    if total_files % 5000 == 0 {
+                        let _ = progress_tx.send(total_files);
+                    }
+                }
+            }
+        }
+    }
+    total_files
+}
+
+/// Serialize a Vec<VNode> to a gzip-compressed JSON file.
+fn write_compressed_index(dest_path: &Path, nodes: &[crate::core::VNode]) -> std::io::Result<()> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let file = std::fs::File::create(dest_path)?;
+    let writer = std::io::BufWriter::new(file);
+    let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
+    serde_json::to_writer(encoder, nodes)?;
+    Ok(())
+}
+
+
 pub struct DbManager;
 
 impl DbManager {
@@ -41,116 +175,94 @@ impl DbManager {
         Ok(())
     }
 
-    /// Indexes filesystem structure to SQLite database file on disk.
-    /// Deduplicates paths, uses transactions for high-speed writes (>20k entries/sec), and ignores build targets.
+    /// Indexes a single root to a brand-new SQLite database.
     pub fn index_directory_to_sqlite(
         db_path: &Path,
         root: &Path,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        // Ensure parent directory of database exists
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
 
         let mut conn = Connection::open(db_path)?;
         DbManager::init_db(&conn)?;
-        
+
         let tx = conn.transaction()?;
         let mut dir_map = std::collections::HashMap::new();
-        
-        // Add root node to directories
-        tx.execute(
-            "INSERT INTO directories (parent_id, name, path) VALUES (NULL, ?, ?)",
-            [
-                root.file_name().unwrap_or_default().to_string_lossy(),
-                root.to_string_lossy(),
-            ],
+        let mut dir_stmt = tx.prepare(
+            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
         )?;
-        let root_id = tx.last_insert_rowid();
-        dir_map.insert(root.to_path_buf(), root_id);
-        
-        let mut stack = vec![root.to_path_buf()];
         let mut file_stmt = tx.prepare(
             "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
              VALUES (?, ?, ?, ?, ?, 0, ?)"
         )?;
-        
-        let mut dir_stmt = tx.prepare(
-            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
+
+        // Insert root directory
+        tx.execute(
+            "INSERT INTO directories (parent_id, name, path) VALUES (NULL, ?, ?)",
+            [root.file_name().unwrap_or_default().to_string_lossy(), root.to_string_lossy()],
         )?;
-        
+        let root_id = tx.last_insert_rowid();
+        dir_map.insert(root.to_path_buf(), root_id);
+
+        // Delegate tree walking to the shared walker
         let mut total_indexed = 0;
-        
-        while let Some(current_dir) = stack.pop() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(total_indexed);
-            }
-            
-            let parent_id = *dir_map.get(&current_dir).unwrap_or(&root_id);
-            
-            if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok(total_indexed);
+        {
+            let dir_map = &mut dir_map;
+            let dir_stmt = &mut dir_stmt;
+            let file_stmt = &mut file_stmt;
+            let tx = &tx;
+            let root_id = root_id;
+
+            let root_path = root.to_path_buf();
+            walk_directories(&[root_path.clone()], &cancel, &progress_tx, |node| {
+                if node.is_dir {
+                    // Skip the root dir (already manually inserted above)
+                    if node.path == root_path {
+                        return;
                     }
-                    
-                    let path = entry.path();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    
-                    if path.is_dir() {
-                        let dir_name = name.clone();
-                        // Ignore hidden folders and bulky build assets
-                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                            let path_str = path.to_string_lossy().into_owned();
-                            dir_stmt.execute(rusqlite::params![Some(parent_id), Some(dir_name), Some(path_str)])?;
-                            let dir_id = tx.last_insert_rowid();
-                            dir_map.insert(path.clone(), dir_id);
-                            stack.push(path);
-                        }
-                    } else if let Ok(meta) = entry.metadata() {
-                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let modified = meta.modified().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                        let created = meta.created().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                            
-                        file_stmt.execute(rusqlite::params![
-                            parent_id,
-                            name,
-                            meta.len() as i64,
-                            modified as i64,
-                            created as i64,
+                    if let Some(parent) = node.path.parent() {
+                        let parent_id = *dir_map.get(parent).unwrap_or(&root_id);
+                        let path_str = node.path.to_string_lossy().into_owned();
+                        let _ = dir_stmt.execute(rusqlite::params![
+                            Some(parent_id), Some(node.name), Some(path_str)
+                        ]);
+                        let dir_id = tx.last_insert_rowid();
+                        dir_map.insert(node.path.clone(), dir_id);
+                    }
+                } else if let Some(parent) = node.path.parent() {
+                    if let Some(&directory_id) = dir_map.get(parent) {
+                        let ext = node.path.extension().map(|e| e.to_string_lossy().into_owned());
+                        let _ = file_stmt.execute(rusqlite::params![
+                            directory_id,
+                            node.name,
+                            node.size as i64,
+                            node.modified_at as i64,
+                            node.created_at as i64,
                             ext,
-                        ])?;
-                        
+                        ]);
                         total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
-                            let _ = progress_tx.send(total_indexed);
-                        }
                     }
                 }
-            }
+            });
         }
-        
-        file_stmt.finalize()?;
+
         dir_stmt.finalize()?;
+        file_stmt.finalize()?;
         tx.commit()?;
         let _ = progress_tx.send(total_indexed);
         Ok(total_indexed)
     }
 
     /// Queries the precomputed database index using a high-speed SQL JOIN.
-    /// Runs instantly (<1ms) without traversing filesystems.
     pub fn query_disk_index(
         db_path: &Path,
         query: &str,
     ) -> Result<Vec<crate::core::VNode>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = Connection::open(db_path)?;
-        
+
         let sql_like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
 
         let mut stmt = conn.prepare(
@@ -167,7 +279,6 @@ impl DbManager {
             let modified: i64 = row.get(2)?;
             let created: i64 = row.get(3)?;
             let parent_path: String = row.get(4)?;
-
             let full_path = PathBuf::from(parent_path).join(&name);
 
             Ok(crate::core::VNode {
@@ -189,7 +300,6 @@ impl DbManager {
                 results.push(n);
             }
         }
-
         Ok(results)
     }
 
@@ -222,7 +332,6 @@ impl DbManager {
         }
 
         path_segments.reverse();
-        
         let mut full_path = PathBuf::new();
         for segment in path_segments {
             full_path.push(segment);
@@ -230,112 +339,21 @@ impl DbManager {
         Ok(full_path)
     }
 
-    /// Indexes filesystem structure to a highly compressed gzip JSON file on disk.
+    // ── Compressed (.json.gz) index functions ──────────────────────────────
+
     pub fn build_compressed_index(
         dest_path: &Path,
         root: &Path,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> std::result::Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-
-        let mut stack = vec![root.to_path_buf()];
         let mut nodes = Vec::new();
-        let mut total_indexed = 0;
-
-        while let Some(current_dir) = stack.pop() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(total_indexed);
-            }
-
-            if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok(total_indexed);
-                    }
-
-                    let path = entry.path();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-
-                    if path.is_dir() {
-                        let dir_name = name.clone();
-                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                            if let Ok(meta) = entry.metadata() {
-                                let modified = meta.modified().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-                                let created = meta.created().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-
-                                nodes.push(crate::core::VNode {
-                                    name: dir_name,
-                                    path: path.clone(),
-                                    size: 0,
-                                    is_dir: true,
-                                    is_symlink: meta.file_type().is_symlink(),
-                                    modified_at: modified,
-                                    created_at: created,
-                                    readonly: meta.permissions().readonly(),
-                                    mime_type: "inode/directory".to_string(),
-                                });
-                            }
-                            stack.push(path);
-                        }
-                    } else if let Ok(meta) = entry.metadata() {
-                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let modified = meta.modified().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                        let created = meta.created().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-
-                        let mime_type = match ext.as_deref() {
-                            Some("rs") => "text/rust".to_string(),
-                            Some("toml") => "text/toml".to_string(),
-                            Some("txt") => "text/plain".to_string(),
-                            Some("md") => "text/markdown".to_string(),
-                            Some("png") => "image/png".to_string(),
-                            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
-                            Some("json") => "application/json".to_string(),
-                            _ => "application/octet-stream".to_string(),
-                        };
-
-                        nodes.push(crate::core::VNode {
-                            name,
-                            path: path.clone(),
-                            size: meta.len(),
-                            is_dir: false,
-                            is_symlink: meta.file_type().is_symlink(),
-                            modified_at: modified,
-                            created_at: created,
-                            readonly: meta.permissions().readonly(),
-                            mime_type,
-                        });
-
-                        total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
-                            let _ = progress_tx.send(total_indexed);
-                        }
-                    }
-                }
-            }
-        }
-
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(total_indexed);
-        }
-
-        let file = std::fs::File::create(dest_path)?;
-        let writer = std::io::BufWriter::new(file);
-        let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
-        serde_json::to_writer(encoder, &nodes)?;
-
-        let _ = progress_tx.send(total_indexed);
-        Ok(total_indexed)
+        let total = walk_directories(&[root.to_path_buf()], &cancel, &progress_tx, |node| {
+            nodes.push(node);
+        });
+        write_compressed_index(dest_path, &nodes)?;
+        let _ = progress_tx.send(total);
+        Ok(total)
     }
 
     /// Loads a compressed index from disk and decompresses it back into memory.
@@ -349,113 +367,15 @@ impl DbManager {
         Ok(nodes)
     }
 
+    /// Append a single root to an existing compressed index.
     pub fn append_compressed_index(
         dest_path: &Path,
         root: &Path,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> std::result::Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        // Load existing nodes if file exists
-        let mut nodes = if dest_path.exists() {
-            Self::load_compressed_index(dest_path).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let mut stack = vec![root.to_path_buf()];
-        let mut total_indexed = 0;
-
-        while let Some(current_dir) = stack.pop() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(total_indexed);
-            }
-
-            if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok(total_indexed);
-                    }
-
-                    let path = entry.path();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-
-                    if path.is_dir() {
-                        let dir_name = name.clone();
-                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                            if let Ok(meta) = entry.metadata() {
-                                let modified = meta.modified().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-                                let created = meta.created().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-
-                                nodes.push(crate::core::VNode {
-                                    name: dir_name,
-                                    path: path.clone(),
-                                    size: 0,
-                                    is_dir: true,
-                                    is_symlink: meta.file_type().is_symlink(),
-                                    modified_at: modified,
-                                    created_at: created,
-                                    readonly: meta.permissions().readonly(),
-                                    mime_type: "inode/directory".to_string(),
-                                });
-                            }
-                            stack.push(path);
-                        }
-                    } else if let Ok(meta) = entry.metadata() {
-                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let modified = meta.modified().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                        let created = meta.created().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-
-                        let mime_type = match ext.as_deref() {
-                            Some("rs") => "text/rust".to_string(),
-                            Some("toml") => "text/toml".to_string(),
-                            Some("txt") => "text/plain".to_string(),
-                            Some("md") => "text/markdown".to_string(),
-                            Some("png") => "image/png".to_string(),
-                            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
-                            Some("json") => "application/json".to_string(),
-                            _ => "application/octet-stream".to_string(),
-                        };
-
-                        nodes.push(crate::core::VNode {
-                            name,
-                            path: path.clone(),
-                            size: meta.len(),
-                            is_dir: false,
-                            is_symlink: meta.file_type().is_symlink(),
-                            modified_at: modified,
-                            created_at: created,
-                            readonly: meta.permissions().readonly(),
-                            mime_type,
-                        });
-
-                        total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
-                            let _ = progress_tx.send(total_indexed);
-                        }
-                    }
-                }
-            }
-        }
-
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(total_indexed);
-        }
-
-        let file = std::fs::File::create(dest_path)?;
-        let writer = std::io::BufWriter::new(file);
-        let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
-        serde_json::to_writer(encoder, &nodes)?;
-
-        let _ = progress_tx.send(total_indexed);
-        Ok(total_indexed)
+        // Reuse the multi-root append with a single root
+        Self::append_compressed_index_multi(dest_path, &[root.to_path_buf()], cancel, progress_tx)
     }
 
     /// Loads existing compressed index and appends new files/dirs from multiple roots.
@@ -479,118 +399,17 @@ impl DbManager {
         };
         let original_count = nodes.len();
 
-        let mut stack: Vec<PathBuf> = roots.iter().cloned().collect();
-        stack.reverse();
-
-        let mut total_indexed = 0;
-
-        while let Some(current_dir) = stack.pop() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(total_indexed);
+        let total = walk_directories(roots, &cancel, &progress_tx, |node| {
+            if known_paths.insert(node.path.clone()) {
+                nodes.push(node);
             }
+        });
 
-            if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok(total_indexed);
-                    }
-
-                    let path = entry.path();
-                    if known_paths.contains(&path) {
-                        // Skip already-indexed paths
-                        if path.is_dir() {
-                            stack.push(path);
-                        }
-                        continue;
-                    }
-
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-
-                    if path.is_dir() {
-                        let dir_name = name.clone();
-                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                            if let Ok(meta) = entry.metadata() {
-                                let modified = meta.modified().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-                                let created = meta.created().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-
-                                nodes.push(crate::core::VNode {
-                                    name: dir_name,
-                                    path: path.clone(),
-                                    size: 0,
-                                    is_dir: true,
-                                    is_symlink: meta.file_type().is_symlink(),
-                                    modified_at: modified,
-                                    created_at: created,
-                                    readonly: meta.permissions().readonly(),
-                                    mime_type: "inode/directory".to_string(),
-                                });
-                                known_paths.insert(path.clone());
-                            }
-                            stack.push(path);
-                        }
-                    } else if let Ok(meta) = entry.metadata() {
-                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let modified = meta.modified().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                        let created = meta.created().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-
-                        let mime_type = match ext.as_deref() {
-                            Some("rs") => "text/rust".to_string(),
-                            Some("toml") => "text/toml".to_string(),
-                            Some("txt") => "text/plain".to_string(),
-                            Some("md") => "text/markdown".to_string(),
-                            Some("png") => "image/png".to_string(),
-                            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
-                            Some("json") => "application/json".to_string(),
-                            _ => "application/octet-stream".to_string(),
-                        };
-
-                        nodes.push(crate::core::VNode {
-                            name,
-                            path: path.clone(),
-                            size: meta.len(),
-                            is_dir: false,
-                            is_symlink: meta.file_type().is_symlink(),
-                            modified_at: modified,
-                            created_at: created,
-                            readonly: meta.permissions().readonly(),
-                            mime_type,
-                        });
-                        known_paths.insert(path);
-
-                        total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
-                            let _ = progress_tx.send(total_indexed);
-                        }
-                    }
-                }
-            }
-        }
-
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(total_indexed);
-        }
-
-        // Only write if we actually added new entries
         if nodes.len() > original_count {
-            if let Some(parent) = dest_path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            let file = std::fs::File::create(dest_path)?;
-            let writer = std::io::BufWriter::new(file);
-            let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
-            serde_json::to_writer(encoder, &nodes)?;
+            write_compressed_index(dest_path, &nodes)?;
         }
-
-        let _ = progress_tx.send(total_indexed);
-        Ok(total_indexed)
+        let _ = progress_tx.send(total);
+        Ok(total)
     }
 
     pub fn build_compressed_index_multi(
@@ -599,108 +418,16 @@ impl DbManager {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> std::result::Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-
-        let mut stack: Vec<PathBuf> = roots.iter().cloned().collect();
-        stack.reverse();
-        
         let mut nodes = Vec::new();
-        let mut total_indexed = 0;
-
-        while let Some(current_dir) = stack.pop() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(total_indexed);
-            }
-
-            if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok(total_indexed);
-                    }
-
-                    let path = entry.path();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-
-                    if path.is_dir() {
-                        let dir_name = name.clone();
-                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                            if let Ok(meta) = entry.metadata() {
-                                let modified = meta.modified().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-                                let created = meta.created().ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs()).unwrap_or(0);
-
-                                nodes.push(crate::core::VNode {
-                                    name: dir_name,
-                                    path: path.clone(),
-                                    size: 0,
-                                    is_dir: true,
-                                    is_symlink: meta.file_type().is_symlink(),
-                                    modified_at: modified,
-                                    created_at: created,
-                                    readonly: meta.permissions().readonly(),
-                                    mime_type: "inode/directory".to_string(),
-                                });
-                            }
-                            stack.push(path);
-                        }
-                    } else if let Ok(meta) = entry.metadata() {
-                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let modified = meta.modified().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-                        let created = meta.created().ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs()).unwrap_or(0);
-
-                        let mime_type = match ext.as_deref() {
-                            Some("rs") => "text/rust".to_string(),
-                            Some("toml") => "text/toml".to_string(),
-                            Some("txt") => "text/plain".to_string(),
-                            Some("md") => "text/markdown".to_string(),
-                            Some("png") => "image/png".to_string(),
-                            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
-                            Some("json") => "application/json".to_string(),
-                            _ => "application/octet-stream".to_string(),
-                        };
-
-                        nodes.push(crate::core::VNode {
-                            name,
-                            path: path.clone(),
-                            size: meta.len(),
-                            is_dir: false,
-                            is_symlink: meta.file_type().is_symlink(),
-                            modified_at: modified,
-                            created_at: created,
-                            readonly: meta.permissions().readonly(),
-                            mime_type,
-                        });
-
-                        total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
-                            let _ = progress_tx.send(total_indexed);
-                        }
-                    }
-                }
-            }
-        }
-
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(total_indexed);
-        }
-
-        let file = std::fs::File::create(dest_path)?;
-        let writer = std::io::BufWriter::new(file);
-        let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
-        serde_json::to_writer(encoder, &nodes)?;
-
-        let _ = progress_tx.send(total_indexed);
-        Ok(total_indexed)
+        let total = walk_directories(roots, &cancel, &progress_tx, |node| {
+            nodes.push(node);
+        });
+        write_compressed_index(dest_path, &nodes)?;
+        let _ = progress_tx.send(total);
+        Ok(total)
     }
+
+    // ── SQLite index functions ────────────────────────────────────────────
 
     pub fn index_multiple_to_sqlite(
         db_path: &Path,
@@ -714,80 +441,77 @@ impl DbManager {
 
         let mut conn = Connection::open(db_path)?;
         DbManager::init_db(&conn)?;
-        
+
         let tx = conn.transaction()?;
         let mut dir_map = std::collections::HashMap::new();
-        
+        let mut dir_stmt = tx.prepare(
+            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
+        )?;
         let mut file_stmt = tx.prepare(
             "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
              VALUES (?, ?, ?, ?, ?, 0, ?)"
         )?;
-        
-        let mut dir_stmt = tx.prepare(
-            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
-        )?;
-
         let mut check_dir_stmt = tx.prepare(
             "SELECT id FROM directories WHERE path = ?"
         )?;
-        
+
         let mut total_indexed = 0;
-        
+
         for root in roots {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            
-            let root_name = root.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-                
+
             let root_path_str = root.to_string_lossy().into_owned();
             let root_id = if let Ok(id) = check_dir_stmt.query_row([&root_path_str], |row| row.get::<_, i64>(0)) {
                 id
             } else {
+                let name = root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root_path_str.clone());
                 tx.execute(
                     "INSERT INTO directories (parent_id, name, path) VALUES (NULL, ?, ?)",
-                    [
-                        &root_name,
-                        &root_path_str,
-                    ],
+                    [&name, &root_path_str],
                 )?;
                 tx.last_insert_rowid()
             };
             dir_map.insert(root.to_path_buf(), root_id);
-            
-            let mut stack = vec![root.to_path_buf()];
-            
-            while let Some(current_dir) = stack.pop() {
+
+            // Collect child dirs for this root so we can process them
+            let mut child_stack = vec![root.to_path_buf()];
+
+            while let Some(current_dir) = child_stack.pop() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                
+
                 let parent_id = *dir_map.get(&current_dir).unwrap_or(&root_id);
-                
+
                 if let Ok(entries) = std::fs::read_dir(&current_dir) {
                     for entry in entries.filter_map(|e| e.ok()) {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
-                        
+
                         let path = entry.path();
-                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        
+                        let name = match path.file_name().and_then(|n| n.to_str()) {
+                            Some(n) => n.to_string(),
+                            None => continue,
+                        };
+
                         if path.is_dir() {
-                            let dir_name = name.clone();
-                            if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                                let path_str = path.to_string_lossy().into_owned();
-                                let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
-                                    id
-                                } else {
-                                    dir_stmt.execute(rusqlite::params![Some(parent_id), Some(dir_name), Some(path_str)])?;
-                                    tx.last_insert_rowid()
-                                };
-                                dir_map.insert(path.clone(), dir_id);
-                                stack.push(path);
+                            if skip_dir(&name) {
+                                continue;
                             }
+                            let path_str = path.to_string_lossy().into_owned();
+                            let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
+                                id
+                            } else {
+                                dir_stmt.execute(rusqlite::params![Some(parent_id), Some(name), Some(path_str)])?;
+                                tx.last_insert_rowid()
+                            };
+                            dir_map.insert(path.clone(), dir_id);
+                            child_stack.push(path);
                         } else if let Ok(meta) = entry.metadata() {
                             let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
                             let modified = meta.modified().ok()
@@ -796,7 +520,7 @@ impl DbManager {
                             let created = meta.created().ok()
                                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                                 .map(|d| d.as_secs()).unwrap_or(0);
-                                
+
                             file_stmt.execute(rusqlite::params![
                                 parent_id,
                                 name,
@@ -805,7 +529,7 @@ impl DbManager {
                                 created as i64,
                                 ext,
                             ])?;
-                            
+
                             total_indexed += 1;
                             if total_indexed % 5000 == 0 {
                                 let _ = progress_tx.send(total_indexed);
@@ -815,9 +539,9 @@ impl DbManager {
                 }
             }
         }
-        
-        file_stmt.finalize()?;
+
         dir_stmt.finalize()?;
+        file_stmt.finalize()?;
         check_dir_stmt.finalize()?;
         tx.commit()?;
         let _ = progress_tx.send(total_indexed);
@@ -841,16 +565,13 @@ impl DbManager {
 
         let tx = conn.transaction()?;
         let mut dir_map = std::collections::HashMap::new();
-
+        let mut dir_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
+        )?;
         let mut file_stmt = tx.prepare(
             "INSERT OR IGNORE INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
              VALUES (?, ?, ?, ?, ?, 0, ?)"
         )?;
-
-        let mut dir_stmt = tx.prepare(
-            "INSERT OR IGNORE INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
-        )?;
-
         let mut check_dir_stmt = tx.prepare(
             "SELECT id FROM directories WHERE path = ?"
         )?;
@@ -862,22 +583,21 @@ impl DbManager {
                 break;
             }
 
-            let root_name = root.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-
             let root_path_str = root.to_string_lossy().into_owned();
             let root_id = if let Ok(id) = check_dir_stmt.query_row([&root_path_str], |row| row.get::<_, i64>(0)) {
                 id
             } else {
-                dir_stmt.execute(rusqlite::params![None::<i64>, &root_name, &root_path_str])?;
+                let name = root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| root_path_str.clone());
+                dir_stmt.execute(rusqlite::params![None::<i64>, &name, &root_path_str])?;
                 tx.last_insert_rowid()
             };
             dir_map.insert(root.to_path_buf(), root_id);
 
-            let mut stack = vec![root.to_path_buf()];
+            let mut child_stack = vec![root.to_path_buf()];
 
-            while let Some(current_dir) = stack.pop() {
+            while let Some(current_dir) = child_stack.pop() {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
@@ -891,21 +611,24 @@ impl DbManager {
                         }
 
                         let path = entry.path();
-                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let name = match path.file_name().and_then(|n| n.to_str()) {
+                            Some(n) => n.to_string(),
+                            None => continue,
+                        };
 
                         if path.is_dir() {
-                            let dir_name = name.clone();
-                            if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
-                                let path_str = path.to_string_lossy().into_owned();
-                                let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
-                                    id
-                                } else {
-                                    dir_stmt.execute(rusqlite::params![Some(parent_id), Some(dir_name), Some(path_str)])?;
-                                    tx.last_insert_rowid()
-                                };
-                                dir_map.insert(path.clone(), dir_id);
-                                stack.push(path);
+                            if skip_dir(&name) {
+                                continue;
                             }
+                            let path_str = path.to_string_lossy().into_owned();
+                            let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
+                                id
+                            } else {
+                                dir_stmt.execute(rusqlite::params![Some(parent_id), Some(&name), Some(&path_str)])?;
+                                tx.last_insert_rowid()
+                            };
+                            dir_map.insert(path.clone(), dir_id);
+                            child_stack.push(path);
                         } else if let Ok(meta) = entry.metadata() {
                             let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
                             let modified = meta.modified().ok()
@@ -934,8 +657,8 @@ impl DbManager {
             }
         }
 
-        file_stmt.finalize()?;
         dir_stmt.finalize()?;
+        file_stmt.finalize()?;
         check_dir_stmt.finalize()?;
         tx.commit()?;
         let _ = progress_tx.send(total_indexed);
@@ -954,13 +677,13 @@ impl DbManager {
              ORDER BY total_size DESC
              LIMIT 50"
         )?;
-        
+
         let rows = stmt.query_map([], |row| {
             let path_str: String = row.get(0)?;
             let total_size: i64 = row.get(1)?;
             Ok((PathBuf::from(path_str), total_size as u64))
         })?;
-        
+
         let mut results = Vec::new();
         for row in rows {
             if let Ok(res) = row {
@@ -970,4 +693,3 @@ impl DbManager {
         Ok(results)
     }
 }
-
