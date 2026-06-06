@@ -7,6 +7,14 @@ use crate::db::DbManager;
 
 static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum DirectorySizeState {
+    Calculating,
+    Done(u64),
+    Failed,
+}
+
+
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub current_dir: PathBuf,
@@ -77,6 +85,18 @@ pub struct FerrisExplorerApp {
     loading_cache_in_progress: bool,
     loading_cache_done_rx: Option<std::sync::mpsc::Receiver<Result<Vec<VNode>, String>>>,
     search_needs_update: bool,
+
+    // Space Hogger State
+    show_space_hoggers: bool,
+    space_hoggers_results: Vec<(PathBuf, u64)>,
+    space_hoggers_in_progress: bool,
+    space_hoggers_error: Option<String>,
+    space_hogger_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(PathBuf, u64)>, String>>>,
+
+    // Directory Size State
+    dir_sizes: std::collections::HashMap<PathBuf, DirectorySizeState>,
+    dir_size_tx: std::sync::mpsc::Sender<(PathBuf, Result<u64, String>)>,
+    dir_size_rx: std::sync::mpsc::Receiver<(PathBuf, Result<u64, String>)>,
 }
 
 impl FerrisExplorerApp {
@@ -123,6 +143,7 @@ impl FerrisExplorerApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let (search_tx, search_rx) = std::sync::mpsc::channel();
 
+        let (dir_size_tx, dir_size_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             tabs: vec![first_tab],
             active_tab_idx: 0,
@@ -143,6 +164,14 @@ impl FerrisExplorerApp {
             loading_cache_in_progress: false,
             loading_cache_done_rx: None,
             search_needs_update: false,
+            show_space_hoggers: false,
+            space_hoggers_results: Vec::new(),
+            space_hoggers_in_progress: false,
+            space_hoggers_error: None,
+            space_hogger_rx: None,
+            dir_sizes: std::collections::HashMap::new(),
+            dir_size_tx,
+            dir_size_rx,
         };
         app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
         app
@@ -235,6 +264,53 @@ impl eframe::App for FerrisExplorerApp {
                     Err(err) => {
                         self.indexing_status = format!("Load Error: {}", err);
                     }
+                }
+            }
+        }
+
+        // Handle completion of Space Hogger calculations
+        if let Some(rx) = &self.space_hogger_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.space_hoggers_in_progress = false;
+                self.space_hogger_rx = None;
+                match res {
+                    Ok(results) => {
+                        self.space_hoggers_results = results;
+                    }
+                    Err(err) => {
+                        self.space_hoggers_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        // Process incoming directory size calculations
+        while let Ok((path, res)) = self.dir_size_rx.try_recv() {
+            match res {
+                Ok(size) => {
+                    self.dir_sizes.insert(path.clone(), DirectorySizeState::Done(size));
+                    for tab in &mut self.tabs {
+                        for node in &mut tab.items {
+                            if node.is_dir && node.path == path {
+                                node.size = size;
+                            }
+                        }
+                        for node in &mut tab.system_search_results {
+                            if node.is_dir && node.path == path {
+                                node.size = size;
+                            }
+                        }
+                    }
+                    for (_, tab) in &mut self.detached_tabs {
+                        for node in &mut tab.items {
+                            if node.is_dir && node.path == path {
+                                node.size = size;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.dir_sizes.insert(path, DirectorySizeState::Failed);
                 }
             }
         }
@@ -515,7 +591,7 @@ impl eframe::App for FerrisExplorerApp {
                                 active_tab.system_search_query = query.clone();
                                 active_tab.system_search_results.clear();
 
-                                let root = crate::sys::get_home_dir();
+                                let root = active_tab.current_dir.clone();
                                 let tx = self.search_tx.clone();
                                 let query_id = query.clone();
 
@@ -570,6 +646,17 @@ impl eframe::App for FerrisExplorerApp {
                     active_tab.refresh(provider);
                 }
 
+                ui.add_space(10.0);
+                ui.heading("Drives");
+                ui.separator();
+                for drive in crate::sys::get_drives() {
+                    let name = drive.to_string_lossy().into_owned();
+                    if ui.selectable_label(false, &name).clicked() {
+                        active_tab.current_dir = drive;
+                        active_tab.refresh(provider);
+                    }
+                }
+
                 ui.add_space(30.0);
                 ui.heading("Offline Index");
                 ui.separator();
@@ -615,7 +702,7 @@ impl eframe::App for FerrisExplorerApp {
                         self.progress_rx = Some(p_rx);
                         self.done_rx = Some(d_rx);
                         
-                        let search_root = crate::sys::get_home_dir();
+                        let search_root = active_tab.current_dir.clone();
                         let use_compressed = self.use_compressed_format;
                         
                         std::thread::spawn(move || {
@@ -624,11 +711,123 @@ impl eframe::App for FerrisExplorerApp {
                                 DbManager::build_compressed_index(&gz_path, &search_root, cancel, p_tx)
                             } else {
                                 let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                if db_path.exists() {
+                                    let _ = std::fs::remove_file(&db_path);
+                                }
                                 DbManager::index_directory_to_sqlite(&db_path, &search_root, cancel, p_tx)
                             }.map_err(|e| e.to_string());
                             let _ = d_tx.send(res);
                         });
                     }
+
+                    if ui.button("Index All Drives").clicked() {
+                        self.indexing_in_progress = true;
+                        self.indexing_status = "Starting indexer (All Drives)...".to_string();
+                        
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.indexing_cancel_flag = Some(cancel.clone());
+                        
+                        let (p_tx, p_rx) = std::sync::mpsc::channel();
+                        let (d_tx, d_rx) = std::sync::mpsc::channel();
+                        
+                        self.progress_rx = Some(p_rx);
+                        self.done_rx = Some(d_rx);
+                        
+                        let roots = crate::sys::get_drives();
+                        let use_compressed = self.use_compressed_format;
+                        
+                        std::thread::spawn(move || {
+                            let res = if use_compressed {
+                                let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                                DbManager::build_compressed_index_multi(&gz_path, &roots, cancel, p_tx)
+                            } else {
+                                let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                if db_path.exists() {
+                                    let _ = std::fs::remove_file(&db_path);
+                                }
+                                DbManager::index_multiple_to_sqlite(&db_path, &roots, cancel, p_tx)
+                            }.map_err(|e| e.to_string());
+                            let _ = d_tx.send(res);
+                        });
+                    }
+
+                    if ui.button("Append to Index").clicked() {
+                        self.indexing_in_progress = true;
+                        self.indexing_status = "Appending to index...".to_string();
+                        
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.indexing_cancel_flag = Some(cancel.clone());
+                        
+                        let (p_tx, p_rx) = std::sync::mpsc::channel();
+                        let (d_tx, d_rx) = std::sync::mpsc::channel();
+                        
+                        self.progress_rx = Some(p_rx);
+                        self.done_rx = Some(d_rx);
+                        
+                        let search_root = active_tab.current_dir.clone();
+                        let use_compressed = self.use_compressed_format;
+                        
+                        std::thread::spawn(move || {
+                            let res = if use_compressed {
+                                let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                                DbManager::append_compressed_index(&gz_path, &search_root, cancel, p_tx)
+                            } else {
+                                let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                DbManager::index_directory_to_sqlite(&db_path, &search_root, cancel, p_tx)
+                            }.map_err(|e| e.to_string());
+                            let _ = d_tx.send(res);
+                        });
+                    }
+                }
+
+                ui.add_space(15.0);
+                ui.separator();
+                ui.add_space(4.0);
+                if ui.button("📊 Space Hoggers Finder").clicked() {
+                    self.show_space_hoggers = true;
+                    self.space_hoggers_in_progress = true;
+                    self.space_hoggers_error = None;
+                    self.space_hoggers_results.clear();
+                    
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.space_hogger_rx = Some(rx);
+                    
+                    let use_compressed = self.use_compressed_format;
+                    
+                    std::thread::spawn(move || {
+                        let res = if use_compressed {
+                            let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                            if !gz_path.exists() {
+                                Err("Compressed index file (.json.gz) does not exist. Please build the index first.".to_string())
+                            } else {
+                                DbManager::load_compressed_index(&gz_path)
+                                    .map(|nodes| {
+                                        let mut dir_sizes = std::collections::HashMap::new();
+                                        for node in &nodes {
+                                            if !node.is_dir {
+                                                if let Some(parent) = node.path.parent() {
+                                                    *dir_sizes.entry(parent.to_path_buf()).or_insert(0u64) += node.size;
+                                                }
+                                            }
+                                        }
+                                        let mut space_hoggers: Vec<(PathBuf, u64)> = dir_sizes.into_iter().collect();
+                                        space_hoggers.sort_by(|a, b| b.1.cmp(&a.1));
+                                        space_hoggers.truncate(50);
+                                        space_hoggers
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
+                        } else {
+                            let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                            if !db_path.exists() {
+                                Err("SQLite index file (.db) does not exist. Please build the index first.".to_string())
+                            } else {
+                                DbManager::query_space_hoggers_from_sqlite(&db_path)
+                                    .map_err(|e| e.to_string())
+                            }
+                        };
+                        let _ = tx.send(res);
+                    });
                 }
             });
 
@@ -649,6 +848,18 @@ impl eframe::App for FerrisExplorerApp {
                     ui.label(format!("Type: {}", if node.is_dir { "Directory" } else { "File" }));
                     ui.add_space(8.0);
                     
+                    let reveal_label = if cfg!(target_os = "windows") {
+                        "Reveal in Explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "Reveal in Finder"
+                    } else {
+                        "Reveal in File Manager"
+                    };
+                    if ui.button(reveal_label).clicked() {
+                        let _ = crate::sys::reveal_in_finder(&node.path);
+                    }
+                    ui.add_space(4.0);
+
                     if !node.is_dir {
                         if ui.button("Launch File").clicked() {
                             Self::launch_file(&node.path);
@@ -669,6 +880,12 @@ impl eframe::App for FerrisExplorerApp {
                                 active_tab.analyzing = false;
                             }
                         }
+                    }
+                    
+                    ui.add_space(8.0);
+                    if ui.button("Delete (Destructive)").clicked() {
+                        let _ = futures::executor::block_on(provider.remove(&node.path, true));
+                        active_tab.refresh(provider);
                     }
                 } else {
                     ui.weak("Select a file or folder to view details.");
@@ -750,18 +967,23 @@ impl eframe::App for FerrisExplorerApp {
                     .cloned()
                     .collect()
             };
-
             if !filtered_items.is_empty() {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    let total_width = ui.available_width() - 60.0;
+                    let col_name_w = total_width * 0.55;
+                    let col_size_w = total_width * 0.15;
+                    let col_type_w = total_width * 0.15;
+                    let col_actions_w = total_width * 0.15;
+
                     egui::Grid::new("files_grid")
                         .num_columns(4)
                         .spacing([20.0, 8.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            ui.strong("Name");
-                            ui.strong("Size");
-                            ui.strong("Type");
-                            ui.strong("Actions");
+                            ui.add_sized([col_name_w, 20.0], egui::Label::new(egui::RichText::new("Name").strong()));
+                            ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("Size").strong()));
+                            ui.add_sized([col_type_w, 20.0], egui::Label::new(egui::RichText::new("Type").strong()));
+                            ui.add_sized([col_actions_w, 20.0], egui::Label::new(egui::RichText::new("Actions").strong()));
                             ui.end_row();
 
                             for node in filtered_items {
@@ -771,7 +993,7 @@ impl eframe::App for FerrisExplorerApp {
                                 let prefix = if node.is_dir { "[D] " } else { "[F] " };
                                 let label_text = format!("{}{}", prefix, node.name);
                                 
-                                let response = ui.selectable_label(is_selected, &label_text);
+                                let response = ui.add_sized([col_name_w, 20.0], egui::SelectableLabel::new(is_selected, &label_text));
                                 if response.clicked() {
                                     active_tab.selected_node = Some(node.clone());
                                 }
@@ -787,24 +1009,69 @@ impl eframe::App for FerrisExplorerApp {
                                     }
                                 }
 
-                                ui.label(if node.is_dir { "-".to_string() } else { Self::format_size(node.size) });
-                                ui.label(if node.is_dir { "Folder" } else { "File" });
-
-                                ui.horizontal(|ui| {
-                                    if node.is_dir {
-                                        if ui.small_button("Open").clicked() {
-                                            active_tab.system_search_active = false;
-                                            self.disk_index_active = false;
-                                            active_tab.search_query.clear();
-                                            active_tab.current_dir = node.path.clone();
-                                            active_tab.refresh(provider);
+                                if node.is_dir {
+                                    let state = self.dir_sizes.get(&node.path).cloned();
+                                    match state {
+                                        Some(DirectorySizeState::Done(size)) => {
+                                            ui.add_sized([col_size_w, 20.0], egui::Label::new(Self::format_size(size)));
                                         }
-                                    } else {
-                                        if ui.small_button("Open").clicked() {
-                                            Self::launch_file(&node.path);
+                                        Some(DirectorySizeState::Calculating) => {
+                                            ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("[Calculating]").weak()));
+                                        }
+                                        Some(DirectorySizeState::Failed) => {
+                                            ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("[Error]").color(egui::Color32::RED)));
+                                        }
+                                        None => {
+                                            self.dir_sizes.insert(node.path.clone(), DirectorySizeState::Calculating);
+                                            let tx = self.dir_size_tx.clone();
+                                            let path = node.path.clone();
+                                            std::thread::spawn(move || {
+                                                let mut size = 0;
+                                                let mut stack = vec![path.clone()];
+                                                while let Some(curr) = stack.pop() {
+                                                    if let Ok(entries) = std::fs::read_dir(curr) {
+                                                        for entry in entries.flatten() {
+                                                            if let Ok(meta) = entry.metadata() {
+                                                                if meta.is_dir() {
+                                                                    stack.push(entry.path());
+                                                                } else {
+                                                                    size += meta.len();
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                let _ = tx.send((path, Ok(size)));
+                                            });
+                                            ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("[Calculating]").weak()));
                                         }
                                     }
-                                });
+                                } else {
+                                    ui.add_sized([col_size_w, 20.0], egui::Label::new(Self::format_size(node.size)));
+                                }
+
+                                let type_str = if node.is_dir { "Folder".to_string() } else { "File".to_string() };
+                                ui.add_sized([col_type_w, 20.0], egui::Label::new(type_str));
+
+                                ui.allocate_ui_with_layout(
+                                    egui::Vec2::new(col_actions_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if node.is_dir {
+                                            if ui.small_button("Open").clicked() {
+                                                active_tab.system_search_active = false;
+                                                self.disk_index_active = false;
+                                                active_tab.search_query.clear();
+                                                active_tab.current_dir = node.path.clone();
+                                                active_tab.refresh(provider);
+                                            }
+                                        } else {
+                                            if ui.small_button("Open").clicked() {
+                                                Self::launch_file(&node.path);
+                                            }
+                                        }
+                                    }
+                                );
 
                                 ui.end_row();
                             }
@@ -870,48 +1137,76 @@ impl eframe::App for FerrisExplorerApp {
                             ui.weak("No files found.");
                         } else {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                egui::Grid::new("detached_grid").num_columns(4).spacing([20.0, 8.0]).show(ui, |ui| {
-                                    ui.strong("Name");
-                                    ui.strong("Size");
-                                    ui.strong("Type");
-                                    ui.strong("Actions");
-                                    ui.end_row();
-                                    
-                                    for node in filtered {
-                                        let prefix = if node.is_dir { "[D] " } else { "[F] " };
-                                        
-                                        let response = ui.selectable_label(false, format!("{}{}", prefix, node.name));
-                                        if response.double_clicked() {
-                                            if node.is_dir {
-                                                tab.current_dir = node.path.clone();
-                                                if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
-                                                    tab.items = nodes;
-                                                }
-                                                let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
-                                            } else {
-                                                Self::launch_file(&node.path);
-                                            }
-                                        }
-                                        
-                                        ui.label(if node.is_dir { "-".to_string() } else { FerrisExplorerApp::format_size(node.size) });
-                                        ui.label(if node.is_dir { "Folder" } else { "File" });
-                                        
-                                        if node.is_dir {
-                                            if ui.small_button("Open").clicked() {
-                                                tab.current_dir = node.path.clone();
-                                                if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
-                                                    tab.items = nodes;
-                                                }
-                                                let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
-                                            }
-                                        } else {
-                                            if ui.small_button("Open").clicked() {
-                                                Self::launch_file(&node.path);
-                                            }
-                                        }
+                                let total_width = ui.available_width() - 60.0;
+                                let col_name_w = total_width * 0.55;
+                                let col_size_w = total_width * 0.15;
+                                let col_type_w = total_width * 0.15;
+                                let col_actions_w = total_width * 0.15;
+
+                                egui::Grid::new("detached_grid")
+                                    .num_columns(4)
+                                    .spacing([20.0, 8.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.add_sized([col_name_w, 20.0], egui::Label::new(egui::RichText::new("Name").strong()));
+                                        ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("Size").strong()));
+                                        ui.add_sized([col_type_w, 20.0], egui::Label::new(egui::RichText::new("Type").strong()));
+                                        ui.add_sized([col_actions_w, 20.0], egui::Label::new(egui::RichText::new("Actions").strong()));
                                         ui.end_row();
-                                    }
-                                });
+                                        
+                                        for node in filtered {
+                                            let prefix = if node.is_dir { "[D] " } else { "[F] " };
+                                            let label_text = format!("{}{}", prefix, node.name);
+                                            
+                                            let response = ui.add_sized([col_name_w, 20.0], egui::SelectableLabel::new(false, &label_text));
+                                            if response.double_clicked() {
+                                                if node.is_dir {
+                                                    tab.current_dir = node.path.clone();
+                                                    if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
+                                                        tab.items = nodes;
+                                                    }
+                                                    let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                                } else {
+                                                    Self::launch_file(&node.path);
+                                                }
+                                            }
+                                            
+                                            let size_str = if node.is_dir {
+                                                if node.size > 0 {
+                                                    FerrisExplorerApp::format_size(node.size)
+                                                } else {
+                                                    "-".to_string()
+                                                }
+                                            } else {
+                                                FerrisExplorerApp::format_size(node.size)
+                                            };
+                                            ui.add_sized([col_size_w, 20.0], egui::Label::new(size_str));
+
+                                            let type_str = if node.is_dir { "Folder".to_string() } else { "File".to_string() };
+                                            ui.add_sized([col_type_w, 20.0], egui::Label::new(type_str));
+                                            
+                                            ui.allocate_ui_with_layout(
+                                                egui::Vec2::new(col_actions_w, 20.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if node.is_dir {
+                                                        if ui.small_button("Open").clicked() {
+                                                            tab.current_dir = node.path.clone();
+                                                            if let Ok(nodes) = futures::executor::block_on(provider.read_dir(&tab.current_dir)) {
+                                                                tab.items = nodes;
+                                                            }
+                                                            let _ = tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
+                                                        }
+                                                    } else {
+                                                        if ui.small_button("Open").clicked() {
+                                                            Self::launch_file(&node.path);
+                                                        }
+                                                    }
+                                                }
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                         }
                     });
@@ -921,6 +1216,121 @@ impl eframe::App for FerrisExplorerApp {
                     }
                 }
             );
+        }
+
+        if self.show_space_hoggers {
+            let mut open = self.show_space_hoggers;
+            let provider = LocalFileProvider;
+            egui::Window::new("Offline Space Hogger Finder 📊")
+                .open(&mut open)
+                .resizable(true)
+                .default_size([700.0, 450.0])
+                .show(ctx, |ui| {
+                    ui.label("This tool lists the largest folders using metadata from the offline search index.");
+                    ui.add_space(4.0);
+                    
+                    if ui.button("🔄 Recalculate space usage").clicked() {
+                        self.space_hoggers_in_progress = true;
+                        self.space_hoggers_error = None;
+                        self.space_hoggers_results.clear();
+                        
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.space_hogger_rx = Some(rx);
+                        
+                        let use_compressed = self.use_compressed_format;
+                        
+                        std::thread::spawn(move || {
+                            let res = if use_compressed {
+                                let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+                                if !gz_path.exists() {
+                                    Err("Compressed index file (.json.gz) does not exist. Please build the index first.".to_string())
+                                } else {
+                                    DbManager::load_compressed_index(&gz_path)
+                                        .map(|nodes| {
+                                            let mut dir_sizes = std::collections::HashMap::new();
+                                            for node in &nodes {
+                                                if !node.is_dir {
+                                                    if let Some(parent) = node.path.parent() {
+                                                        *dir_sizes.entry(parent.to_path_buf()).or_insert(0u64) += node.size;
+                                                    }
+                                                }
+                                            }
+                                            let mut space_hoggers: Vec<(PathBuf, u64)> = dir_sizes.into_iter().collect();
+                                            space_hoggers.sort_by(|a, b| b.1.cmp(&a.1));
+                                            space_hoggers.truncate(50);
+                                            space_hoggers
+                                        })
+                                        .map_err(|e| e.to_string())
+                                }
+                            } else {
+                                let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
+                                if !db_path.exists() {
+                                    Err("SQLite index file (.db) does not exist. Please build the index first.".to_string())
+                                } else {
+                                    DbManager::query_space_hoggers_from_sqlite(&db_path)
+                                        .map_err(|e| e.to_string())
+                                }
+                            };
+                            let _ = tx.send(res);
+                        });
+                    }
+                    ui.separator();
+                    
+                    if self.space_hoggers_in_progress {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Analyzing offline index...");
+                        });
+                    } else if let Some(err) = &self.space_hoggers_error {
+                        ui.colored_label(egui::Color32::RED, format!("Error: {}", err));
+                    } else if self.space_hoggers_results.is_empty() {
+                        ui.label("No data. Ensure your index is built and click Recalculate.");
+                    } else {
+                        ui.label("Top Space-Hogging Directories:");
+                        ui.add_space(4.0);
+                        
+                        let total_w = ui.available_width() - 40.0;
+                        let col_path_w = total_w * 0.70;
+                        let col_size_w = total_w * 0.15;
+                        let col_act_w = total_w * 0.15;
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Grid::new("space_hoggers_grid")
+                                .num_columns(3)
+                                .spacing([15.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.add_sized([col_path_w, 20.0], egui::Label::new(egui::RichText::new("Directory Path").strong()));
+                                    ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("Size").strong()));
+                                    ui.add_sized([col_act_w, 20.0], egui::Label::new(egui::RichText::new("Action").strong()));
+                                    ui.end_row();
+                                    
+                                    let results = self.space_hoggers_results.clone();
+                                    for (path, size) in results {
+                                        ui.add_sized([col_path_w, 20.0], egui::Label::new(path.to_string_lossy().to_string()).truncate());
+                                        ui.add_sized([col_size_w, 20.0], egui::Label::new(Self::format_size(size)));
+                                        
+                                        ui.allocate_ui_with_layout(
+                                            egui::Vec2::new(col_act_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Go To").clicked() {
+                                                    let active_tab = &mut self.tabs[self.active_tab_idx];
+                                                    active_tab.system_search_active = false;
+                                                    self.disk_index_active = false;
+                                                    active_tab.search_query.clear();
+                                                    active_tab.current_dir = path.clone();
+                                                    active_tab.refresh(&provider);
+                                                }
+                                            }
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                });
+            self.show_space_hoggers = open;
         }
     }
 }

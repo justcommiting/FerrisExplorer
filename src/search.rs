@@ -11,19 +11,6 @@ impl QueryCompiler {
         let query_lower = query.to_lowercase();
         let name_lower = name.to_lowercase();
         
-        let mut query_chars = query_lower.chars();
-        let mut current_search = query_chars.next();
-        
-        for c in name_lower.chars() {
-            if let Some(target) = current_search {
-                if c == target {
-                    current_search = query_chars.next();
-                }
-            } else {
-                return true; // Match completed
-            }
-        }
-        
-        current_search.is_none()
+        name_lower.contains(&query_lower)
     }
 }
