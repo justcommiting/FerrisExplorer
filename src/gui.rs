@@ -174,6 +174,20 @@ impl FerrisExplorerApp {
             dir_size_rx,
         };
         app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
+
+        // Auto-load the compressed index into memory on startup so searches work immediately
+        let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
+        if gz_path.exists() {
+            app.loading_cache_in_progress = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.loading_cache_done_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = DbManager::load_compressed_index(&gz_path)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+        }
+
         app
     }
 
@@ -615,6 +629,7 @@ impl eframe::App for FerrisExplorerApp {
             .resizable(true)
             .default_width(160.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
                 let active_tab = &mut self.tabs[self.active_tab_idx];
                 ui.heading("Favorites");
                 ui.separator();
@@ -751,9 +766,9 @@ impl eframe::App for FerrisExplorerApp {
                         });
                     }
 
-                    if ui.button("Append to Index").clicked() {
+                    if ui.button("Append to Index (All Drives)").clicked() {
                         self.indexing_in_progress = true;
-                        self.indexing_status = "Appending to index...".to_string();
+                        self.indexing_status = "Appending to index (All Drives)...".to_string();
                         
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         self.indexing_cancel_flag = Some(cancel.clone());
@@ -764,16 +779,16 @@ impl eframe::App for FerrisExplorerApp {
                         self.progress_rx = Some(p_rx);
                         self.done_rx = Some(d_rx);
                         
-                        let search_root = active_tab.current_dir.clone();
+                        let roots = crate::sys::get_drives();
                         let use_compressed = self.use_compressed_format;
                         
                         std::thread::spawn(move || {
                             let res = if use_compressed {
                                 let gz_path = crate::sys::get_home_dir().join(".ferris_explorer_index.json.gz");
-                                DbManager::append_compressed_index(&gz_path, &search_root, cancel, p_tx)
+                                DbManager::append_compressed_index_multi(&gz_path, &roots, cancel, p_tx)
                             } else {
                                 let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
-                                DbManager::index_directory_to_sqlite(&db_path, &search_root, cancel, p_tx)
+                                DbManager::append_multiple_to_sqlite(&db_path, &roots, cancel, p_tx)
                             }.map_err(|e| e.to_string());
                             let _ = d_tx.send(res);
                         });
@@ -829,6 +844,7 @@ impl eframe::App for FerrisExplorerApp {
                         let _ = tx.send(res);
                     });
                 }
+                });
             });
 
         // --- RIGHT PANEL: Previews & Disk Analyzer ---

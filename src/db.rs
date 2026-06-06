@@ -1,4 +1,5 @@
 use rusqlite::{Connection, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA_SQL: &str = r#"
@@ -457,6 +458,141 @@ impl DbManager {
         Ok(total_indexed)
     }
 
+    /// Loads existing compressed index and appends new files/dirs from multiple roots.
+    /// Deduplicates by full path so previously indexed entries are not duplicated.
+    pub fn append_compressed_index_multi(
+        dest_path: &Path,
+        roots: &[PathBuf],
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress_tx: std::sync::mpsc::Sender<usize>,
+    ) -> std::result::Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        // Load existing nodes + build set of known paths for dedup
+        let mut known_paths = HashSet::new();
+        let mut nodes = if dest_path.exists() {
+            let existing = Self::load_compressed_index(dest_path).unwrap_or_default();
+            for node in &existing {
+                known_paths.insert(node.path.clone());
+            }
+            existing
+        } else {
+            Vec::new()
+        };
+        let original_count = nodes.len();
+
+        let mut stack: Vec<PathBuf> = roots.iter().cloned().collect();
+        stack.reverse();
+
+        let mut total_indexed = 0;
+
+        while let Some(current_dir) = stack.pop() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(total_indexed);
+            }
+
+            if let Ok(entries) = std::fs::read_dir(&current_dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(total_indexed);
+                    }
+
+                    let path = entry.path();
+                    if known_paths.contains(&path) {
+                        // Skip already-indexed paths
+                        if path.is_dir() {
+                            stack.push(path);
+                        }
+                        continue;
+                    }
+
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+                    if path.is_dir() {
+                        let dir_name = name.clone();
+                        if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
+                            if let Ok(meta) = entry.metadata() {
+                                let modified = meta.modified().ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs()).unwrap_or(0);
+                                let created = meta.created().ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs()).unwrap_or(0);
+
+                                nodes.push(crate::core::VNode {
+                                    name: dir_name,
+                                    path: path.clone(),
+                                    size: 0,
+                                    is_dir: true,
+                                    is_symlink: meta.file_type().is_symlink(),
+                                    modified_at: modified,
+                                    created_at: created,
+                                    readonly: meta.permissions().readonly(),
+                                    mime_type: "inode/directory".to_string(),
+                                });
+                                known_paths.insert(path.clone());
+                            }
+                            stack.push(path);
+                        }
+                    } else if let Ok(meta) = entry.metadata() {
+                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+                        let modified = meta.modified().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs()).unwrap_or(0);
+                        let created = meta.created().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs()).unwrap_or(0);
+
+                        let mime_type = match ext.as_deref() {
+                            Some("rs") => "text/rust".to_string(),
+                            Some("toml") => "text/toml".to_string(),
+                            Some("txt") => "text/plain".to_string(),
+                            Some("md") => "text/markdown".to_string(),
+                            Some("png") => "image/png".to_string(),
+                            Some("jpg") | Some("jpeg") => "image/jpeg".to_string(),
+                            Some("json") => "application/json".to_string(),
+                            _ => "application/octet-stream".to_string(),
+                        };
+
+                        nodes.push(crate::core::VNode {
+                            name,
+                            path: path.clone(),
+                            size: meta.len(),
+                            is_dir: false,
+                            is_symlink: meta.file_type().is_symlink(),
+                            modified_at: modified,
+                            created_at: created,
+                            readonly: meta.permissions().readonly(),
+                            mime_type,
+                        });
+                        known_paths.insert(path);
+
+                        total_indexed += 1;
+                        if total_indexed % 5000 == 0 {
+                            let _ = progress_tx.send(total_indexed);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(total_indexed);
+        }
+
+        // Only write if we actually added new entries
+        if nodes.len() > original_count {
+            if let Some(parent) = dest_path.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            let file = std::fs::File::create(dest_path)?;
+            let writer = std::io::BufWriter::new(file);
+            let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
+            serde_json::to_writer(encoder, &nodes)?;
+        }
+
+        let _ = progress_tx.send(total_indexed);
+        Ok(total_indexed)
+    }
+
     pub fn build_compressed_index_multi(
         dest_path: &Path,
         roots: &[PathBuf],
@@ -680,6 +816,124 @@ impl DbManager {
             }
         }
         
+        file_stmt.finalize()?;
+        dir_stmt.finalize()?;
+        check_dir_stmt.finalize()?;
+        tx.commit()?;
+        let _ = progress_tx.send(total_indexed);
+        Ok(total_indexed)
+    }
+
+    /// Appends new directories/files from multiple roots into an existing SQLite index,
+    /// skipping paths that are already present (deduplication by path).
+    pub fn append_multiple_to_sqlite(
+        db_path: &Path,
+        roots: &[PathBuf],
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress_tx: std::sync::mpsc::Sender<usize>,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+
+        let mut conn = Connection::open(db_path)?;
+        DbManager::init_db(&conn)?;
+
+        let tx = conn.transaction()?;
+        let mut dir_map = std::collections::HashMap::new();
+
+        let mut file_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
+             VALUES (?, ?, ?, ?, ?, 0, ?)"
+        )?;
+
+        let mut dir_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
+        )?;
+
+        let mut check_dir_stmt = tx.prepare(
+            "SELECT id FROM directories WHERE path = ?"
+        )?;
+
+        let mut total_indexed = 0;
+
+        for root in roots {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+
+            let root_name = root.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.to_string_lossy().into_owned());
+
+            let root_path_str = root.to_string_lossy().into_owned();
+            let root_id = if let Ok(id) = check_dir_stmt.query_row([&root_path_str], |row| row.get::<_, i64>(0)) {
+                id
+            } else {
+                dir_stmt.execute(rusqlite::params![None::<i64>, &root_name, &root_path_str])?;
+                tx.last_insert_rowid()
+            };
+            dir_map.insert(root.to_path_buf(), root_id);
+
+            let mut stack = vec![root.to_path_buf()];
+
+            while let Some(current_dir) = stack.pop() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+
+                let parent_id = *dir_map.get(&current_dir).unwrap_or(&root_id);
+
+                if let Ok(entries) = std::fs::read_dir(&current_dir) {
+                    for entry in entries.filter_map(|e| e.ok()) {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let path = entry.path();
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+                        if path.is_dir() {
+                            let dir_name = name.clone();
+                            if !dir_name.starts_with('.') && dir_name != "Library" && dir_name != "node_modules" && dir_name != "target" {
+                                let path_str = path.to_string_lossy().into_owned();
+                                let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
+                                    id
+                                } else {
+                                    dir_stmt.execute(rusqlite::params![Some(parent_id), Some(dir_name), Some(path_str)])?;
+                                    tx.last_insert_rowid()
+                                };
+                                dir_map.insert(path.clone(), dir_id);
+                                stack.push(path);
+                            }
+                        } else if let Ok(meta) = entry.metadata() {
+                            let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+                            let modified = meta.modified().ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs()).unwrap_or(0);
+                            let created = meta.created().ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs()).unwrap_or(0);
+
+                            file_stmt.execute(rusqlite::params![
+                                parent_id,
+                                name,
+                                meta.len() as i64,
+                                modified as i64,
+                                created as i64,
+                                ext,
+                            ])?;
+
+                            total_indexed += 1;
+                            if total_indexed % 5000 == 0 {
+                                let _ = progress_tx.send(total_indexed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         file_stmt.finalize()?;
         dir_stmt.finalize()?;
         check_dir_stmt.finalize()?;
