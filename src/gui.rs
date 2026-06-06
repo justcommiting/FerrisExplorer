@@ -1,7 +1,7 @@
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use crate::core::{LocalFileProvider, FileProvider, VNode};
-use crate::search::QueryCompiler;
+use crate::search::{QueryCompiler, ParsedQuery, filter_and_rank};
 use crate::tab::{Tab, DirectorySizeState, ViewportMessage};
 use crate::analyzer::{StorageAnalyzer, TreemapNode};
 use crate::db::DbManager;
@@ -11,7 +11,6 @@ static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 pub struct FerrisExplorerApp {
     tabs: Vec<Tab>,
     active_tab_idx: usize,
-    provider: LocalFileProvider,
     detached_tabs: Vec<(egui::ViewportId, Tab)>,
     
     // Communication channels
@@ -56,6 +55,16 @@ pub struct FerrisExplorerApp {
     // Sort state for the file grid
     sort_by_size: bool,
     sort_descending: bool,
+
+    // Saved searches
+    saved_searches: Vec<String>,
+
+    // Search history (last 30 queries, persisted)
+    search_history: Vec<String>,
+    show_history: bool,
+
+    // Confirmation state for destructive operations
+    confirm_delete_dir: Option<(PathBuf, PathBuf)>, // (dir_to_delete, parent_to_navigate_to)
 }
 
 impl FerrisExplorerApp {
@@ -106,7 +115,6 @@ impl FerrisExplorerApp {
         let mut app = Self {
             tabs: vec![first_tab],
             active_tab_idx: 0,
-            provider,
             detached_tabs: Vec::new(),
             tx,
             rx,
@@ -135,6 +143,10 @@ impl FerrisExplorerApp {
             visuals_initialized: false,
             sort_by_size: false,
             sort_descending: false,
+            saved_searches: Self::load_saved_searches(),
+            search_history: Self::load_search_history(),
+            show_history: false,
+            confirm_delete_dir: None,
         };
         app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
 
@@ -170,16 +182,67 @@ impl FerrisExplorerApp {
     }
 
     fn launch_file(path: &Path) {
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(path).spawn();
-        
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(&["/C", "start", &path.to_string_lossy()])
-            .spawn();
+        let result = match std::env::consts::OS {
+            "macos" => std::process::Command::new("open").arg(path).spawn(),
+            "windows" => std::process::Command::new("cmd")
+                .args(&["/C", "start", &path.to_string_lossy()])
+                .spawn(),
+            _ => std::process::Command::new("xdg-open").arg(path).spawn(),
+        };
+        if let Err(e) = result {
+            eprintln!("Failed to launch file '{}': {e}", path.display());
+        }
+    }
 
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    fn load_saved_searches() -> Vec<String> {
+        let path = crate::sys::get_home_dir().join(".ferris_explorer_saved_searches.json");
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            serde_json::from_str(&content).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn save_saved_searches(searches: &[String]) {
+        let path = crate::sys::get_home_dir().join(".ferris_explorer_saved_searches.json");
+        if let Ok(json) = serde_json::to_string(searches) {
+            if let Err(e) = std::fs::write(&path, &json) {
+                eprintln!("Failed to save searches: {e}");
+            }
+        }
+    }
+
+    fn load_search_history() -> Vec<String> {
+        let path = crate::sys::get_home_dir().join(".ferris_explorer_search_history.json");
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            serde_json::from_str(&content).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn save_search_history(history: &[String]) {
+        let path = crate::sys::get_home_dir().join(".ferris_explorer_search_history.json");
+        if let Ok(json) = serde_json::to_string(history) {
+            if let Err(e) = std::fs::write(&path, &json) {
+                eprintln!("Failed to save search history: {e}");
+            }
+        }
+    }
+
+    fn push_search_history(history: &mut Vec<String>, query: String) {
+        if query.is_empty() {
+            return;
+        }
+        // Remove duplicate if exists
+        if let Some(pos) = history.iter().position(|h| *h == query) {
+            history.remove(pos);
+        }
+        // Add to front
+        history.insert(0, query);
+        // Keep last 30
+        history.truncate(30);
+        Self::save_search_history(history);
     }
 }
 
@@ -222,19 +285,15 @@ impl eframe::App for FerrisExplorerApp {
                         self.compressed_index_cache = Some(nodes);
                         let active_tab = &mut self.tabs[self.active_tab_idx];
                         if !active_tab.search_query.is_empty() {
-                            let query = active_tab.search_query.clone();
+                            let parsed = ParsedQuery::parse(&active_tab.search_query);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
                             if let Some(cached_nodes) = &self.compressed_index_cache {
-                                let mut results = Vec::new();
-                                for node in cached_nodes {
-                                    if QueryCompiler::fuzzy_match(&node.name, &query) {
-                                        results.push(node.clone());
-                                        if results.len() >= 200 {
-                                            break;
-                                        }
-                                    }
-                                }
+                                let results = filter_and_rank(cached_nodes.clone(), &parsed, now);
                                 active_tab.system_search_results = results;
-                                active_tab.system_search_query = query;
+                                active_tab.system_search_query = active_tab.search_query.clone();
                             }
                         }
                     }
@@ -336,6 +395,39 @@ impl eframe::App for FerrisExplorerApp {
                         self.indexing_status = format!("Failed: {}", err);
                     }
                 }
+            }
+        }
+
+        // ── Delete Directory Confirmation Modal ──
+        if let Some((ref dir, ref parent)) = self.confirm_delete_dir.clone() {
+            let mut open = true;
+            egui::Window::new("🗑 Confirm Delete")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("Are you sure you want to permanently delete:"));
+                    ui.label(egui::RichText::new(dir.to_string_lossy().to_string()).strong());
+                    ui.label("This action cannot be undone. All files and subfolders will be deleted.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes, Delete").clicked() {
+                            if let Err(e) = futures::executor::block_on(LocalFileProvider.remove(dir, true)) {
+                                eprintln!("Failed to delete directory: {e}");
+                            }
+                            let active_tab = &mut self.tabs[self.active_tab_idx];
+                            active_tab.current_dir = parent.clone();
+                            active_tab.refresh(&LocalFileProvider);
+                            self.confirm_delete_dir = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_delete_dir = None;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_delete_dir = None;
             }
         }
 
@@ -491,12 +583,29 @@ impl eframe::App for FerrisExplorerApp {
 
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut active_tab.search_query)
-                            .hint_text("Search here...")
-                            .desired_width(180.0),
+                            .hint_text("Search here... (type:pdf size:>1mb modified:<7d)")
+                            .desired_width(240.0),
                     );
+
+                    // Save to history on Enter
+                    if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        Self::push_search_history(&mut self.search_history, active_tab.search_query.clone());
+                        trigger_search = true;
+                    }
+                    // Also trigger on Enter while focused
+                    if search_resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        Self::push_search_history(&mut self.search_history, active_tab.search_query.clone());
+                        trigger_search = true;
+                    }
 
                     if search_resp.changed() {
                         trigger_search = true;
+                        self.show_history = !active_tab.search_query.is_empty();
+                    }
+
+                    // Focus the search box to show history
+                    if search_resp.gained_focus() && !active_tab.search_query.is_empty() {
+                        self.show_history = true;
                     }
 
                     // Toggles system background crawler (Fuzzy crawl)
@@ -536,17 +645,14 @@ impl eframe::App for FerrisExplorerApp {
                                 active_tab.system_search_query.clear();
                             } else if self.disk_index_active {
                                 if self.use_compressed_format {
-                                    // 1a. Instant fuzzy query from in-memory compressed cache
+                                    // 1a. Instant filtered + ranked query from in-memory compressed cache
+                                    let parsed = ParsedQuery::parse(&query);
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
                                     if let Some(nodes) = &self.compressed_index_cache {
-                                        let mut results = Vec::new();
-                                        for node in nodes {
-                                            if QueryCompiler::fuzzy_match(&node.name, &query) {
-                                                results.push(node.clone());
-                                                if results.len() >= 200 {
-                                                    break;
-                                                }
-                                            }
-                                        }
+                                        let results = filter_and_rank(nodes.clone(), &parsed, now);
                                         active_tab.system_search_results = results;
                                         active_tab.system_search_query = query;
                                     } else if !self.loading_cache_in_progress {
@@ -564,10 +670,16 @@ impl eframe::App for FerrisExplorerApp {
                                     }
                                 } else {
                                     // 1b. Instant SQL Query from disk file (no crawler thread needed)
+                                    let parsed = ParsedQuery::parse(&query);
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
                                     let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
                                     if db_path.exists() {
-                                        if let Ok(res) = DbManager::query_disk_index(&db_path, &query) {
-                                            active_tab.system_search_results = res;
+                                        if let Ok(res) = DbManager::query_disk_index(&db_path, &parsed) {
+                                            let results = filter_and_rank(res, &parsed, now);
+                                            active_tab.system_search_results = results;
                                             active_tab.system_search_query = query;
                                         }
                                     } else {
@@ -576,7 +688,7 @@ impl eframe::App for FerrisExplorerApp {
                                     }
                                 }
                             } else {
-                                // 2. Async System Crawler thread (real-time walk)
+                                // 2. Async System Crawler thread (real-time walk) with parsed query
                                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                                 active_tab.system_search_cancel = Some(cancel.clone());
                                 active_tab.system_search_query = query.clone();
@@ -585,9 +697,10 @@ impl eframe::App for FerrisExplorerApp {
                                 let root = active_tab.current_dir.clone();
                                 let tx = self.search_tx.clone();
                                 let query_id = query.clone();
+                                let parsed = ParsedQuery::parse(&query);
 
                                 std::thread::spawn(move || {
-                                    crate::search::walk_dir_search(root, query, cancel, tx, query_id);
+                                    crate::search::walk_dir_search(root, parsed, cancel, tx, query_id);
                                 });
                             }
                         } else {
@@ -598,6 +711,29 @@ impl eframe::App for FerrisExplorerApp {
 
                     ui.label("Search:");
                 });
+
+                // Auto-complete dropdown from search history
+                if self.show_history {
+                    let query = active_tab.search_query.to_lowercase();
+                    let matches: Vec<String> = self.search_history.iter()
+                        .filter(|h| h.to_lowercase().contains(&query))
+                        .take(8)
+                        .cloned()
+                        .collect();
+                    if !matches.is_empty() {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            for hist in &matches {
+                                if ui.selectable_label(false, format!("🕐 {hist}")).clicked() {
+                                    active_tab.search_query = hist.clone();
+                                    self.search_needs_update = true;
+                                    self.show_history = false;
+                                }
+                            }
+                        });
+                    } else {
+                        self.show_history = false;
+                    }
+                }
             });
         });
 
@@ -704,7 +840,9 @@ impl eframe::App for FerrisExplorerApp {
                             } else {
                                 let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
                                 if db_path.exists() {
-                                    let _ = std::fs::remove_file(&db_path);
+                                    if let Err(e) = std::fs::remove_file(&db_path) {
+                                        eprintln!("Failed to remove old index file: {e}");
+                                    }
                                 }
                                 DbManager::index_directory_to_sqlite(&db_path, &search_root, cancel, p_tx)
                             }.map_err(|e| e.to_string());
@@ -735,7 +873,9 @@ impl eframe::App for FerrisExplorerApp {
                             } else {
                                 let db_path = crate::sys::get_home_dir().join(".ferris_explorer_index.db");
                                 if db_path.exists() {
-                                    let _ = std::fs::remove_file(&db_path);
+                                    if let Err(e) = std::fs::remove_file(&db_path) {
+                                        eprintln!("Failed to remove old index file: {e}");
+                                    }
                                 }
                                 DbManager::index_multiple_to_sqlite(&db_path, &roots, cancel, p_tx)
                             }.map_err(|e| e.to_string());
@@ -821,6 +961,40 @@ impl eframe::App for FerrisExplorerApp {
                         let _ = tx.send(res);
                     });
                 }
+
+                ui.add_space(15.0);
+                ui.separator();
+                ui.heading("Saved Searches");
+                ui.add_space(4.0);
+                // Save current search query
+                if ui.button("💾 Save Current Search").on_hover_text("Save the current search query for quick access").clicked() {
+                    let query = active_tab.search_query.clone();
+                    if !query.is_empty() && !self.saved_searches.contains(&query) {
+                        self.saved_searches.push(query);
+                        Self::save_saved_searches(&self.saved_searches);
+                    }
+                }
+                // List saved searches with click-to-run and delete
+                let mut to_remove: Option<usize> = None;
+                for (idx, saved) in self.saved_searches.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(false, format!("🔍 {saved}")).clicked() {
+                            active_tab.search_query = saved.clone();
+                            active_tab.system_search_active = true;
+                            self.disk_index_active = false;
+                        }
+                        if ui.small_button("x").on_hover_text("Remove saved search").clicked() {
+                            to_remove = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = to_remove {
+                    self.saved_searches.remove(idx);
+                    Self::save_saved_searches(&self.saved_searches);
+                }
+                if self.saved_searches.is_empty() {
+                    ui.weak("No saved searches.");
+                }
                 });
             });
 
@@ -849,15 +1023,14 @@ impl eframe::App for FerrisExplorerApp {
                     "📂 Reveal in File Manager"
                 };
                 if ui.button(reveal_label).clicked() {
-                    let _ = crate::sys::reveal_in_finder(&active_tab.current_dir);
+                    if let Err(e) = crate::sys::reveal_in_finder(&active_tab.current_dir) {
+                        eprintln!("Reveal in finder failed: {e}");
+                    }
                 }
 
                 if ui.button("🗑 Delete Directory").on_hover_text("Permanently delete the current directory and all its contents").clicked() {
                     if let Some(parent) = active_tab.current_dir.parent() {
-                        let dir = active_tab.current_dir.clone();
-                        active_tab.current_dir = parent.to_path_buf();
-                        let _ = futures::executor::block_on(provider.remove(&dir, true));
-                        active_tab.refresh(provider);
+                        self.confirm_delete_dir = Some((active_tab.current_dir.clone(), parent.to_path_buf()));
                     }
                 }
 
@@ -881,7 +1054,9 @@ impl eframe::App for FerrisExplorerApp {
                         "Reveal in File Manager"
                     };
                     if ui.button(reveal_label).clicked() {
-                        let _ = crate::sys::reveal_in_finder(&node.path);
+                        if let Err(e) = crate::sys::reveal_in_finder(&node.path) {
+                            eprintln!("Reveal in finder failed: {e}");
+                        }
                     }
                     ui.add_space(4.0);
 
@@ -906,8 +1081,61 @@ impl eframe::App for FerrisExplorerApp {
                     
                     ui.add_space(8.0);
                     if ui.button("Delete (Destructive)").clicked() {
-                        let _ = futures::executor::block_on(provider.remove(&node.path, true));
-                        active_tab.refresh(provider);
+                        if let Err(e) = futures::executor::block_on(provider.remove(&node.path, true)) {
+                            eprintln!("Failed to delete '{}': {e}", node.path.display());
+                        }
+                    }
+
+                    // ── File Preview ──
+                    if !node.is_dir {
+                        let ext = node.path.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_lowercase())
+                            .unwrap_or_default();
+
+                        // Image preview
+                        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp") {
+                            if let Ok(img) = image::open(&node.path) {
+                                let (w, h) = (img.width(), img.height());
+                                let rgba = img.to_rgba8();
+                                let pixels = rgba.into_raw();
+                                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    &pixels,
+                                );
+                                let max_w = ui.available_width().max(60.0).min(200.0);
+                                let scale = (max_w / w as f32).min(200.0 / h as f32).min(1.0);
+                                let preview_size = egui::Vec2::new(w as f32 * scale, h as f32 * scale);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.label(egui::RichText::new("Preview").strong());
+                                let texture = ctx.load_texture("preview_img", color_img, Default::default());
+                                ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(preview_size));
+                                ui.label(format!("{w} × {h}"));
+                            }
+                        }
+
+                        // Text preview
+                        if matches!(ext.as_str(), "txt" | "rs" | "py" | "js" | "ts" | "toml" | "json" | "md" | "css" | "html" | "xml" | "yaml" | "yml" | "sh" | "bat" | "ini" | "cfg" | "log" | "csv") {
+                            if let Ok(content) = std::fs::read_to_string(&node.path) {
+                                let lines: Vec<&str> = content.lines().take(30).collect();
+                                if !lines.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
+                                    egui::ScrollArea::vertical()
+                                        .max_height(150.0)
+                                        .show(ui, |ui| {
+                                            for line in &lines {
+                                                ui.label(egui::RichText::new(*line).monospace().size(11.0));
+                                            }
+                                            if content.lines().count() > 30 {
+                                                ui.label(egui::RichText::new("...").italics());
+                                            }
+                                        });
+                                }
+                            }
+                        }
                     }
                 } else {
                     ui.weak("Select a file or folder to view details.");
@@ -983,11 +1211,13 @@ impl eframe::App for FerrisExplorerApp {
                     active_tab.system_search_results.clone()
                 }
             } else {
-                active_tab.items
-                    .iter()
-                    .filter(|node| QueryCompiler::fuzzy_match(&node.name, &active_tab.search_query))
-                    .cloned()
-                    .collect()
+                let parsed = ParsedQuery::parse(&active_tab.search_query);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let items: Vec<VNode> = active_tab.items.iter().cloned().collect();
+                filter_and_rank(items, &parsed, now)
             };
             if !filtered_items.is_empty() {
                 egui::ScrollArea::vertical().show(ui, |ui| {

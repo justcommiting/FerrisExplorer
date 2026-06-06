@@ -226,23 +226,27 @@ impl DbManager {
                     if let Some(parent) = node.path.parent() {
                         let parent_id = *dir_map.get(parent).unwrap_or(&root_id);
                         let path_str = node.path.to_string_lossy().into_owned();
-                        let _ = dir_stmt.execute(rusqlite::params![
+                        if let Err(e) = dir_stmt.execute(rusqlite::params![
                             Some(parent_id), Some(node.name), Some(path_str)
-                        ]);
+                        ]) {
+                            eprintln!("DB insert dir error: {e}");
+                        }
                         let dir_id = tx.last_insert_rowid();
                         dir_map.insert(node.path.clone(), dir_id);
                     }
                 } else if let Some(parent) = node.path.parent() {
                     if let Some(&directory_id) = dir_map.get(parent) {
                         let ext = node.path.extension().map(|e| e.to_string_lossy().into_owned());
-                        let _ = file_stmt.execute(rusqlite::params![
+                        if let Err(e) = file_stmt.execute(rusqlite::params![
                             directory_id,
                             node.name,
                             node.size as i64,
                             node.modified_at as i64,
                             node.created_at as i64,
                             ext,
-                        ]);
+                        ]) {
+                            eprintln!("DB insert file error: {e}");
+                        }
                         total_indexed += 1;
                     }
                 }
@@ -259,21 +263,74 @@ impl DbManager {
     /// Queries the precomputed database index using a high-speed SQL JOIN.
     pub fn query_disk_index(
         db_path: &Path,
-        query: &str,
+        parsed: &crate::search::ParsedQuery,
     ) -> Result<Vec<crate::core::VNode>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = Connection::open(db_path)?;
 
-        let sql_like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        // Build dynamic WHERE clause from parsed query filters
+        let mut conditions: Vec<String> = Vec::new();
+        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
-        let mut stmt = conn.prepare(
+        // Text filter on name
+        if !parsed.text.is_empty() {
+            let like_val = format!("%{}%", parsed.text.replace('%', "\\%").replace('_', "\\_"));
+            conditions.push("f.name LIKE ? ESCAPE '\\'".to_string());
+            param_values.push(Box::new(like_val));
+        }
+
+        // Extension filter
+        if let Some(ref ext) = parsed.ext {
+            if ext != "folder" {
+                conditions.push("f.extension = ?".to_string());
+                param_values.push(Box::new(ext.clone()));
+            }
+        }
+
+        // Size filters
+        if let Some(min) = parsed.min_size {
+            conditions.push("f.size >= ?".to_string());
+            param_values.push(Box::new(min as i64));
+        }
+        if let Some(max) = parsed.max_size {
+            conditions.push("f.size <= ?".to_string());
+            param_values.push(Box::new(max as i64));
+        }
+
+        // Age filters (modified_at is stored as unix timestamp in seconds)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        if let Some(max_age) = parsed.max_age_secs {
+            conditions.push("f.modified_at >= ?".to_string());
+            param_values.push(Box::new(now - max_age as i64));
+        }
+        if let Some(min_age) = parsed.min_age_secs {
+            conditions.push("f.modified_at <= ?".to_string());
+            param_values.push(Box::new(now - min_age as i64));
+        }
+
+        let where_clause = if conditions.is_empty() {
+            "1=1".to_string()
+        } else {
+            conditions.join(" AND ")
+        };
+
+        let sql = format!(
             "SELECT f.name, f.size, f.modified_at, f.created_at, d.path
              FROM files f
              JOIN directories d ON f.directory_id = d.id
-             WHERE f.name LIKE ? ESCAPE '\\'
-             LIMIT 200"
-        )?;
+             WHERE {}
+             LIMIT 500",
+            where_clause
+        );
 
-        let nodes_iter = stmt.query_map([sql_like], |row| {
+        let mut stmt = conn.prepare(&sql)?;
+
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+
+        let nodes_iter = stmt.query_map(param_refs.as_slice(), |row| {
             let name: String = row.get(0)?;
             let size: i64 = row.get(1)?;
             let modified: i64 = row.get(2)?;
@@ -303,6 +360,7 @@ impl DbManager {
         Ok(results)
     }
 
+    #[allow(dead_code)]
     pub fn resolve_file_path(conn: &Connection, file_id: i64) -> Result<PathBuf> {
         let mut stmt = conn.prepare("SELECT directory_id, name FROM files WHERE id = ?")?;
         let (mut dir_id, file_name): (i64, String) = stmt.query_row([file_id], |row| {
@@ -368,6 +426,7 @@ impl DbManager {
     }
 
     /// Append a single root to an existing compressed index.
+    #[allow(dead_code)]
     pub fn append_compressed_index(
         dest_path: &Path,
         root: &Path,
