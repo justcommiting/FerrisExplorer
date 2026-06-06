@@ -52,6 +52,10 @@ pub struct FerrisExplorerApp {
 
     // One-time visuals setup flag (avoids set_visuals every frame)
     visuals_initialized: bool,
+
+    // Sort state for the file grid
+    sort_by_size: bool,
+    sort_descending: bool,
 }
 
 impl FerrisExplorerApp {
@@ -129,6 +133,8 @@ impl FerrisExplorerApp {
             dir_size_rx,
             analyzer_rx: None,
             visuals_initialized: false,
+            sort_by_size: false,
+            sort_descending: false,
         };
         app.indexing_status = Self::get_indexing_status(app.use_compressed_format);
 
@@ -846,6 +852,15 @@ impl eframe::App for FerrisExplorerApp {
                     let _ = crate::sys::reveal_in_finder(&active_tab.current_dir);
                 }
 
+                if ui.button("🗑 Delete Directory").on_hover_text("Permanently delete the current directory and all its contents").clicked() {
+                    if let Some(parent) = active_tab.current_dir.parent() {
+                        let dir = active_tab.current_dir.clone();
+                        active_tab.current_dir = parent.to_path_buf();
+                        let _ = futures::executor::block_on(provider.remove(&dir, true));
+                        active_tab.refresh(provider);
+                    }
+                }
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -976,11 +991,12 @@ impl eframe::App for FerrisExplorerApp {
             };
             if !filtered_items.is_empty() {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let total_width = ui.available_width() - 60.0;
-                    let col_name_w = total_width * 0.55;
-                    let col_size_w = total_width * 0.15;
-                    let col_type_w = total_width * 0.15;
-                    let col_actions_w = total_width * 0.15;
+                    let total_width = ui.available_width();
+                    let min_col = 70.0_f32;
+                    let col_size_w = min_col.max(total_width * 0.12);
+                    let col_type_w = min_col.max(total_width * 0.10);
+                    let col_actions_w = min_col.max(total_width * 0.10);
+                    let col_name_w = (total_width - col_size_w - col_type_w - col_actions_w).max(min_col * 1.5);
 
                     egui::Grid::new("files_grid")
                         .num_columns(4)
@@ -988,12 +1004,53 @@ impl eframe::App for FerrisExplorerApp {
                         .striped(true)
                         .show(ui, |ui| {
                             ui.add_sized([col_name_w, 20.0], egui::Label::new(egui::RichText::new("Name").strong()));
-                            ui.add_sized([col_size_w, 20.0], egui::Label::new(egui::RichText::new("Size").strong()));
+                            let size_header = if self.sort_by_size {
+                                if self.sort_descending { "Size ▼" } else { "Size ▲" }
+                            } else {
+                                "Size"
+                            };
+                            if ui.add_sized([col_size_w, 20.0], egui::Button::new(egui::RichText::new(size_header).strong())).clicked() {
+                                if self.sort_by_size {
+                                    self.sort_descending = !self.sort_descending;
+                                } else {
+                                    self.sort_by_size = true;
+                                    self.sort_descending = true;
+                                }
+                            }
                             ui.add_sized([col_type_w, 20.0], egui::Label::new(egui::RichText::new("Type").strong()));
                             ui.add_sized([col_actions_w, 20.0], egui::Label::new(egui::RichText::new("Actions").strong()));
                             ui.end_row();
 
-                            for node in filtered_items {
+                            // Apply size sorting before rendering
+                            let mut sorted_items: Vec<_> = filtered_items.into_iter().collect();
+                            if self.sort_by_size {
+                                sorted_items.sort_by(|a, b| {
+                                    // Get effective size: use dir_sizes for directories, node.size for files
+                                    let size_a = if a.is_dir {
+                                        match self.dir_sizes.get(&a.path) {
+                                            Some(DirectorySizeState::Done(s)) => *s,
+                                            _ => 0,
+                                        }
+                                    } else {
+                                        a.size
+                                    };
+                                    let size_b = if b.is_dir {
+                                        match self.dir_sizes.get(&b.path) {
+                                            Some(DirectorySizeState::Done(s)) => *s,
+                                            _ => 0,
+                                        }
+                                    } else {
+                                        b.size
+                                    };
+                                    if self.sort_descending {
+                                        size_b.cmp(&size_a)
+                                    } else {
+                                        size_a.cmp(&size_b)
+                                    }
+                                });
+                            }
+
+                            for node in sorted_items {
                                 let is_selected = active_tab.selected_node.as_ref()
                                     .map_or(false, |s| s.path == node.path);
                                 
@@ -1144,11 +1201,12 @@ impl eframe::App for FerrisExplorerApp {
                             ui.weak("No files found.");
                         } else {
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                let total_width = ui.available_width() - 60.0;
-                                let col_name_w = total_width * 0.55;
-                                let col_size_w = total_width * 0.15;
-                                let col_type_w = total_width * 0.15;
-                                let col_actions_w = total_width * 0.15;
+                                let total_width = ui.available_width();
+                                let min_col = 70.0_f32;
+                                let col_size_w = min_col.max(total_width * 0.12);
+                                let col_type_w = min_col.max(total_width * 0.10);
+                                let col_actions_w = min_col.max(total_width * 0.10);
+                                let col_name_w = (total_width - col_size_w - col_type_w - col_actions_w).max(min_col * 1.5);
 
                                 egui::Grid::new("detached_grid")
                                     .num_columns(4)
@@ -1296,10 +1354,11 @@ impl eframe::App for FerrisExplorerApp {
                         ui.label("Top Space-Hogging Directories:");
                         ui.add_space(4.0);
                         
-                        let total_w = ui.available_width() - 40.0;
-                        let col_path_w = total_w * 0.70;
-                        let col_size_w = total_w * 0.15;
-                        let col_act_w = total_w * 0.15;
+                        let total_w = ui.available_width();
+                        let min_col = 70.0_f32;
+                        let col_size_w = min_col.max(total_w * 0.12);
+                        let col_act_w = min_col.max(total_w * 0.10);
+                        let col_path_w = (total_w - col_size_w - col_act_w).max(min_col * 3.0);
 
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             egui::Grid::new("space_hoggers_grid")
