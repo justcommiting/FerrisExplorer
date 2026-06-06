@@ -10,6 +10,19 @@ pub enum DirectorySizeState {
     Failed,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SortColumn {
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub current_dir: PathBuf,
@@ -20,11 +33,13 @@ pub struct Tab {
     pub analyzer_result: Option<TreemapNode>,
     pub analyzer_target: Option<PathBuf>,
 
-    // System Search State
-    pub system_search_active: bool,
-    pub system_search_query: String,
-    pub system_search_results: Vec<VNode>,
-    pub system_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // Sort state
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+
+    // Search State
+    pub search_results: Vec<VNode>,
+    pub search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Tab {
@@ -38,13 +53,12 @@ impl Tab {
         self.analyzer_result = None;
         self.analyzing = false;
 
-        // Clear search states on folder change
-        self.system_search_active = false;
-        self.system_search_results.clear();
-        if let Some(cancel) = &self.system_search_cancel {
+        // Clear search on folder change
+        self.search_results.clear();
+        if let Some(cancel) = &self.search_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.system_search_cancel = None;
+        self.search_cancel = None;
     }
 }
 
