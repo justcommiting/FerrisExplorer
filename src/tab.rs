@@ -34,7 +34,10 @@ pub enum DirectorySizeState {
 pub struct Tab {
     pub current_dir: PathBuf,
     pub items: Vec<VNode>,
-    pub selected_node: Option<VNode>,
+    /// The set of currently selected items (multi-selection).
+    pub selected_nodes: Vec<VNode>,
+    /// The last item clicked without Shift (anchor for shift-range selection).
+    pub last_selected_path: Option<PathBuf>,
     pub search_query: String,
 
     // Sort state
@@ -57,7 +60,8 @@ impl Tab {
         Self {
             current_dir: dir,
             items: Vec::new(),
-            selected_node: None,
+            selected_nodes: Vec::new(),
+            last_selected_path: None,
             search_query: String::new(),
             sort_column: SortColumn::Name,
             sort_direction: SortDirection::Ascending,
@@ -69,13 +73,28 @@ impl Tab {
         }
     }
 
+    /// Returns true if the given path is in the selection.
+    pub fn is_selected(&self, path: &PathBuf) -> bool {
+        self.selected_nodes.iter().any(|n| &n.path == path)
+    }
+
+    /// Returns the single selected node if exactly one is selected.
+    pub fn single_selected(&self) -> Option<&VNode> {
+        if self.selected_nodes.len() == 1 {
+            self.selected_nodes.first()
+        } else {
+            None
+        }
+    }
+
     /// Re-read the current directory from disk, clear selection and analysis.
     pub fn refresh(&mut self, provider: &LocalFileProvider) {
         match futures::executor::block_on(provider.read_dir(&self.current_dir)) {
             Ok(nodes) => self.items = nodes,
             Err(_) => self.items = Vec::new(),
         }
-        self.selected_node = None;
+        self.selected_nodes.clear();
+        self.last_selected_path = None;
         self.analyzer_result = None;
         self.analyzing = false;
 

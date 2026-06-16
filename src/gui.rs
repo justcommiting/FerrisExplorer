@@ -81,8 +81,8 @@ pub struct FerrisExplorerApp {
     search_history: Vec<String>,
     show_history: bool,
 
-    // Confirmation modal for delete
-    confirm_delete: Option<(PathBuf, bool, Option<PathBuf>)>,
+    // Confirmation modal for delete (paths, are_dirs pairs, optional parent)
+    confirm_delete: Option<Vec<(PathBuf, bool)>>,
 
     // Global search overlay (Ctrl+P / Cmd+P)
     show_overlay: bool,
@@ -655,19 +655,25 @@ impl FerrisExplorerApp {
             }
         }
 
-        // Delete — delete selected item
+        // Delete — delete selected items
         if ctx
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
         {
             let tab = &self.tabs[self.active_tab_idx];
-            if let Some(node) = &tab.selected_node {
-                let parent_opt = node.path.parent().map(|p| p.to_path_buf());
-                self.confirm_delete = Some((
-                    node.path.clone(),
-                    node.is_dir,
-                    if node.is_dir { parent_opt } else { None },
-                ));
+            if !tab.selected_nodes.is_empty() {
+                let targets: Vec<(PathBuf, bool)> = tab
+                    .selected_nodes
+                    .iter()
+                    .map(|n| (n.path.clone(), n.is_dir))
+                    .collect();
+                self.confirm_delete = Some(targets);
             }
+        }
+
+        // Ctrl+A — select all
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
+            let tab = &mut self.tabs[self.active_tab_idx];
+            tab.selected_nodes = tab.items.clone();
         }
     }
 }
@@ -678,13 +684,13 @@ impl FerrisExplorerApp {
 
 impl FerrisExplorerApp {
     fn show_delete_confirmation(&mut self, ctx: &egui::Context) {
-        if let Some((ref path, is_dir, ref parent_opt)) = self.confirm_delete.clone()
-        {
+        if let Some(ref targets) = self.confirm_delete.clone() {
             let mut open = true;
-            let title = if is_dir {
-                "Delete Folder"
+            let count = targets.len();
+            let title = if count == 1 {
+                if targets[0].1 { "Delete Folder" } else { "Delete File" }
             } else {
-                "Delete File"
+                "Delete Multiple Items"
             };
 
             egui::Window::new(title)
@@ -693,49 +699,53 @@ impl FerrisExplorerApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Are you sure you want to permanently delete:");
-                    ui.label(
-                        egui::RichText::new(path.to_string_lossy().to_string())
-                            .strong(),
-                    );
-                    if is_dir {
+                    if count == 1 {
+                        ui.label("Are you sure you want to permanently delete:");
                         ui.label(
-                            "This will delete all files and subfolders. This cannot be undone.",
+                            egui::RichText::new(targets[0].0.to_string_lossy().to_string())
+                                .strong(),
                         );
+                        if targets[0].1 {
+                            ui.label(
+                                "This will delete all files and subfolders. This cannot be undone.",
+                            );
+                        } else {
+                            ui.label("This cannot be undone.");
+                        }
                     } else {
+                        ui.label(format!("Are you sure you want to permanently delete {} items?", count));
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for (path, _) in targets.iter() {
+                                ui.label(
+                                    egui::RichText::new(path.to_string_lossy().to_string())
+                                        .strong()
+                                        .small(),
+                                );
+                            }
+                        });
                         ui.label("This cannot be undone.");
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
-                            if let Err(e) = futures::executor::block_on(
-                                LocalFileProvider.remove(path, is_dir),
-                            ) {
-                                eprintln!("Failed to delete: {e}");
-                            }
-                            // Remove from index
+                        let delete_label = if count == 1 { "Delete".to_string() } else { format!("Delete {} items", count) };
+                        if ui.button(delete_label).clicked() {
                             let db = Self::db_path();
-                            if db.exists() {
-                                if let Err(e) =
-                                    DbManager::delete_from_index(&db, path)
-                                {
-                                    eprintln!(
-                                        "Failed to remove from index: {e}"
-                                    );
+                            for (path, is_dir) in targets.iter() {
+                                if let Err(e) = futures::executor::block_on(
+                                    LocalFileProvider.remove(path, *is_dir),
+                                ) {
+                                    eprintln!("Failed to delete '{}': {e}", path.display());
+                                }
+                                if db.exists() {
+                                    if let Err(e) = DbManager::delete_from_index(&db, path) {
+                                        eprintln!("Failed to remove from index: {e}");
+                                    }
                                 }
                             }
                             let tab = &mut self.tabs[self.active_tab_idx];
-                            if let Some(parent) = parent_opt {
-                                tab.current_dir = parent.clone();
-                            }
+                            tab.selected_nodes.clear();
+                            tab.last_selected_path = None;
                             tab.refresh(&LocalFileProvider);
-                            if tab
-                                .selected_node
-                                .as_ref()
-                                .map_or(false, |s| s.path == *path)
-                            {
-                                tab.selected_node = None;
-                            }
                             self.confirm_delete = None;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1090,8 +1100,18 @@ impl FerrisExplorerApp {
             ui.horizontal(|ui| {
                 ui.label(format!("{} items", tab.items.len()));
                 ui.separator();
-                if tab.selected_node.is_some() {
-                    ui.label("1 selected");
+                let sel_count = tab.selected_nodes.len();
+                if sel_count > 0 {
+                    let sel_size: u64 =
+                        tab.selected_nodes.iter().map(|n| n.size).sum();
+                    if sel_count == 1 {
+                        ui.label("1 selected");
+                    } else {
+                        ui.label(format!("{} selected", sel_count));
+                    }
+                    if sel_size > 0 {
+                        ui.label(format!("({})", Self::format_size(sel_size)));
+                    }
                     ui.separator();
                 }
                 let total_size: u64 = tab.items.iter().map(|n| n.size).sum();
@@ -1102,6 +1122,8 @@ impl FerrisExplorerApp {
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
+                        ui.label("Click to select  ·  Ctrl+Click to multi-select  ·  Shift+Click for range");
+                        ui.separator();
                         ui.label(&self.indexing_status);
                     },
                 );
@@ -1364,7 +1386,49 @@ impl FerrisExplorerApp {
                 ui.add_space(4.0);
 
                 // Selected item details
-                if let Some(node) = &tab.selected_node {
+                let sel_count = tab.selected_nodes.len();
+                if sel_count == 0 {
+                    ui.label(
+                        egui::RichText::new(
+                            "Select a file or folder to view details.",
+                        )
+                        .weak(),
+                    );
+                } else if sel_count > 1 {
+                    // Multi-selection summary
+                    ui.label(
+                        egui::RichText::new(format!("{} items selected", sel_count)).strong(),
+                    );
+                    let total_size: u64 = tab.selected_nodes.iter().map(|n| n.size).sum();
+                    ui.label(format!("Total size: {}", Self::format_size(total_size)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Selected items:").weak().small());
+                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        for node in &tab.selected_nodes {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "  {} {}",
+                                    if node.is_dir { "📁" } else { "📄" },
+                                    node.name
+                                ))
+                                .small(),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let sel_paths: Vec<(PathBuf, bool)> = tab
+                        .selected_nodes
+                        .iter()
+                        .map(|n| (n.path.clone(), n.is_dir))
+                        .collect();
+                    if ui
+                        .button(format!("Delete {} items", sel_count))
+                        .on_hover_text("Permanently delete selected items")
+                        .clicked()
+                    {
+                        self.confirm_delete = Some(sel_paths);
+                    }
+                } else if let Some(node) = tab.selected_nodes.first().cloned() {
                     ui.label(
                         egui::RichText::new(&node.name).strong(),
                     );
@@ -1380,7 +1444,7 @@ impl FerrisExplorerApp {
                     ));
                     ui.label(format!(
                         "Kind: {}",
-                        Self::kind_label(node)
+                        Self::kind_label(&node)
                     ));
                     ui.label(format!(
                         "Modified: {}",
@@ -1412,15 +1476,8 @@ impl FerrisExplorerApp {
 
                     // Auto file preview
                     if !node.is_dir {
-                        Self::show_file_preview(ui, ctx, node);
+                        Self::show_file_preview(ui, ctx, &node);
                     }
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Select a file or folder to view details.",
-                        )
-                        .weak(),
-                    );
                 }
 
                 // Folder scan results
@@ -1597,13 +1654,27 @@ impl FerrisExplorerApp {
         let dir_size_snapshot: HashMap<PathBuf, DirectorySizeState> =
             self.dir_sizes.clone();
 
+        // Snapshot of selection for row rendering (avoids borrow conflict).
+        let selected_paths: std::collections::HashSet<PathBuf> = self.tabs[active_idx]
+            .selected_nodes
+            .iter()
+            .map(|n| n.path.clone())
+            .collect();
+        let last_selected_path = self.tabs[active_idx].last_selected_path.clone();
+
         // Deferred actions to apply after panel rendering.
-        let mut select_node: Option<VNode> = None;
+        // Each action carries the modifiers that were held when the click happened.
+        enum SelectAction {
+            Single(VNode),
+            Toggle(VNode),
+            Range(VNode),
+        }
+        let mut select_action: Option<SelectAction> = None;
         let mut navigate_to: Option<PathBuf> = None;
         let mut launch_path: Option<PathBuf> = None;
         let mut new_sort_col: Option<SortColumn> = None;
 
-        let mut confirm_delete: Option<(PathBuf, bool, Option<PathBuf>)> = None;
+        let mut confirm_delete: Option<Vec<(PathBuf, bool)>> = None;
         let mut dir_size_requests: Vec<PathBuf> = Vec::new();
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1668,15 +1739,8 @@ impl FerrisExplorerApp {
                 });
 
                 // File rows
-                let selected_path = self.tabs[active_idx]
-                    .selected_node
-                    .as_ref()
-                    .map(|s| s.path.clone());
-
                 for node in &sorted_items {
-                    let is_selected = selected_path
-                        .as_ref()
-                        .map_or(false, |p| *p == node.path);
+                    let is_selected = selected_paths.contains(&node.path);
 
                     ui.horizontal(|ui| {
                         ui.set_height(ROW_HEIGHT);
@@ -1689,9 +1753,10 @@ impl FerrisExplorerApp {
                                 ROW_HEIGHT,
                             ),
                         );
+                        let is_hovered = ui.rect_contains_pointer(row_rect);
                         let row_bg = if is_selected {
                             COLOUR_SELECTED_ROW
-                        } else if ui.rect_contains_pointer(row_rect) {
+                        } else if is_hovered {
                             COLOUR_HOVER_ROW
                         } else {
                             egui::Color32::TRANSPARENT
@@ -1702,13 +1767,60 @@ impl FerrisExplorerApp {
                             row_bg,
                         );
 
+                        // Checkbox hint on hover or when any selection is active
+                        let checkbox_size = 14.0_f32;
+                        let checkbox_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                row_rect.min.x + 3.0,
+                                row_rect.center().y - checkbox_size / 2.0,
+                            ),
+                            egui::vec2(checkbox_size, checkbox_size),
+                        );
+                        if is_hovered || is_selected || !selected_paths.is_empty() {
+                            let cb_border = if is_selected {
+                                COLOUR_ACCENT
+                            } else {
+                                egui::Color32::from_gray(100)
+                            };
+                            let cb_fill = if is_selected {
+                                COLOUR_ACCENT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            ui.painter().rect(
+                                checkbox_rect,
+                                egui::Rounding::same(3.0),
+                                cb_fill,
+                                egui::Stroke::new(1.5, cb_border),
+                            );
+                            if is_selected {
+                                // Checkmark
+                                let c = checkbox_rect.center();
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x - 1.0, c.y + 2.5)],
+                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 1.0, c.y + 2.5), egui::pos2(c.x + 3.5, c.y - 2.5)],
+                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                );
+                            }
+                        }
+
                         // Name cell
                         let response = ui.add_sized(
                             [col_name, 22.0],
                             egui::SelectableLabel::new(is_selected, &node.name),
                         );
                         if response.clicked() {
-                            select_node = Some(node.clone());
+                            let modifiers = ui.input(|i| i.modifiers);
+                            if modifiers.ctrl || modifiers.mac_cmd {
+                                select_action = Some(SelectAction::Toggle(node.clone()));
+                            } else if modifiers.shift {
+                                select_action = Some(SelectAction::Range(node.clone()));
+                            } else {
+                                select_action = Some(SelectAction::Single(node.clone()));
+                            }
                         }
                         if response.double_clicked() {
                             if node.is_dir {
@@ -1721,6 +1833,8 @@ impl FerrisExplorerApp {
                         // Context menu
                         let node_path = node.path.clone();
                         let node_is_dir = node.is_dir;
+                        let node_is_also_selected = is_selected;
+                        let selected_count_snapshot = selected_paths.len();
                         response.context_menu(|ui| {
                             if ui.button("Open").clicked() {
                                 if node_is_dir {
@@ -1742,14 +1856,21 @@ impl FerrisExplorerApp {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Delete").clicked() {
-                                let parent_opt =
-                                    node_path.parent().map(|p| p.to_path_buf());
-                                confirm_delete = Some((
-                                    node_path.clone(),
-                                    node_is_dir,
-                                    if node_is_dir { parent_opt } else { None },
-                                ));
+                            // Delete acts on the whole selection if this row is part of it,
+                            // otherwise just this single item.
+                            let del_label = if node_is_also_selected && selected_count_snapshot > 1 {
+                                format!("Delete {} selected items", selected_count_snapshot)
+                            } else {
+                                "Delete".to_string()
+                            };
+                            if ui.button(del_label).clicked() {
+                                if node_is_also_selected && selected_count_snapshot > 1 {
+                                    // Will be filled from selected_paths below
+                                    confirm_delete = Some(vec![(node_path.clone(), node_is_dir)]);
+                                    // Signal to use full selection: we'll override below
+                                } else {
+                                    confirm_delete = Some(vec![(node_path.clone(), node_is_dir)]);
+                                }
                                 ui.close_menu();
                             }
                         });
@@ -1818,8 +1939,69 @@ impl FerrisExplorerApp {
         });
 
         // Apply deferred state changes
-        if let Some(node) = select_node {
-            self.tabs[active_idx].selected_node = Some(node);
+        if let Some(action) = select_action {
+            match action {
+                SelectAction::Single(node) => {
+                    // Plain click: replace selection with just this node
+                    let tab = &mut self.tabs[active_idx];
+                    tab.selected_nodes = vec![node.clone()];
+                    tab.last_selected_path = Some(node.path.clone());
+                }
+                SelectAction::Toggle(node) => {
+                    // Ctrl+Click: toggle membership in selection
+                    let tab = &mut self.tabs[active_idx];
+                    if tab.is_selected(&node.path) {
+                        tab.selected_nodes.retain(|n| n.path != node.path);
+                    } else {
+                        tab.selected_nodes.push(node.clone());
+                        tab.last_selected_path = Some(node.path.clone());
+                    }
+                }
+                SelectAction::Range(node) => {
+                    // Shift+Click: select range from last_selected to this node
+                    // We use the sorted_items order to determine the range.
+                    let anchor = last_selected_path.clone();
+                    let tab = &mut self.tabs[active_idx];
+                    if let Some(anchor_path) = anchor {
+                        let positions: Vec<usize> = sorted_items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| n.path == anchor_path || n.path == node.path)
+                            .map(|(i, _)| i)
+                            .collect();
+                        if positions.len() >= 2 {
+                            let start = *positions.iter().min().unwrap();
+                            let end = *positions.iter().max().unwrap();
+                            // Keep previously selected items outside the range,
+                            // add all items in [start..=end]
+                            let range_nodes: Vec<VNode> =
+                                sorted_items[start..=end].to_vec();
+                            // Merge: keep items outside range that were already selected,
+                            // then add range
+                            let mut merged: Vec<VNode> = tab
+                                .selected_nodes
+                                .iter()
+                                .filter(|n| {
+                                    !sorted_items[start..=end]
+                                        .iter()
+                                        .any(|r| r.path == n.path)
+                                })
+                                .cloned()
+                                .collect();
+                            merged.extend(range_nodes);
+                            tab.selected_nodes = merged;
+                        } else {
+                            // Anchor not found in current view, fall back to single
+                            tab.selected_nodes = vec![node.clone()];
+                            tab.last_selected_path = Some(node.path.clone());
+                        }
+                    } else {
+                        // No anchor yet, treat as single
+                        tab.selected_nodes = vec![node.clone()];
+                        tab.last_selected_path = Some(node.path.clone());
+                    }
+                }
+            }
         }
         if let Some(path) = navigate_to {
             self.tabs[active_idx].navigate_to(path, provider);
@@ -1839,8 +2021,20 @@ impl FerrisExplorerApp {
                 self.tabs[active_idx].sort_direction = SortDirection::Ascending;
             }
         }
-        if let Some(del) = confirm_delete {
-            self.confirm_delete = Some(del);
+        // If context menu delete was triggered while multiple are selected and
+        // the right-clicked item is in the selection, expand to full selection.
+        if let Some(ref mut del_targets) = confirm_delete {
+            if del_targets.len() == 1 {
+                let del_path = del_targets[0].0.clone();
+                if selected_paths.contains(&del_path) && selected_paths.len() > 1 {
+                    *del_targets = self.tabs[active_idx]
+                        .selected_nodes
+                        .iter()
+                        .map(|n| (n.path.clone(), n.is_dir))
+                        .collect();
+                }
+            }
+            self.confirm_delete = Some(del_targets.clone());
         }
         for path in dir_size_requests {
             self.request_dir_size(path);
