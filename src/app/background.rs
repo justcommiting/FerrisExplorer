@@ -99,6 +99,8 @@ impl FerrisExplorerApp {
                         self.indexing_status = format!("Index failed: {}", err);
                     }
                 }
+                self.indexing_in_progress = false;
+                self.index_worker = None;
             }
         }
     }

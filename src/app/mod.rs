@@ -231,7 +231,10 @@ impl FerrisExplorerApp {
         }
 
         let db = IndexStatus::db_path();
-        let parsed = ParsedQuery::parse(&tab.search_query);
+        let mut parsed = ParsedQuery::parse(&tab.search_query);
+        if parsed.scope_current_dir {
+            parsed.scope_path = Some(tab.current_dir.clone());
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

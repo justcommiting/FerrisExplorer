@@ -16,11 +16,15 @@ pub struct ParsedQuery {
     pub max_age_secs: Option<u64>,
     /// Minimum age in seconds (files modified longer ago than this).
     pub min_age_secs: Option<u64>,
+    /// If true, search only the current directory without recursing into subdirs.
+    pub scope_current_dir: bool,
+    /// Resolved path to scope to — set by the caller when scope_current_dir is true.
+    pub scope_path: Option<PathBuf>,
 }
 
 impl ParsedQuery {
     /// Parse a raw search string into structured filters + text.
-    /// Supports:  type:pdf  size:>1mb  size:<500kb  modified:<30d  modified:>7d
+    /// Supports:  type:pdf  size:>1mb  size:<500kb  modified:<30d  modified:>7d  here:
     pub fn parse(raw: &str) -> Self {
         let mut text_parts = Vec::new();
         let mut ext: Option<String> = None;
@@ -28,6 +32,7 @@ impl ParsedQuery {
         let mut max_size: Option<u64> = None;
         let mut max_age_secs: Option<u64> = None;
         let mut min_age_secs: Option<u64> = None;
+        let mut scope_current_dir = false;
 
         for token in raw.split_whitespace() {
             if let Some(val) = token.strip_prefix("type:") {
@@ -40,6 +45,8 @@ impl ParsedQuery {
                 max_age_secs = parse_duration(val).map(|s| s as u64);
             } else if let Some(val) = token.strip_prefix("modified:>") {
                 min_age_secs = parse_duration(val).map(|s| s as u64);
+            } else if token.strip_prefix("here:").map_or(false, |v| v.is_empty()) {
+                scope_current_dir = true;
             } else {
                 text_parts.push(token);
             }
@@ -52,6 +59,8 @@ impl ParsedQuery {
             max_size,
             max_age_secs,
             min_age_secs,
+            scope_current_dir,
+            scope_path: None,
         }
     }
 
@@ -104,6 +113,7 @@ impl ParsedQuery {
             || self.max_size.is_some()
             || self.max_age_secs.is_some()
             || self.min_age_secs.is_some()
+            || self.scope_current_dir
     }
 }
 
@@ -289,7 +299,7 @@ pub fn walk_dir_search(
                     }
                 }
 
-                if path.is_dir() {
+                if path.is_dir() && !query.scope_current_dir {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         if !name.starts_with('.') && name != "Library" && name != "node_modules" && name != "target" {
                             stack.push(path);

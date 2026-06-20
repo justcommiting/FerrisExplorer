@@ -147,7 +147,7 @@ impl FerrisExplorerApp {
                         let search_resp = ui.add_sized(
                             [ui.available_width().max(180.0), 22.0],
                             egui::TextEdit::singleline(&mut tab.search_query)
-                                .hint_text("Search  (type:pdf  size:>1mb  modified:<7d)")
+                                .hint_text("Search  (type:pdf  size:>1mb  modified:<7d  here:)")
                                 .id(egui::Id::new("search_input")),
                         );
 
@@ -208,7 +208,8 @@ impl FerrisExplorerApp {
                     || parsed.min_size.is_some()
                     || parsed.max_size.is_some()
                     || parsed.max_age_secs.is_some()
-                    || parsed.min_age_secs.is_some();
+                    || parsed.min_age_secs.is_some()
+                    || parsed.scope_current_dir;
 
                 if has_filters {
                     ui.add_space(2.0);
@@ -268,6 +269,19 @@ impl FerrisExplorerApp {
                                 query = query
                                     .split_whitespace()
                                     .filter(|t| !t.starts_with("modified:>"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                            }
+                        }
+                        if parsed.scope_current_dir {
+                            if ui
+                                .selectable_label(false, "here: [x]")
+                                .on_hover_text("Searching current directory only")
+                                .clicked()
+                            {
+                                query = query
+                                    .split_whitespace()
+                                    .filter(|t| !t.starts_with("here:"))
                                     .collect::<Vec<_>>()
                                     .join(" ");
                             }
@@ -437,6 +451,17 @@ impl FerrisExplorerApp {
 }
 
 impl FerrisExplorerApp {
+    fn resolve_size(&self, node: &VNode) -> u64 {
+        if node.is_dir {
+            match self.dir_sizes.get(&node.path) {
+                Some(crate::app::workers::DirectorySizeState::Done(s)) => *s,
+                _ => node.size,
+            }
+        } else {
+            node.size
+        }
+    }
+
     pub fn show_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             let tab = &self.tabs[self.active_tab_idx];
@@ -446,7 +471,7 @@ impl FerrisExplorerApp {
                 let sel_count = tab.selected_nodes.len();
                 if sel_count > 0 {
                     let sel_size: u64 =
-                        tab.selected_nodes.iter().map(|n| n.size).sum();
+                        tab.selected_nodes.iter().map(|n| self.resolve_size(n)).sum();
                     if sel_count == 1 {
                         ui.label("1 selected");
                     } else {
@@ -457,7 +482,7 @@ impl FerrisExplorerApp {
                     }
                     ui.separator();
                 }
-                let total_size: u64 = tab.items.iter().map(|n| n.size).sum();
+                let total_size: u64 = tab.items.iter().map(|n| self.resolve_size(n)).sum();
                 if total_size > 0 {
                     ui.label(FerrisExplorerApp::format_size(total_size));
                     ui.separator();
@@ -533,6 +558,13 @@ impl FerrisExplorerApp {
                                     if let Err(e) = DbManager::delete_from_index(&db, path) {
                                         eprintln!("Failed to remove from index: {e}");
                                     }
+                                }
+                                // Invalidate cached dir sizes for affected directories.
+                                if let Some(parent) = path.parent() {
+                                    self.dir_sizes.remove(parent);
+                                }
+                                if *is_dir {
+                                    self.dir_sizes.remove(path);
                                 }
                             }
                             let tab = &mut self.tabs[self.active_tab_idx];

@@ -11,11 +11,13 @@ CREATE TABLE IF NOT EXISTS directories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER REFERENCES directories(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    path TEXT NOT NULL
+    path TEXT NOT NULL,
+    direct_size INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dir_parent_name ON directories(parent_id, name);
 CREATE INDEX IF NOT EXISTS idx_dir_parent ON directories(parent_id);
 CREATE INDEX IF NOT EXISTS idx_dir_path ON directories(path);
+CREATE INDEX IF NOT EXISTS idx_dir_size ON directories(direct_size);
 
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,6 +30,7 @@ CREATE TABLE IF NOT EXISTS files (
     extension TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_files_directory ON files(directory_id);
+CREATE INDEX IF NOT EXISTS idx_files_dir_size ON files(directory_id, size);
 CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
 CREATE INDEX IF NOT EXISTS idx_files_metadata ON files(extension, size, modified_at);
 "#;
@@ -36,6 +39,124 @@ CREATE INDEX IF NOT EXISTS idx_files_metadata ON files(extension, size, modified
 
 fn skip_dir(name: &str) -> bool {
     name.starts_with('.') || name == "Library" || name == "node_modules" || name == "target"
+}
+
+// ── Walk helpers ──────────────────────────────────────────────────────────────
+
+enum WalkItem {
+    Dir {
+        path: PathBuf,
+        parent_path: Option<PathBuf>,
+        name: String,
+    },
+    File {
+        dir_path: PathBuf,
+        name: String,
+        size: i64,
+        modified: i64,
+        created: i64,
+        extension: Option<String>,
+    },
+}
+
+fn walk_root(
+    root: &PathBuf,
+    tx: &std::sync::mpsc::Sender<WalkItem>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let root_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+
+    if tx
+        .send(WalkItem::Dir {
+            path: root.clone(),
+            parent_path: None,
+            name: root_name,
+        })
+        .is_err()
+    {
+        return;
+    }
+
+    let mut stack = vec![root.clone()];
+
+    while let Some(current_dir) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+
+        let entries = match std::fs::read_dir(&current_dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+
+        for entry in entries.filter_map(|e| e.ok()) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+
+            let path = entry.path();
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+
+            if ft.is_dir() {
+                if skip_dir(&name) {
+                    continue;
+                }
+                if tx
+                    .send(WalkItem::Dir {
+                        path: path.clone(),
+                        parent_path: Some(current_dir.clone()),
+                        name,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let created = meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if tx
+                    .send(WalkItem::File {
+                        dir_path: current_dir.clone(),
+                        name,
+                        size: meta.len() as i64,
+                        modified: modified as i64,
+                        created: created as i64,
+                        extension: ext,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub struct DbManager;
@@ -89,6 +210,13 @@ impl DbManager {
         if let Some(min_age) = parsed.min_age_secs {
             conditions.push("f.modified_at <= ?".to_string());
             param_values.push(Box::new(now - min_age as i64));
+        }
+
+        if parsed.scope_current_dir {
+            if let Some(ref scope) = parsed.scope_path {
+                conditions.push("d.path = ?".to_string());
+                param_values.push(Box::new(scope.to_string_lossy().into_owned()));
+            }
         }
 
         let where_clause = if conditions.is_empty() {
@@ -151,107 +279,75 @@ impl DbManager {
         let mut conn = Connection::open(db_path)?;
         DbManager::init_db(&conn)?;
 
-        let tx = conn.transaction()?;
-        let mut dir_map = std::collections::HashMap::new();
-        let mut dir_stmt = tx.prepare(
-            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)"
+        // Spawn one walk thread per root so drives are traversed in parallel.
+        let (item_tx, item_rx) = std::sync::mpsc::channel::<WalkItem>();
+        let handles: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                let root = root.clone();
+                let tx = item_tx.clone();
+                let cancel = cancel.clone();
+                std::thread::spawn(move || walk_root(&root, &tx, &cancel))
+            })
+            .collect();
+        drop(item_tx); // channel closes once all walk threads finish
+
+        // Single writer: drain the channel and insert into SQLite.
+        let db_tx = conn.transaction()?;
+        let mut dir_stmt = db_tx.prepare(
+            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)",
         )?;
-        let mut file_stmt = tx.prepare(
-            "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
-             VALUES (?, ?, ?, ?, ?, 0, ?)"
-        )?;
-        let mut check_dir_stmt = tx.prepare(
-            "SELECT id FROM directories WHERE path = ?"
+        let mut file_stmt = db_tx.prepare(
+            "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension) \
+             VALUES (?, ?, ?, ?, ?, 0, ?)",
         )?;
 
-        let mut total_indexed = 0;
+        let mut dir_map: std::collections::HashMap<PathBuf, i64> = std::collections::HashMap::new();
+        let mut dir_sizes: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        let mut total_indexed: usize = 0;
 
-        for root in roots {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-
-            let root_path_str = root.to_string_lossy().into_owned();
-            let root_id = if let Ok(id) = check_dir_stmt.query_row([&root_path_str], |row| row.get::<_, i64>(0)) {
-                id
-            } else {
-                let name = root.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| root_path_str.clone());
-                tx.execute(
-                    "INSERT INTO directories (parent_id, name, path) VALUES (NULL, ?, ?)",
-                    [&name, &root_path_str],
-                )?;
-                tx.last_insert_rowid()
-            };
-            dir_map.insert(root.to_path_buf(), root_id);
-
-            let mut child_stack = vec![root.to_path_buf()];
-
-            while let Some(current_dir) = child_stack.pop() {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
+        for item in item_rx {
+            match item {
+                WalkItem::Dir { path, parent_path, name } => {
+                    let parent_id: Option<i64> =
+                        parent_path.as_ref().and_then(|p| dir_map.get(p)).copied();
+                    let path_str = path.to_string_lossy().into_owned();
+                    dir_stmt.execute(rusqlite::params![parent_id, name, path_str])?;
+                    let id = db_tx.last_insert_rowid();
+                    dir_map.insert(path, id);
+                    dir_sizes.insert(id, 0);
                 }
-
-                let parent_id = *dir_map.get(&current_dir).unwrap_or(&root_id);
-
-                if let Ok(entries) = std::fs::read_dir(&current_dir) {
-                    for entry in entries.filter_map(|e| e.ok()) {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-
-                        let path = entry.path();
-                        let name = match path.file_name().and_then(|n| n.to_str()) {
-                            Some(n) => n.to_string(),
-                            None => continue,
-                        };
-
-                        if path.is_dir() {
-                            if skip_dir(&name) {
-                                continue;
-                            }
-                            let path_str = path.to_string_lossy().into_owned();
-                            let dir_id = if let Ok(id) = check_dir_stmt.query_row([&path_str], |row| row.get::<_, i64>(0)) {
-                                id
-                            } else {
-                                dir_stmt.execute(rusqlite::params![Some(parent_id), Some(name), Some(path_str)])?;
-                                tx.last_insert_rowid()
-                            };
-                            dir_map.insert(path.clone(), dir_id);
-                            child_stack.push(path);
-                        } else if let Ok(meta) = entry.metadata() {
-                            let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-                            let modified = meta.modified().ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs()).unwrap_or(0);
-                            let created = meta.created().ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs()).unwrap_or(0);
-
-                            file_stmt.execute(rusqlite::params![
-                                parent_id,
-                                name,
-                                meta.len() as i64,
-                                modified as i64,
-                                created as i64,
-                                ext,
-                            ])?;
-
-                            total_indexed += 1;
-                            if total_indexed % 5000 == 0 {
-                                let _ = progress_tx.send(total_indexed);
-                            }
+                WalkItem::File { dir_path, name, size, modified, created, extension } => {
+                    if let Some(&dir_id) = dir_map.get(&dir_path) {
+                        file_stmt.execute(rusqlite::params![
+                            dir_id, name, size, modified, created, extension,
+                        ])?;
+                        *dir_sizes.entry(dir_id).or_insert(0) += size;
+                        total_indexed += 1;
+                        if total_indexed % 5000 == 0 {
+                            let _ = progress_tx.send(total_indexed);
                         }
                     }
                 }
             }
         }
 
+        for handle in handles {
+            let _ = handle.join();
+        }
+
         dir_stmt.finalize()?;
         file_stmt.finalize()?;
-        check_dir_stmt.finalize()?;
-        tx.commit()?;
+
+        // Write precomputed direct-file sizes so space-hogger queries need no aggregation.
+        let mut size_stmt =
+            db_tx.prepare("UPDATE directories SET direct_size = ? WHERE id = ?")?;
+        for (dir_id, total_size) in &dir_sizes {
+            size_stmt.execute(rusqlite::params![total_size, dir_id])?;
+        }
+        size_stmt.finalize()?;
+
+        db_tx.commit()?;
         let _ = progress_tx.send(total_indexed);
         Ok(total_indexed)
     }
@@ -261,18 +357,16 @@ impl DbManager {
     ) -> Result<Vec<(PathBuf, u64)>, Box<dyn std::error::Error + Send + Sync>> {
         let conn = Connection::open(db_path)?;
         let mut stmt = conn.prepare(
-            "SELECT d.path, SUM(f.size) as total_size
-             FROM files f
-             JOIN directories d ON f.directory_id = d.id
-             GROUP BY d.id
-             ORDER BY total_size DESC
-             LIMIT 50"
+            "SELECT path, direct_size FROM directories
+             WHERE direct_size > 0
+             ORDER BY direct_size DESC
+             LIMIT 50",
         )?;
 
         let rows = stmt.query_map([], |row| {
             let path_str: String = row.get(0)?;
-            let total_size: i64 = row.get(1)?;
-            Ok((PathBuf::from(path_str), total_size as u64))
+            let direct_size: i64 = row.get(1)?;
+            Ok((PathBuf::from(path_str), direct_size as u64))
         })?;
 
         let mut results = Vec::new();
