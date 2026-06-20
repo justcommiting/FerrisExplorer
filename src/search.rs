@@ -220,14 +220,6 @@ pub fn fuzzy_match(name: &str, query: &str) -> bool {
     name_lower.contains(&query_lower)
 }
 
-pub struct QueryCompiler;
-
-impl QueryCompiler {
-    pub fn fuzzy_match(name: &str, query: &str) -> bool {
-        fuzzy_match(name, query)
-    }
-}
-
 /// Live filesystem crawler: walks directories, filters + ranks results.
 pub fn walk_dir_search(
     path: PathBuf,

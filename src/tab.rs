@@ -1,32 +1,8 @@
 use std::path::PathBuf;
 
-use eframe::egui;
-
 use crate::analyzer::TreemapNode;
 use crate::core::{FileProvider, LocalFileProvider, VNode};
-
-/// Which column the file list is sorted by.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SortColumn {
-    Name,
-    Size,
-    Modified,
-}
-
-/// Sort direction for the file list columns.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SortDirection {
-    Ascending,
-    Descending,
-}
-
-/// The state of an asynchronous directory-size calculation.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirectorySizeState {
-    Calculating,
-    Done(u64),
-    Failed,
-}
+use crate::sort::{SortColumn, SortDirection};
 
 /// Represents one open tab in the explorer, holding the current directory,
 /// its listed items, selection state, search state, and analysis state.
@@ -79,6 +55,7 @@ impl Tab {
     }
 
     /// Returns the single selected node if exactly one is selected.
+    #[allow(dead_code)]
     pub fn single_selected(&self) -> Option<&VNode> {
         if self.selected_nodes.len() == 1 {
             self.selected_nodes.first()
@@ -120,9 +97,4 @@ impl Tab {
     }
 }
 
-/// Messages sent between the main window and detached tab viewports.
-pub enum ViewportMessage {
-    Remerge(Tab),
-    UpdateTab(egui::ViewportId, Tab),
-    Close(egui::ViewportId),
-}
+
