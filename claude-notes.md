@@ -76,19 +76,155 @@ That inflates the diff — subsequent commits will be formatting-clean.
 
 ---
 
-## Backlog (candidates for later iterations)
+## Iteration 2 — File list hid files, and re-ranked everything every frame
 
-- `Tab::refresh` calls `futures::executor::block_on(read_dir)` **on the UI
-  thread**, and `read_dir` awaits `symlink_metadata` serially per entry. Every
-  navigation freezes the window for the duration of the directory scan.
-- `rank_result` calls `SystemTime::now()` and allocates 3–4 `String`s *per
-  comparison*, and it is called from inside a `sort_by` comparator — so it runs
-  O(n log n) times instead of O(n). Wants decorate-sort-undecorate.
-- `walk_dir_search` clones the entire result vector and re-sorts it every 20
-  matches → quadratic behaviour on large result sets.
-- Background search results are applied to `tabs[active_tab_idx]` regardless of
-  which tab started the search; switching tabs mid-search cross-contaminates.
-- `format_timestamp` computes dates with `365.25`/`30.4375` approximations, so
-  displayed dates drift from the real calendar date.
-- `show_file_list` clones the full item vector plus the whole `dir_sizes` map
-  every frame.
+**The bug.** The file list pushed the plain directory listing through
+`filter_and_rank` using the *empty* search query. Filtering and ranking were
+therefore no-ops that `sort_items` immediately overwrote — except for the
+`truncate(200)`, which **silently hid entries in any directory with more than
+200 of them**, keeping an arbitrary 200 chosen by a search heuristic.
+
+Extracted `Tab::display_items` so the listing/search-results choice is one
+testable place, and only search results are capped.
+
+**Ranking.** `rank_result` ran *inside* a `sort_by` comparator, so every
+comparison re-ran `SystemTime::now()` and allocated a lowercased name, a
+lowercased query, and up to three `format!` needles for the word-boundary test
+— O(n log n) allocations for an O(n) job. Now:
+
+- `RankContext` hoists the query-wide state (lowered text, reference `now`).
+- `sort_by_cached_key` scores each node exactly once.
+- The word-boundary test inspects the character preceding each match rather
+  than building `" x"` / `"_x"` / `"-x"` needles.
+- A test asserts the new sort orders *identically* to the old comparator.
+
+**Crawler.** `walk_dir_search` cloned and re-ranked the whole result set every
+20 matches (quadratic); progressive updates are now throttled to 150 ms. It
+also called `path.is_dir()` — an extra `stat` that **follows symlinks**, so a
+link pointing at an ancestor made the search recurse forever. It now descends
+using the directory entry's own file type, as the indexer already did, and
+both walkers share one skip-list.
+
+---
+
+## Iteration 3 — Single-pass directory listing
+
+`LocalFileProvider::read_dir` awaited a separate `tokio::fs::symlink_metadata`
+per entry — each a round trip through the blocking pool — when the directory
+entry it had just read already carried that metadata. All of it ran on the UI
+thread under `futures::executor::block_on`.
+
+Measured before/after (warm local SSD, mean of 5, macOS):
+
+| entries | before | after | speedup |
+| ---: | ---: | ---: | ---: |
+| 100 | 1.86 ms | 0.37 ms | 5.0× |
+| 1,000 | 9.46 ms | 1.20 ms | 7.9× |
+| 10,000 | 99.36 ms | 12.67 ms | 7.8× |
+
+`Tab::refresh` now calls the synchronous `core::list_dir` and no longer spins
+up an executor to await a future that never yields. `node_from_metadata`
+becomes the single place a `VNode` is built from filesystem metadata —
+`walk_dir_search` had its own copy that reported every file as
+`application/octet-stream`.
+
+---
+
+## Iteration 4 — Background results went to the wrong tab
+
+Search batches and folder-scan results were written to
+`tabs[active_tab_idx]` — whichever tab was active *when the result arrived*,
+not the one that requested it. Switching tabs during a search or scan wrote
+one tab's results into another, or dropped them and left the originating tab
+spinning on "Scanning…" forever, because `analyzing` was cleared on the wrong
+tab.
+
+- `TabId`, assigned at construction and preserved across cloning, so a
+  detached tab keeps its identity.
+- Search updates and analyzer workers carry the requesting id; lookup spans
+  docked *and* detached tabs.
+- Freshness rules moved onto `Tab` (`apply_search_results`,
+  `apply_scan_result`) so they sit next to the state they guard and are
+  testable without standing up the app: a search batch is dropped unless it
+  answers the query currently shown; a scan result is dropped unless the tab
+  still points at the scanned directory.
+- `analyzer_worker: Option<_>` → `Vec<_>`: starting a scan in a second tab
+  used to overwrite and abandon the first tab's worker.
+
+---
+
+## Iteration 5 — Displayed dates were wrong
+
+`format_timestamp` derived the calendar date by dividing days-since-epoch by
+*average* year and month lengths (365.25, 30.4375). Sampling seven dates, four
+were wrong:
+
+| actual | was shown |
+| --- | --- |
+| 2000-01-01 | **12/30/1999** (a full year out) |
+| 1999-03-05 | 03/02/1999 |
+| 2025-12-31 | 12/30/2025 |
+| 2026-07-28 | 07/26/2026 |
+
+Replaced with Hinnant's `civil_from_days`, exact for the proleptic Gregorian
+calendar. Tested against known dates, leap days, year/month boundaries, the
+2100 non-leap case, and a round trip over every day from 1970–2040 against the
+inverse algorithm. The relative-vs-absolute decision moved into
+`format_timestamp_at(secs, now)` so the "Today"/"Yesterday"/"N days ago"
+labels are testable without the wall clock — including a clock-skewed future
+mtime, which must not underflow.
+
+Dates remain UTC; local time would need a timezone database.
+
+---
+
+## Final state
+
+| Gate | Before | After |
+| --- | --- | --- |
+| `cargo build` | 5 warnings | clean |
+| `cargo test` | 0 tests | **54 passing** |
+| `cargo clippy -- -D warnings` | 20 errors | clean |
+| `cargo fmt --check` | unformatted | clean |
+
+---
+
+## Remaining findings (not fixed — 5-iteration cap reached)
+
+Ordered by my estimate of severity. Nothing here is a regression from this
+work; all of it predates it.
+
+1. **One OS thread per directory row.** `show_file_list` requests a size for
+   every directory row lacking a cached one, and `DirSizeWorker::spawn` starts
+   a dedicated `std::thread` for each. Opening a folder with 1,000
+   subdirectories spawns ~1,000 threads at once, each recursively walking the
+   filesystem. Wants a bounded worker pool (or rayon) and a queue.
+
+2. **The file list is not virtualized.** `egui_extras::TableBody::row`
+   unconditionally invokes each row's content closure (verified in the 0.29.1
+   source), so a 10,000-entry directory runs 10,000 row closures per frame.
+   `body.rows(height, count, …)` renders only visible rows and would also
+   naturally bound finding 1.
+
+3. **Directory-size failures are invisible.** `DirSizeWorker::spawn` always
+   sends `Ok(total)` and swallows `read_dir` errors mid-walk, so
+   `DirectorySizeState::Failed` is unreachable and a permission-denied subtree
+   silently reports a size that is too small rather than "--".
+
+4. **`Tab::refresh` swallows the listing error** (`unwrap_or_default()`), so a
+   directory that cannot be read is indistinguishable from an empty one — the
+   UI says "This folder is empty."
+
+5. **Navigation still blocks the UI thread.** Iteration 3 made it ~8× cheaper,
+   which puts a 10,000-entry local directory at ~13 ms, but a slow or network
+   mount will still stall the window. The real fix is to load in the
+   background and show a loading state; that needs a loader handle threaded
+   through `Tab` (kept `Clone`-able via an mpsc `Sender`) and tab-id routing —
+   the routing groundwork from iteration 4 is already in place.
+
+6. **`show_file_list` still clones the display vector every frame.** Bounded
+   by finding 2; worth revisiting together.
+
+7. Minor: `update_node_size` takes `&PathBuf` rather than `&Path`;
+   `search_service.rs` is entirely `#[allow(dead_code)]` and unused — either
+   wire it up or delete it.
