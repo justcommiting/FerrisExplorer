@@ -7,6 +7,7 @@ use std::sync::{
 use crate::analyzer::{StorageAnalyzer, TreemapNode};
 use crate::db::DbManager;
 use crate::sys;
+use crate::tab::TabId;
 
 // ── Directory-size state ──────────────────────────────────────────────────
 
@@ -157,17 +158,28 @@ impl SpaceHoggerWorker {
 // ── Folder analyzer worker ────────────────────────────────────────────────
 
 pub struct AnalyzerWorker {
+    /// The tab that requested the scan, so the result goes back to it rather
+    /// than to whichever tab happens to be active when the scan finishes.
+    pub tab: TabId,
+    /// The directory being scanned, so a result can be discarded if the tab
+    /// has since been pointed somewhere else.
+    pub target: PathBuf,
     pub rx: Option<mpsc::Receiver<TreemapNode>>,
 }
 
 impl AnalyzerWorker {
-    pub fn start(path: PathBuf) -> Self {
+    pub fn start(tab: TabId, path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
+        let target = path.clone();
         std::thread::spawn(move || {
             let res = StorageAnalyzer::scan_directory_parallel(&path);
             let _ = tx.send(res);
         });
-        Self { rx: Some(rx) }
+        Self {
+            tab,
+            target,
+            rx: Some(rx),
+        }
     }
 
     pub fn poll(&mut self) -> Option<TreemapNode> {

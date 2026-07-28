@@ -15,8 +15,8 @@ use crate::app::workers::{
 };
 use crate::core::{LocalFileProvider, VNode};
 use crate::db::DbManager;
-use crate::search::{filter_and_rank, ParsedQuery};
-use crate::tab::Tab;
+use crate::search::{filter_and_rank, ParsedQuery, SearchUpdate};
+use crate::tab::{Tab, TabId};
 
 pub struct FerrisExplorerApp {
     pub(crate) tabs: Vec<Tab>,
@@ -25,8 +25,8 @@ pub struct FerrisExplorerApp {
 
     pub(crate) tx: std::sync::mpsc::Sender<ViewportMessage>,
     pub(crate) rx: std::sync::mpsc::Receiver<ViewportMessage>,
-    pub(crate) search_tx: std::sync::mpsc::Sender<(String, Vec<VNode>)>,
-    pub(crate) search_rx: std::sync::mpsc::Receiver<(String, Vec<VNode>)>,
+    pub(crate) search_tx: std::sync::mpsc::Sender<SearchUpdate>,
+    pub(crate) search_rx: std::sync::mpsc::Receiver<SearchUpdate>,
 
     pub(crate) indexing_status: String,
     pub(crate) indexing_in_progress: bool,
@@ -41,7 +41,9 @@ pub struct FerrisExplorerApp {
     pub(crate) dir_sizes: HashMap<PathBuf, DirectorySizeState>,
     pub(crate) dir_size_worker: DirSizeWorker,
 
-    pub(crate) analyzer_worker: Option<AnalyzerWorker>,
+    /// One entry per in-flight folder scan. A single slot meant starting a
+    /// scan in a second tab silently discarded the first tab's.
+    pub(crate) analyzer_workers: Vec<AnalyzerWorker>,
 
     pub(crate) visuals_initialized: bool,
 
@@ -93,7 +95,7 @@ impl FerrisExplorerApp {
             dir_sizes: HashMap::new(),
             dir_size_worker: DirSizeWorker::new(),
 
-            analyzer_worker: None,
+            analyzer_workers: Vec::new(),
             visuals_initialized: false,
 
             saved_searches: crate::app::persistence::SavedSearchesStore::load(),
@@ -242,12 +244,21 @@ impl FerrisExplorerApp {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             tab.search_cancel = Some(cancel.clone());
             let root = tab.current_dir.clone();
+            let tab_id = tab.id;
             let tx = self.search_tx.clone();
             let query_id = tab.search_query.clone();
             std::thread::spawn(move || {
-                crate::search::walk_dir_search(root, parsed, cancel, tx, query_id);
+                crate::search::walk_dir_search(root, parsed, cancel, tx, tab_id, query_id);
             });
         }
+    }
+
+    /// Look up a tab by id across both docked and detached tabs.
+    pub(crate) fn tab_by_id_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.detached_tabs.iter_mut().map(|(_, tab)| tab))
+            .find(|tab| tab.id == id)
     }
 }
 

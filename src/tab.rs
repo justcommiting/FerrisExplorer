@@ -4,10 +4,28 @@ use crate::analyzer::TreemapNode;
 use crate::core::{LocalFileProvider, VNode};
 use crate::sort::{SortColumn, SortDirection};
 
+/// Stable identity for a tab.
+///
+/// Background work (searching, folder scanning) finishes long after it was
+/// requested, by which time the user may have switched, reordered, closed or
+/// detached tabs. Results carry the id of the tab that asked for them so they
+/// can be routed back to it rather than to whichever tab is active on arrival.
+/// The id survives cloning, so a detached tab keeps its identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(u64);
+
+impl TabId {
+    fn next() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        TabId(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// Represents one open tab in the explorer, holding the current directory,
 /// its listed items, selection state, search state, and analysis state.
 #[derive(Clone, Debug)]
 pub struct Tab {
+    pub id: TabId,
     pub current_dir: PathBuf,
     pub items: Vec<VNode>,
     /// The set of currently selected items (multi-selection).
@@ -34,6 +52,7 @@ impl Tab {
     /// Create a new tab rooted at `dir`, with default sort and empty search.
     pub fn new(dir: PathBuf) -> Self {
         Self {
+            id: TabId::next(),
             current_dir: dir,
             items: Vec::new(),
             selected_nodes: Vec::new(),
@@ -97,6 +116,30 @@ impl Tab {
 
         // Cancel any in-flight search when the directory changes.
         self.cancel_search();
+    }
+
+    /// Accept a batch of background search results if they still answer the
+    /// query this tab is showing. Returns whether they were applied.
+    ///
+    /// A crawl keeps running after the user edits the query, so late batches
+    /// for a superseded query must be discarded rather than displayed.
+    pub fn apply_search_results(&mut self, query: &str, results: Vec<VNode>) -> bool {
+        if self.search_query != query {
+            return false;
+        }
+        self.search_results = results;
+        true
+    }
+
+    /// Accept a completed folder scan if this tab is still pointed at the
+    /// directory that was scanned. Returns whether it was applied.
+    pub fn apply_scan_result(&mut self, target: &Path, result: TreemapNode) -> bool {
+        if self.analyzer_target.as_deref() != Some(target) {
+            return false;
+        }
+        self.analyzer_result = Some(result);
+        self.analyzing = false;
+        true
     }
 
     /// Cancel any running background search and clear results.
@@ -174,6 +217,72 @@ mod tests {
         tab.selected_nodes = vec![node("f0")];
         assert!(tab.is_selected(&PathBuf::from("/tmp/f0")));
         assert!(!tab.is_selected(&PathBuf::from("/tmp/f1")));
+    }
+
+    fn treemap(name: &str, size: u64) -> TreemapNode {
+        TreemapNode {
+            name: name.to_string(),
+            path: PathBuf::from("/tmp").join(name),
+            size,
+            is_dir: true,
+            children: None,
+        }
+    }
+
+    #[test]
+    fn tab_ids_are_unique_and_survive_cloning() {
+        let a = Tab::new(PathBuf::from("/tmp"));
+        let b = Tab::new(PathBuf::from("/tmp"));
+        assert_ne!(a.id, b.id);
+        // A detached tab is a clone, and must keep its identity so results
+        // still route back to it.
+        assert_eq!(a.clone().id, a.id);
+    }
+
+    #[test]
+    fn search_results_are_applied_when_they_answer_the_current_query() {
+        let mut tab = tab_with(0);
+        tab.search_query = "main".to_string();
+
+        assert!(tab.apply_search_results("main", vec![node("main.rs")]));
+        assert_eq!(tab.search_results.len(), 1);
+    }
+
+    #[test]
+    fn search_results_for_a_superseded_query_are_discarded() {
+        let mut tab = tab_with(0);
+        tab.search_query = "newer".to_string();
+        tab.search_results = vec![node("kept.rs")];
+
+        // A crawl for the previous query finishes after the user retyped.
+        assert!(!tab.apply_search_results("older", vec![node("stale.rs")]));
+        assert_eq!(tab.search_results.len(), 1);
+        assert_eq!(tab.search_results[0].name, "kept.rs");
+    }
+
+    #[test]
+    fn scan_result_is_applied_for_the_directory_still_being_shown() {
+        let mut tab = tab_with(0);
+        let target = PathBuf::from("/tmp/scanned");
+        tab.analyzing = true;
+        tab.analyzer_target = Some(target.clone());
+
+        assert!(tab.apply_scan_result(&target, treemap("scanned", 42)));
+        assert!(!tab.analyzing);
+        assert_eq!(tab.analyzer_result.expect("result").size, 42);
+    }
+
+    #[test]
+    fn scan_result_for_a_different_directory_is_discarded() {
+        let mut tab = tab_with(0);
+        tab.analyzing = true;
+        tab.analyzer_target = Some(PathBuf::from("/tmp/now_showing"));
+
+        // The scan the user started before navigating away finally lands.
+        assert!(!tab.apply_scan_result(Path::new("/tmp/old"), treemap("old", 42)));
+        assert!(tab.analyzer_result.is_none());
+        // Still waiting on the scan it actually cares about.
+        assert!(tab.analyzing);
     }
 
     #[test]

@@ -667,9 +667,11 @@ impl FerrisExplorerApp {
                         tab.analyzing = true;
                         tab.analyzer_target = Some(node.path.clone());
                         tab.analyzer_result = None;
-                        let path = node.path.clone();
-                        self.analyzer_worker =
-                            Some(crate::app::workers::AnalyzerWorker::start(path));
+                        self.analyzer_workers
+                            .push(crate::app::workers::AnalyzerWorker::start(
+                                tab.id,
+                                node.path.clone(),
+                            ));
                     }
 
                     if !node.is_dir {

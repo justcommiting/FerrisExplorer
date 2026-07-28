@@ -1,5 +1,14 @@
 use crate::core::VNode;
+use crate::tab::TabId;
 use std::path::PathBuf;
+
+/// A batch of results from a background crawl, tagged with the tab that
+/// requested them and the query they answer.
+pub struct SearchUpdate {
+    pub tab: TabId,
+    pub query: String,
+    pub results: Vec<VNode>,
+}
 
 /// A parsed search query with optional filters and a text component.
 #[derive(Debug, Clone, Default)]
@@ -346,9 +355,15 @@ pub fn walk_dir_search(
     path: PathBuf,
     query: ParsedQuery,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tx: std::sync::mpsc::Sender<(String, Vec<VNode>)>,
+    tx: std::sync::mpsc::Sender<SearchUpdate>,
+    tab: TabId,
     query_id: String,
 ) {
+    let update = |results: &[VNode], query_str: String| SearchUpdate {
+        tab,
+        query: query_str,
+        results: ranked_snapshot(results, &query),
+    };
     let mut stack = vec![path];
     let mut results: Vec<VNode> = Vec::new();
     let mut last_sent = std::time::Instant::now();
@@ -383,11 +398,11 @@ pub fn walk_dir_search(
                 results.push(node);
 
                 if results.len() >= MAX_WALK_RESULTS {
-                    let _ = tx.send((query_id, ranked_snapshot(&results, &query)));
+                    let _ = tx.send(update(&results, query_id));
                     return;
                 }
                 if last_sent.elapsed() >= PROGRESS_INTERVAL {
-                    let _ = tx.send((query_id.clone(), ranked_snapshot(&results, &query)));
+                    let _ = tx.send(update(&results, query_id.clone()));
                     last_sent = std::time::Instant::now();
                 }
             }
@@ -405,7 +420,7 @@ pub fn walk_dir_search(
         }
     }
 
-    let _ = tx.send((query_id, ranked_snapshot(&results, &query)));
+    let _ = tx.send(update(&results, query_id));
 }
 
 #[cfg(test)]

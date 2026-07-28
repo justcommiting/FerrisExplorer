@@ -27,11 +27,10 @@ impl FerrisExplorerApp {
             }
         }
 
-        // Progressive search results
-        while let Ok((query_id, results)) = self.search_rx.try_recv() {
-            let tab = &mut self.tabs[self.active_tab_idx];
-            if tab.search_query == query_id {
-                tab.search_results = results;
+        // Progressive search results, delivered to the tab that asked for them.
+        while let Ok(update) = self.search_rx.try_recv() {
+            if let Some(tab) = self.tab_by_id_mut(update.tab) {
+                tab.apply_search_results(&update.query, update.results);
             }
         }
 
@@ -45,12 +44,19 @@ impl FerrisExplorerApp {
             }
         }
 
-        // Folder scanner completion
-        if let Some(ref mut worker) = self.analyzer_worker {
-            if let Some(res) = worker.poll() {
-                let tab = &mut self.tabs[self.active_tab_idx];
-                tab.analyzer_result = Some(res);
-                tab.analyzing = false;
+        // Folder scanner completion, delivered to the tab that started the scan.
+        let mut finished_scans = Vec::new();
+        self.analyzer_workers
+            .retain_mut(|worker| match worker.poll() {
+                Some(result) => {
+                    finished_scans.push((worker.tab, worker.target.clone(), result));
+                    false
+                }
+                None => true,
+            });
+        for (tab_id, target, result) in finished_scans {
+            if let Some(tab) = self.tab_by_id_mut(tab_id) {
+                tab.apply_scan_result(&target, result);
             }
         }
 
