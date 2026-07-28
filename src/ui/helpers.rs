@@ -12,6 +12,49 @@ pub const COLOUR_ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 132, 206);
 
 pub const ROW_HEIGHT: f32 = 24.0;
 
+const SECS_PER_DAY: u64 = 86_400;
+
+/// Convert days since the Unix epoch into a `(year, month, day)` civil date.
+///
+/// This is Howard Hinnant's `civil_from_days`, which is exact for the
+/// proleptic Gregorian calendar. It replaces arithmetic that divided by the
+/// *average* year and month lengths (365.25 and 30.4375); that drifted badly,
+/// rendering 2000-01-01 as "12/30/1999" and today's date two days early.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Shift the epoch to 0000-03-01 so leap days fall at the end of the cycle.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // day of era, [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of year, [0, 365]
+    let mp = (5 * doy + 2) / 153; // March-based month, [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Render a modification time relative to `now`, falling back to an absolute
+/// date once it is more than a week old.
+///
+/// Dates are UTC: converting to local time would need a timezone database,
+/// which the app does not carry.
+fn format_timestamp_at(secs: u64, now: u64) -> String {
+    if secs == 0 {
+        return "--".to_string();
+    }
+    let days_ago = now.saturating_sub(secs) / SECS_PER_DAY;
+    match days_ago {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        2..=6 => format!("{} days ago", days_ago),
+        _ => {
+            let (year, month, day) = civil_from_days((secs / SECS_PER_DAY) as i64);
+            format!("{:02}/{:02}/{:04}", month, day, year)
+        }
+    }
+}
+
 impl FerrisExplorerApp {
     pub fn format_size(bytes: u64) -> String {
         if bytes == 0 {
@@ -28,27 +71,11 @@ impl FerrisExplorerApp {
     }
 
     pub fn format_timestamp(secs: u64) -> String {
-        if secs == 0 {
-            return "--".to_string();
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let age = now.saturating_sub(secs);
-        let days = age / 86400;
-        match days {
-            0 => "Today".to_string(),
-            1 => "Yesterday".to_string(),
-            2..=6 => format!("{} days ago", days),
-            _ => {
-                let total_days = secs / 86400;
-                let year = 1970 + (total_days as f64 / 365.25) as u64;
-                let month = ((total_days as f64 / 30.4375) % 12.0 + 1.0) as u64;
-                let day = (total_days as f64 % 30.4375 + 1.0) as u64;
-                format!("{:02}/{:02}/{:04}", month, day, year)
-            }
-        }
+        format_timestamp_at(secs, now)
     }
 
     pub fn kind_label(node: &VNode) -> &'static str {
@@ -107,5 +134,116 @@ impl FerrisExplorerApp {
         } else {
             "Show in File Manager"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seconds since the epoch for a given civil date, computed independently
+    /// of `civil_from_days` (days_from_civil, the inverse algorithm).
+    fn epoch_secs(year: i64, month: u32, day: u32) -> u64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+        let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        (days as u64) * SECS_PER_DAY
+    }
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        // The four cases the previous average-length arithmetic got wrong,
+        // plus the epoch and a leap day.
+        let cases = [
+            (0_i64, (1970, 1, 1)),
+            (10_957, (2000, 1, 1)),   // was rendered 12/30/1999
+            (10_655, (1999, 3, 5)),   // was rendered 03/02/1999
+            (19_782, (2024, 2, 29)),  // leap day
+            (20_453, (2025, 12, 31)), // was rendered 12/30/2025
+            (20_662, (2026, 7, 28)),  // was rendered 07/26/2026
+        ];
+        for (days, expected) in cases {
+            assert_eq!(civil_from_days(days), expected, "day {days}");
+        }
+    }
+
+    #[test]
+    fn civil_from_days_round_trips_across_decades() {
+        // Every day from 1970 to ~2040 must survive a round trip.
+        for days in 0..25_600_i64 {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(
+                epoch_secs(y, m, d) / SECS_PER_DAY,
+                days as u64,
+                "round trip failed at day {days} -> {y}-{m}-{d}"
+            );
+        }
+    }
+
+    #[test]
+    fn civil_from_days_handles_year_and_month_boundaries() {
+        for (y, m, d) in [
+            (2023, 12, 31),
+            (2024, 1, 1),
+            (2024, 2, 28),
+            (2024, 3, 1),
+            (2100, 2, 28), // 2100 is not a leap year
+            (2100, 3, 1),
+        ] {
+            let days = (epoch_secs(y, m, d) / SECS_PER_DAY) as i64;
+            assert_eq!(civil_from_days(days), (y, m, d));
+        }
+    }
+
+    #[test]
+    fn format_timestamp_uses_relative_labels_within_a_week() {
+        let now = epoch_secs(2026, 7, 28);
+        assert_eq!(format_timestamp_at(now, now), "Today");
+        assert_eq!(format_timestamp_at(now - SECS_PER_DAY, now), "Yesterday");
+        assert_eq!(
+            format_timestamp_at(now - 3 * SECS_PER_DAY, now),
+            "3 days ago"
+        );
+        assert_eq!(
+            format_timestamp_at(now - 6 * SECS_PER_DAY, now),
+            "6 days ago"
+        );
+    }
+
+    #[test]
+    fn format_timestamp_switches_to_an_absolute_date_after_a_week() {
+        let now = epoch_secs(2026, 7, 28);
+        assert_eq!(
+            format_timestamp_at(now - 7 * SECS_PER_DAY, now),
+            "07/21/2026"
+        );
+        assert_eq!(
+            format_timestamp_at(epoch_secs(2000, 1, 1), now),
+            "01/01/2000"
+        );
+    }
+
+    #[test]
+    fn format_timestamp_reports_unknown_and_future_times_safely() {
+        let now = epoch_secs(2026, 7, 28);
+        // 0 means "the filesystem did not tell us".
+        assert_eq!(format_timestamp_at(0, now), "--");
+        // A clock-skewed future mtime must not underflow into a huge age.
+        assert_eq!(format_timestamp_at(now + 30 * SECS_PER_DAY, now), "Today");
+    }
+
+    #[test]
+    fn format_size_uses_binary_units_matching_the_search_filters() {
+        assert_eq!(FerrisExplorerApp::format_size(0), "0 B");
+        assert_eq!(FerrisExplorerApp::format_size(999), "999.0 B");
+        assert_eq!(FerrisExplorerApp::format_size(1024), "1.0 KB");
+        assert_eq!(FerrisExplorerApp::format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(FerrisExplorerApp::format_size(1024_u64.pow(4)), "1.0 TB");
+        // Stops at the largest unit rather than running off the end of UNITS.
+        assert_eq!(FerrisExplorerApp::format_size(u64::MAX), "16777216.0 TB");
     }
 }
