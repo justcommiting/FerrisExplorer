@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::analyzer::TreemapNode;
-use crate::core::{FileProvider, LocalFileProvider, VNode};
+use crate::core::{LocalFileProvider, VNode};
 use crate::sort::{SortColumn, SortDirection};
 
 /// Represents one open tab in the explorer, holding the current directory,
@@ -84,11 +84,12 @@ impl Tab {
     }
 
     /// Re-read the current directory from disk, clear selection and analysis.
-    pub fn refresh(&mut self, provider: &LocalFileProvider) {
-        match futures::executor::block_on(provider.read_dir(&self.current_dir)) {
-            Ok(nodes) => self.items = nodes,
-            Err(_) => self.items = Vec::new(),
-        }
+    ///
+    /// `provider` is accepted so call sites keep reading as provider-driven,
+    /// but the local listing runs synchronously: this is called from the UI
+    /// thread, so spinning up an executor to await it bought nothing.
+    pub fn refresh(&mut self, _provider: &LocalFileProvider) {
+        self.items = crate::core::list_dir(&self.current_dir).unwrap_or_default();
         self.selected_nodes.clear();
         self.last_selected_path = None;
         self.analyzer_result = None;

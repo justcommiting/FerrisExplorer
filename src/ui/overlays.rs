@@ -3,7 +3,7 @@ use eframe::egui;
 use crate::app::messages::ViewportMessage;
 use crate::app::persistence::IndexStatus;
 use crate::app::FerrisExplorerApp;
-use crate::core::{FileProvider, LocalFileProvider, VNode};
+use crate::core::{LocalFileProvider, VNode};
 use crate::db::DbManager;
 use crate::search::{filter_and_rank, fuzzy_match, ParsedQuery};
 use crate::ui::helpers::{
@@ -115,14 +115,10 @@ impl FerrisExplorerApp {
                                                 let resp = ui.selectable_label(false, &node.name);
                                                 if resp.double_clicked() {
                                                     if node.is_dir {
-                                                        tab.current_dir = node.path.clone();
-                                                        if let Ok(nodes) =
-                                                            futures::executor::block_on(
-                                                                provider.read_dir(&tab.current_dir),
-                                                            )
-                                                        {
-                                                            tab.items = nodes;
-                                                        }
+                                                        tab.navigate_to(
+                                                            node.path.clone(),
+                                                            &provider,
+                                                        );
                                                         let _ =
                                                             tx.send(ViewportMessage::UpdateTab(
                                                                 vp_id,

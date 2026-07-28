@@ -377,35 +377,7 @@ pub fn walk_dir_search(
                 continue;
             };
             let is_dir = meta.is_dir();
-
-            let node = VNode {
-                name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                size: meta.len(),
-                is_dir,
-                is_symlink: meta.file_type().is_symlink(),
-                modified_at: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                created_at: meta
-                    .created()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                readonly: meta.permissions().readonly(),
-                mime_type: if is_dir {
-                    "inode/directory".to_string()
-                } else {
-                    "application/octet-stream".to_string()
-                },
-                path: path.clone(),
-            };
+            let node = crate::core::node_from_metadata(path.clone(), &meta);
 
             if query.matches(&node, now_secs) {
                 results.push(node);
