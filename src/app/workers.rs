@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
 
 use crate::analyzer::{StorageAnalyzer, TreemapNode};
@@ -22,37 +22,99 @@ pub enum DirectorySizeState {
 
 // ── Directory-size worker ─────────────────────────────────────────────────
 
+/// Number of concurrent directory-size scans.
+///
+/// These scans only fill in one column of the file list, so the pool is
+/// deliberately small: the work is IO-bound, and running many recursive walks
+/// at once thrashes the disk without finishing any of them sooner.
+const DIR_SIZE_WORKERS: usize = 4;
+
+/// Total size of the files beneath `path`.
+///
+/// Returns an error if `path` itself cannot be read, so the UI can show that
+/// the size is unknown rather than displaying a confident "0 B". A
+/// *subdirectory* that cannot be read is skipped, which makes the total a
+/// best-effort lower bound.
+fn directory_size(path: &Path) -> Result<u64, String> {
+    // Probe the root separately so an unreadable directory is distinguishable
+    // from an empty one.
+    std::fs::read_dir(path).map_err(|e| e.to_string())?;
+
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                // `DirEntry::metadata` does not follow symlinks, so a link
+                // pointing at an ancestor cannot send this into a loop.
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// A fixed pool of threads that compute directory sizes off the UI thread.
+///
+/// Requests used to get a dedicated `std::thread` each, so opening a folder
+/// containing a thousand subdirectories spawned a thousand threads at once.
+/// Requests are now queued and served by [`DIR_SIZE_WORKERS`] long-lived
+/// threads.
 pub struct DirSizeWorker {
-    pub tx: mpsc::Sender<(PathBuf, Result<u64, String>)>,
+    jobs: mpsc::Sender<PathBuf>,
     pub rx: mpsc::Receiver<(PathBuf, Result<u64, String>)>,
 }
 
 impl DirSizeWorker {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
+        let (result_tx, result_rx) = mpsc::channel();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+
+        for _ in 0..DIR_SIZE_WORKERS {
+            let jobs = Arc::clone(&job_rx);
+            let results = result_tx.clone();
+            std::thread::spawn(move || loop {
+                // Scoped so the queue lock is released before the (slow) walk.
+                let job = {
+                    let Ok(queue) = jobs.lock() else {
+                        return; // another worker panicked mid-walk
+                    };
+                    queue.recv()
+                };
+                let Ok(path) = job else {
+                    return; // queue closed: the app is shutting down
+                };
+                let outcome = directory_size(&path);
+                if results.send((path, outcome)).is_err() {
+                    return; // nobody is listening any more
+                }
+            });
+        }
+
+        Self {
+            jobs: job_tx,
+            rx: result_rx,
+        }
     }
 
+    /// Queue a directory for sizing. Returns without blocking.
     pub fn spawn(&self, path: PathBuf) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let mut total: u64 = 0;
-            let mut stack = vec![path.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        if let Ok(meta) = entry.metadata() {
-                            if meta.is_dir() {
-                                stack.push(entry.path());
-                            } else {
-                                total += meta.len();
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = tx.send((path, Ok(total)));
-        });
+        let _ = self.jobs.send(path);
+    }
+}
+
+impl Default for DirSizeWorker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -190,5 +252,139 @@ impl AnalyzerWorker {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// Drain `count` results from the pool, failing rather than hanging.
+    fn collect(worker: &DirSizeWorker, count: usize) -> HashMap<PathBuf, Result<u64, String>> {
+        let mut out = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while out.len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {} results",
+                out.len()
+            );
+            match worker.rx.recv_timeout(Duration::from_millis(250)) {
+                Ok((path, res)) => {
+                    out.insert(path, res);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("pool disconnected"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn directory_size_sums_nested_files() {
+        let tmp = TempDir::new("dirsize");
+        tmp.file("a.bin", &[0u8; 100]);
+        tmp.file("sub/b.bin", &[0u8; 250]);
+        tmp.file("sub/deep/c.bin", &[0u8; 400]);
+        tmp.dir("empty");
+
+        assert_eq!(directory_size(tmp.path()), Ok(750));
+    }
+
+    #[test]
+    fn directory_size_of_an_empty_directory_is_zero() {
+        let tmp = TempDir::new("dirsize_empty");
+        assert_eq!(directory_size(tmp.path()), Ok(0));
+    }
+
+    #[test]
+    fn directory_size_reports_an_unreadable_root_as_an_error() {
+        // Regression: the previous implementation always reported Ok, so
+        // DirectorySizeState::Failed was unreachable and an unreadable folder
+        // displayed a confident "0 B".
+        let tmp = TempDir::new("dirsize_missing");
+        assert!(directory_size(&tmp.path().join("does_not_exist")).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn directory_size_skips_an_unreadable_subdirectory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("dirsize_perm");
+        tmp.file("visible.bin", &[0u8; 64]);
+        let locked = tmp.dir("locked");
+        std::fs::write(locked.join("hidden.bin"), [0u8; 1000]).expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        let total = directory_size(tmp.path());
+
+        // Restore before asserting so cleanup always works.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+
+        // Best-effort lower bound: the unreadable subtree is skipped, not fatal.
+        assert_eq!(total, Ok(64));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn directory_size_does_not_follow_symlinks_into_a_loop() {
+        let tmp = TempDir::new("dirsize_loop");
+        tmp.file("a.bin", &[0u8; 4096]);
+        let sub = tmp.dir("sub");
+        // A link pointing back at an ancestor would make a follow-symlinks
+        // walk recurse until it ran out of stack or wall clock.
+        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).expect("symlink");
+
+        // Reaching this assertion at all is most of the point: the walk
+        // terminates. The link itself is counted as its own small entry (the
+        // length of the target path, as `du` does), so the total is the real
+        // file plus a little -- not the tree counted over and over.
+        let total = directory_size(tmp.path()).expect("size");
+        assert!(
+            (4096..4096 + 1024).contains(&total),
+            "expected roughly one 4 KiB file, got {total} -- the link was followed"
+        );
+    }
+
+    #[test]
+    fn pool_serves_far_more_requests_than_it_has_threads() {
+        // The point of the pool: this used to be one OS thread per request.
+        let tmp = TempDir::new("dirsize_pool");
+        let mut expected = Vec::new();
+        for i in 0..64 {
+            let dir = tmp.dir(&format!("d{i}"));
+            std::fs::write(dir.join("f.bin"), vec![0u8; i]).expect("write");
+            expected.push((dir, i as u64));
+        }
+
+        let worker = DirSizeWorker::new();
+        for (dir, _) in &expected {
+            worker.spawn(dir.clone());
+        }
+
+        let results = collect(&worker, expected.len());
+        for (dir, size) in expected {
+            assert_eq!(results.get(&dir), Some(&Ok(size)), "for {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn pool_reports_failures_without_dropping_later_work() {
+        let tmp = TempDir::new("dirsize_mixed");
+        let good = tmp.dir("good");
+        std::fs::write(good.join("f.bin"), [0u8; 10]).expect("write");
+        let missing = tmp.path().join("missing");
+
+        let worker = DirSizeWorker::new();
+        worker.spawn(missing.clone());
+        worker.spawn(good.clone());
+
+        let results = collect(&worker, 2);
+        assert!(results[&missing].is_err());
+        assert_eq!(results[&good], Ok(10));
     }
 }

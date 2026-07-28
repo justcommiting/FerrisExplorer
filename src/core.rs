@@ -134,40 +134,7 @@ impl FileProvider for LocalFileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// A uniquely named temporary directory, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            static COUNTER: AtomicU32 = AtomicU32::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("ferris_test_{tag}_{}_{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            TempDir(path)
-        }
-
-        fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
-            let p = self.0.join(name);
-            std::fs::write(&p, contents).expect("write temp file");
-            p
-        }
-
-        fn dir(&self, name: &str) -> PathBuf {
-            let p = self.0.join(name);
-            std::fs::create_dir_all(&p).expect("create temp subdir");
-            p
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testutil::TempDir;
 
     fn names(nodes: &[VNode]) -> Vec<String> {
         let mut n: Vec<String> = nodes.iter().map(|x| x.name.clone()).collect();
@@ -182,7 +149,7 @@ mod tests {
         tmp.file("b.rs", b"fn main() {}");
         tmp.dir("sub");
 
-        let nodes = list_dir(&tmp.0).expect("list");
+        let nodes = list_dir(tmp.path()).expect("list");
         assert_eq!(names(&nodes), vec!["a.txt", "b.rs", "sub"]);
     }
 
@@ -192,7 +159,7 @@ mod tests {
         tmp.file("a.txt", b"hello");
         tmp.dir("sub");
 
-        let nodes = list_dir(&tmp.0).expect("list");
+        let nodes = list_dir(tmp.path()).expect("list");
         let file = nodes.iter().find(|n| n.name == "a.txt").expect("file");
         let dir = nodes.iter().find(|n| n.name == "sub").expect("dir");
 
@@ -200,7 +167,7 @@ mod tests {
         assert!(!file.is_dir);
         assert_eq!(file.mime_type, "text/plain");
         assert!(file.modified_at > 0);
-        assert_eq!(file.path, tmp.0.join("a.txt"));
+        assert_eq!(file.path, tmp.path().join("a.txt"));
 
         assert!(dir.is_dir);
         assert_eq!(dir.mime_type, "inode/directory");
@@ -213,19 +180,19 @@ mod tests {
         for i in 0..750 {
             tmp.file(&format!("f{i}.txt"), b"");
         }
-        assert_eq!(list_dir(&tmp.0).expect("list").len(), 750);
+        assert_eq!(list_dir(tmp.path()).expect("list").len(), 750);
     }
 
     #[test]
     fn list_dir_on_an_empty_directory_is_empty_not_an_error() {
         let tmp = TempDir::new("empty");
-        assert!(list_dir(&tmp.0).expect("list").is_empty());
+        assert!(list_dir(tmp.path()).expect("list").is_empty());
     }
 
     #[test]
     fn list_dir_errors_on_a_missing_directory() {
         let tmp = TempDir::new("missing");
-        assert!(list_dir(&tmp.0.join("nope")).is_err());
+        assert!(list_dir(&tmp.path().join("nope")).is_err());
     }
 
     #[test]
@@ -233,9 +200,9 @@ mod tests {
     fn list_dir_describes_a_symlink_as_itself() {
         let tmp = TempDir::new("symlink");
         let target = tmp.dir("real_dir");
-        std::os::unix::fs::symlink(&target, tmp.0.join("link")).expect("symlink");
+        std::os::unix::fs::symlink(&target, tmp.path().join("link")).expect("symlink");
 
-        let nodes = list_dir(&tmp.0).expect("list");
+        let nodes = list_dir(tmp.path()).expect("list");
         let link = nodes.iter().find(|n| n.name == "link").expect("link");
 
         // Symlink-level metadata: the link is not reported as a directory,

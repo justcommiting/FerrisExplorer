@@ -7,6 +7,8 @@ mod search_service;
 mod sort;
 mod sys;
 mod tab;
+#[cfg(test)]
+mod testutil;
 mod ui;
 
 use app::FerrisExplorerApp;
