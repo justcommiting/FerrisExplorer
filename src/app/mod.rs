@@ -8,15 +8,15 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::core::{LocalFileProvider, VNode};
-use crate::db::DbManager;
-use crate::search::{filter_and_rank, ParsedQuery};
-use crate::tab::Tab;
 use crate::app::messages::ViewportMessage;
 use crate::app::persistence::IndexStatus;
 use crate::app::workers::{
     AnalyzerWorker, DirSizeWorker, DirectorySizeState, IndexWorker, SpaceHoggerWorker,
 };
+use crate::core::{LocalFileProvider, VNode};
+use crate::db::DbManager;
+use crate::search::{filter_and_rank, ParsedQuery};
+use crate::tab::Tab;
 
 pub struct FerrisExplorerApp {
     pub(crate) tabs: Vec<Tab>,
@@ -59,8 +59,7 @@ pub struct FerrisExplorerApp {
 
 impl FerrisExplorerApp {
     pub fn new() -> Self {
-        let current_dir =
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
         let provider = LocalFileProvider;
         let mut first_tab = Tab::new(current_dir);
@@ -117,9 +116,9 @@ impl eframe::App for FerrisExplorerApp {
         if !self.visuals_initialized {
             let mut visuals = egui::Visuals::dark();
             visuals.widgets.hovered.bg_stroke =
-                egui::Stroke::new(1.0, crate::ui::helpers::COLOUR_ACCENT);
+                egui::Stroke::new(1.0_f32, crate::ui::helpers::COLOUR_ACCENT);
             visuals.widgets.active.bg_stroke =
-                egui::Stroke::new(1.5, crate::ui::helpers::COLOUR_ACCENT);
+                egui::Stroke::new(1.5_f32, crate::ui::helpers::COLOUR_ACCENT);
             ctx.set_visuals(visuals);
             self.visuals_initialized = true;
         }
@@ -171,38 +170,33 @@ impl FerrisExplorerApp {
             }
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        if self.show_overlay
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.show_overlay {
-                self.show_overlay = false;
-            }
+            self.show_overlay = false;
         }
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
             ctx.memory_mut(|mem| mem.request_focus(egui::Id::new("search_input")));
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W)) {
-            if self.tabs.len() > 1 {
-                self.tabs.remove(self.active_tab_idx);
-                if self.active_tab_idx >= self.tabs.len() {
-                    self.active_tab_idx = self.tabs.len() - 1;
-                }
+        if self.tabs.len() > 1
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W))
+        {
+            self.tabs.remove(self.active_tab_idx);
+            if self.active_tab_idx >= self.tabs.len() {
+                self.active_tab_idx = self.tabs.len() - 1;
             }
         }
 
-        if ctx
-            .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))
-        {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
             let tab = &mut self.tabs[self.active_tab_idx];
             if let Some(parent) = tab.current_dir.parent() {
                 tab.navigate_to(parent.to_path_buf(), provider);
             }
         }
 
-        if ctx
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-        {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
             let tab = &self.tabs[self.active_tab_idx];
             if !tab.selected_nodes.is_empty() {
                 let targets: Vec<(PathBuf, bool)> = tab
@@ -245,8 +239,7 @@ impl FerrisExplorerApp {
                 tab.search_results = filter_and_rank(res, &parsed, now);
             }
         } else {
-            let cancel =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             tab.search_cancel = Some(cancel.clone());
             let root = tab.current_dir.clone();
             let tx = self.search_tx.clone();

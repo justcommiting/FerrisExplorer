@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, mpsc,
+    mpsc, Arc,
 };
 
 use crate::analyzer::{StorageAnalyzer, TreemapNode};
@@ -64,13 +64,13 @@ pub struct IndexWorker {
 }
 
 impl IndexWorker {
-    pub fn start(db_path: &PathBuf) -> Self {
+    pub fn start(db_path: &Path) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let (p_tx, p_rx) = mpsc::channel();
         let (d_tx, d_rx) = mpsc::channel();
 
         let cancel_clone = cancel.clone();
-        let db = db_path.clone();
+        let db = db_path.to_path_buf();
         let roots = sys::get_drives();
 
         std::thread::spawn(move || {
@@ -116,8 +116,11 @@ impl IndexWorker {
 
 // ── Space Hogger worker ───────────────────────────────────────────────────
 
+/// The ranked list of largest directories produced by a space-hogger scan.
+pub type SpaceHoggerResult = Result<Vec<(PathBuf, u64)>, String>;
+
 pub struct SpaceHoggerWorker {
-    pub rx: Option<mpsc::Receiver<Result<Vec<(PathBuf, u64)>, String>>>,
+    pub rx: Option<mpsc::Receiver<SpaceHoggerResult>>,
 }
 
 impl SpaceHoggerWorker {
@@ -128,11 +131,11 @@ impl SpaceHoggerWorker {
             let db = sys::get_home_dir().join(".ferris_explorer_index.db");
             if !db.exists() {
                 let _ = tx.send(Err(
-                    "No index found. Please build the index first.".to_string(),
+                    "No index found. Please build the index first.".to_string()
                 ));
             } else {
-                let res = DbManager::query_space_hoggers_from_sqlite(&db)
-                    .map_err(|e| e.to_string());
+                let res =
+                    DbManager::query_space_hoggers_from_sqlite(&db).map_err(|e| e.to_string());
                 let _ = tx.send(res);
             }
         });
@@ -140,7 +143,7 @@ impl SpaceHoggerWorker {
         Self { rx: Some(rx) }
     }
 
-    pub fn poll(&mut self) -> Option<Result<Vec<(PathBuf, u64)>, String>> {
+    pub fn poll(&mut self) -> Option<SpaceHoggerResult> {
         if let Some(rx) = &self.rx {
             if let Ok(res) = rx.try_recv() {
                 self.rx = None;

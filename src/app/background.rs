@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use crate::core::{LocalFileProvider, VNode};
+use crate::app::messages::ViewportMessage;
 use crate::app::persistence::IndexStatus;
 use crate::app::workers::DirectorySizeState;
-use crate::app::messages::ViewportMessage;
 use crate::app::FerrisExplorerApp;
+use crate::core::{LocalFileProvider, VNode};
 
 impl FerrisExplorerApp {
     pub fn process_background_messages(&mut self) {
@@ -17,9 +17,7 @@ impl FerrisExplorerApp {
                     self.active_tab_idx = self.tabs.len() - 1;
                 }
                 ViewportMessage::UpdateTab(vp_id, updated_tab) => {
-                    if let Some(pos) =
-                        self.detached_tabs.iter().position(|(id, _)| *id == vp_id)
-                    {
+                    if let Some(pos) = self.detached_tabs.iter().position(|(id, _)| *id == vp_id) {
                         self.detached_tabs[pos].1 = updated_tab;
                     }
                 }

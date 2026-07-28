@@ -1,16 +1,16 @@
+mod analyzer;
 mod app;
 mod core;
 mod db;
 mod search;
 mod search_service;
 mod sort;
-mod tab;
-mod analyzer;
 mod sys;
+mod tab;
 mod ui;
 
-use eframe::egui;
 use app::FerrisExplorerApp;
+use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     // 1. Initialize Tokio runtime context

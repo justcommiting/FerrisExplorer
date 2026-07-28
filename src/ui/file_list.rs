@@ -3,19 +3,15 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use crate::app::workers::DirectorySizeState;
 use crate::app::FerrisExplorerApp;
 use crate::core::{LocalFileProvider, VNode};
 use crate::search::{filter_and_rank, ParsedQuery};
 use crate::sort::{SortColumn, SortDirection};
 use crate::ui::helpers::ROW_HEIGHT;
-use crate::app::workers::DirectorySizeState;
 
 impl FerrisExplorerApp {
-    pub fn show_file_list(
-        &mut self,
-        ctx: &egui::Context,
-        provider: &LocalFileProvider,
-    ) {
+    pub fn show_file_list(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
         let active_idx = self.active_tab_idx;
 
         let is_searching = !self.tabs[active_idx].search_query.is_empty();
@@ -35,8 +31,7 @@ impl FerrisExplorerApp {
         let display_items: Vec<VNode> = if is_searching {
             self.tabs[active_idx].search_results.clone()
         } else {
-            let parsed =
-                ParsedQuery::parse(&self.tabs[active_idx].search_query);
+            let parsed = ParsedQuery::parse(&self.tabs[active_idx].search_query);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -48,14 +43,9 @@ impl FerrisExplorerApp {
         let sort_dir = self.tabs[active_idx].sort_direction.clone();
 
         let mut sorted_items = display_items;
-        Self::sort_items(
-            &self.tabs[active_idx],
-            &mut sorted_items,
-            &self.dir_sizes,
-        );
+        Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
-        let dir_size_snapshot: HashMap<PathBuf, DirectorySizeState> =
-            self.dir_sizes.clone();
+        let dir_size_snapshot: HashMap<PathBuf, DirectorySizeState> = self.dir_sizes.clone();
 
         let selected_paths: std::collections::HashSet<PathBuf> = self.tabs[active_idx]
             .selected_nodes
@@ -84,13 +74,9 @@ impl FerrisExplorerApp {
 
             if sorted_items.is_empty() {
                 if is_searching {
-                    ui.label(
-                        egui::RichText::new("No matching files found.").weak(),
-                    );
+                    ui.label(egui::RichText::new("No matching files found.").weak());
                 } else {
-                    ui.label(
-                        egui::RichText::new("This folder is empty.").weak(),
-                    );
+                    ui.label(egui::RichText::new("This folder is empty.").weak());
                 }
                 return;
             }
@@ -107,29 +93,60 @@ impl FerrisExplorerApp {
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(egui_extras::Column::initial(raw_name).at_least(100.0).clip(true))
-                .column(egui_extras::Column::initial(raw_size).at_least(60.0).clip(true))
-                .column(egui_extras::Column::initial(raw_mod).at_least(80.0).clip(true))
-                .column(egui_extras::Column::initial(raw_kind).at_least(60.0).clip(true))
+                .column(
+                    egui_extras::Column::initial(raw_name)
+                        .at_least(100.0)
+                        .clip(true),
+                )
+                .column(
+                    egui_extras::Column::initial(raw_size)
+                        .at_least(60.0)
+                        .clip(true),
+                )
+                .column(
+                    egui_extras::Column::initial(raw_mod)
+                        .at_least(80.0)
+                        .clip(true),
+                )
+                .column(
+                    egui_extras::Column::initial(raw_kind)
+                        .at_least(60.0)
+                        .clip(true),
+                )
                 .sense(egui::Sense::click())
                 .header(20.0, |mut header| {
                     header.col(|ui| {
                         if let Some(col) = FerrisExplorerApp::column_header(
-                            ui, "Name", ui.available_width(), &sort_col, &sort_dir, SortColumn::Name,
+                            ui,
+                            "Name",
+                            ui.available_width(),
+                            &sort_col,
+                            &sort_dir,
+                            SortColumn::Name,
                         ) {
                             new_sort_col = Some(col);
                         }
                     });
                     header.col(|ui| {
                         if let Some(col) = FerrisExplorerApp::column_header(
-                            ui, "Size", ui.available_width(), &sort_col, &sort_dir, SortColumn::Size,
+                            ui,
+                            "Size",
+                            ui.available_width(),
+                            &sort_col,
+                            &sort_dir,
+                            SortColumn::Size,
                         ) {
                             new_sort_col = Some(col);
                         }
                     });
                     header.col(|ui| {
                         if let Some(col) = FerrisExplorerApp::column_header(
-                            ui, "Modified", ui.available_width(), &sort_col, &sort_dir, SortColumn::Modified,
+                            ui,
+                            "Modified",
+                            ui.available_width(),
+                            &sort_col,
+                            &sort_dir,
+                            SortColumn::Modified,
                         ) {
                             new_sort_col = Some(col);
                         }
@@ -153,30 +170,55 @@ impl FerrisExplorerApp {
                                 if node.is_dir {
                                     match dir_size_snapshot.get(&node.path) {
                                         Some(DirectorySizeState::Done(size)) => {
-                                            ui.add(egui::Label::new(FerrisExplorerApp::format_size(*size)).truncate());
+                                            ui.add(
+                                                egui::Label::new(FerrisExplorerApp::format_size(
+                                                    *size,
+                                                ))
+                                                .truncate(),
+                                            );
                                         }
                                         Some(DirectorySizeState::Calculating) => {
-                                            ui.add(egui::Label::new(egui::RichText::new("...").weak()).truncate());
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new("...").weak())
+                                                    .truncate(),
+                                            );
                                         }
                                         Some(DirectorySizeState::Failed) => {
-                                            ui.add(egui::Label::new(egui::RichText::new("--").weak()).truncate());
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new("--").weak())
+                                                    .truncate(),
+                                            );
                                         }
                                         None => {
                                             dir_size_requests.push(node.path.clone());
-                                            ui.add(egui::Label::new(egui::RichText::new("...").weak()).truncate());
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new("...").weak())
+                                                    .truncate(),
+                                            );
                                         }
                                     }
                                 } else {
-                                    ui.add(egui::Label::new(FerrisExplorerApp::format_size(node.size)).truncate());
+                                    ui.add(
+                                        egui::Label::new(FerrisExplorerApp::format_size(node.size))
+                                            .truncate(),
+                                    );
                                 }
                             });
 
                             row.col(|ui| {
-                                ui.add(egui::Label::new(FerrisExplorerApp::format_timestamp(node.modified_at)).truncate());
+                                ui.add(
+                                    egui::Label::new(FerrisExplorerApp::format_timestamp(
+                                        node.modified_at,
+                                    ))
+                                    .truncate(),
+                                );
                             });
 
                             row.col(|ui| {
-                                ui.add(egui::Label::new(FerrisExplorerApp::kind_label(node)).truncate());
+                                ui.add(
+                                    egui::Label::new(FerrisExplorerApp::kind_label(node))
+                                        .truncate(),
+                                );
                             });
 
                             let response = row.response();
@@ -222,11 +264,12 @@ impl FerrisExplorerApp {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                let del_label = if node_is_also_selected && selected_count_snapshot > 1 {
-                                    format!("Delete {} selected items", selected_count_snapshot)
-                                } else {
-                                    "Delete".to_string()
-                                };
+                                let del_label =
+                                    if node_is_also_selected && selected_count_snapshot > 1 {
+                                        format!("Delete {} selected items", selected_count_snapshot)
+                                    } else {
+                                        "Delete".to_string()
+                                    };
                                 if ui.button(del_label).clicked() {
                                     confirm_delete = Some(vec![(node_path.clone(), node_is_dir)]);
                                     ui.close_menu();
@@ -266,15 +309,12 @@ impl FerrisExplorerApp {
                         if positions.len() >= 2 {
                             let start = *positions.iter().min().unwrap();
                             let end = *positions.iter().max().unwrap();
-                            let range_nodes: Vec<VNode> =
-                                sorted_items[start..=end].to_vec();
+                            let range_nodes: Vec<VNode> = sorted_items[start..=end].to_vec();
                             let mut merged: Vec<VNode> = tab
                                 .selected_nodes
                                 .iter()
                                 .filter(|n| {
-                                    !sorted_items[start..=end]
-                                        .iter()
-                                        .any(|r| r.path == n.path)
+                                    !sorted_items[start..=end].iter().any(|r| r.path == n.path)
                                 })
                                 .cloned()
                                 .collect();
@@ -299,11 +339,10 @@ impl FerrisExplorerApp {
         }
         if let Some(col) = new_sort_col {
             if self.tabs[active_idx].sort_column == col {
-                self.tabs[active_idx].sort_direction =
-                    match self.tabs[active_idx].sort_direction {
-                        SortDirection::Ascending => SortDirection::Descending,
-                        SortDirection::Descending => SortDirection::Ascending,
-                    };
+                self.tabs[active_idx].sort_direction = match self.tabs[active_idx].sort_direction {
+                    SortDirection::Ascending => SortDirection::Descending,
+                    SortDirection::Descending => SortDirection::Ascending,
+                };
             } else {
                 self.tabs[active_idx].sort_column = col;
                 self.tabs[active_idx].sort_direction = SortDirection::Ascending;
@@ -323,7 +362,8 @@ impl FerrisExplorerApp {
             self.confirm_delete = Some(del_targets.clone());
         }
         for path in dir_size_requests {
-            self.dir_sizes.insert(path.clone(), DirectorySizeState::Calculating);
+            self.dir_sizes
+                .insert(path.clone(), DirectorySizeState::Calculating);
             self.dir_size_worker.spawn(path);
         }
     }

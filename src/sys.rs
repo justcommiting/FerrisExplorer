@@ -33,7 +33,7 @@ pub fn get_drives() -> Vec<PathBuf> {
     } else {
         // Assume Linux or other Unix
         let mut drives = vec![PathBuf::from("/")];
-        
+
         // Scan common mount point directories
         let mnt_dirs = ["/mnt", "/media"];
         for dir in mnt_dirs {
@@ -46,7 +46,7 @@ pub fn get_drives() -> Vec<PathBuf> {
                 }
             }
         }
-        
+
         // Also could include /run/media/$USER if we wanted to be exhaustive, but this covers most standard cases
         if let Ok(user) = std::env::var("USER") {
             let run_media = format!("/run/media/{}", user);
@@ -82,9 +82,7 @@ pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let parent = path.parent().unwrap_or(path);
-        std::process::Command::new("xdg-open")
-            .arg(parent)
-            .spawn()?;
+        std::process::Command::new("xdg-open").arg(parent).spawn()?;
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {

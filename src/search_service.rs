@@ -16,10 +16,7 @@ impl SearchService {
             .as_secs()
     }
 
-    pub fn filter_indexed(
-        db_path: &Path,
-        query_str: &str,
-    ) -> Option<Vec<VNode>> {
+    pub fn filter_indexed(db_path: &Path, query_str: &str) -> Option<Vec<VNode>> {
         let parsed = ParsedQuery::parse(query_str);
         let now = Self::now_secs();
         if let Ok(res) = DbManager::query_disk_index(db_path, &parsed) {

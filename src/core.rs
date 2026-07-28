@@ -33,18 +33,21 @@ pub struct LocalFileProvider;
 impl FileProvider for LocalFileProvider {
     async fn metadata(&self, path: &Path) -> Result<VNode, VfsError> {
         let meta = tokio::fs::symlink_metadata(path).await?;
-        let name = path.file_name()
+        let name = path
+            .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        
-        let modified_at = meta.modified()
+
+        let modified_at = meta
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let created_at = meta.created()
+        let created_at = meta
+            .created()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())

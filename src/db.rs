@@ -60,9 +60,9 @@ enum WalkItem {
 }
 
 fn walk_root(
-    root: &PathBuf,
+    root: &Path,
     tx: &std::sync::mpsc::Sender<WalkItem>,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) {
     let root_name = root
         .file_name()
@@ -71,7 +71,7 @@ fn walk_root(
 
     if tx
         .send(WalkItem::Dir {
-            path: root.clone(),
+            path: root.to_path_buf(),
             parent_path: None,
             name: root_name,
         })
@@ -80,7 +80,7 @@ fn walk_root(
         return;
     }
 
-    let mut stack = vec![root.clone()];
+    let mut stack = vec![root.to_path_buf()];
 
     while let Some(current_dir) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -235,7 +235,8 @@ impl DbManager {
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
 
         let nodes_iter = stmt.query_map(param_refs.as_slice(), |row| {
             let name: String = row.get(0)?;
@@ -257,12 +258,7 @@ impl DbManager {
             })
         })?;
 
-        let mut results = Vec::new();
-        for node in nodes_iter {
-            if let Ok(n) = node {
-                results.push(n);
-            }
-        }
+        let results = nodes_iter.flatten().collect();
         Ok(results)
     }
 
@@ -294,9 +290,8 @@ impl DbManager {
 
         // Single writer: drain the channel and insert into SQLite.
         let db_tx = conn.transaction()?;
-        let mut dir_stmt = db_tx.prepare(
-            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)",
-        )?;
+        let mut dir_stmt =
+            db_tx.prepare("INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)")?;
         let mut file_stmt = db_tx.prepare(
             "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension) \
              VALUES (?, ?, ?, ?, ?, 0, ?)",
@@ -308,7 +303,11 @@ impl DbManager {
 
         for item in item_rx {
             match item {
-                WalkItem::Dir { path, parent_path, name } => {
+                WalkItem::Dir {
+                    path,
+                    parent_path,
+                    name,
+                } => {
                     let parent_id: Option<i64> =
                         parent_path.as_ref().and_then(|p| dir_map.get(p)).copied();
                     let path_str = path.to_string_lossy().into_owned();
@@ -317,14 +316,21 @@ impl DbManager {
                     dir_map.insert(path, id);
                     dir_sizes.insert(id, 0);
                 }
-                WalkItem::File { dir_path, name, size, modified, created, extension } => {
+                WalkItem::File {
+                    dir_path,
+                    name,
+                    size,
+                    modified,
+                    created,
+                    extension,
+                } => {
                     if let Some(&dir_id) = dir_map.get(&dir_path) {
                         file_stmt.execute(rusqlite::params![
                             dir_id, name, size, modified, created, extension,
                         ])?;
                         *dir_sizes.entry(dir_id).or_insert(0) += size;
                         total_indexed += 1;
-                        if total_indexed % 5000 == 0 {
+                        if total_indexed.is_multiple_of(5000) {
                             let _ = progress_tx.send(total_indexed);
                         }
                     }
@@ -340,8 +346,7 @@ impl DbManager {
         file_stmt.finalize()?;
 
         // Write precomputed direct-file sizes so space-hogger queries need no aggregation.
-        let mut size_stmt =
-            db_tx.prepare("UPDATE directories SET direct_size = ? WHERE id = ?")?;
+        let mut size_stmt = db_tx.prepare("UPDATE directories SET direct_size = ? WHERE id = ?")?;
         for (dir_id, total_size) in &dir_sizes {
             size_stmt.execute(rusqlite::params![total_size, dir_id])?;
         }
@@ -369,12 +374,7 @@ impl DbManager {
             Ok((PathBuf::from(path_str), direct_size as u64))
         })?;
 
-        let mut results = Vec::new();
-        for row in rows {
-            if let Ok(res) = row {
-                results.push(res);
-            }
-        }
+        let results = rows.flatten().collect();
         Ok(results)
     }
 
@@ -408,7 +408,8 @@ impl DbManager {
                     [&parent_str.as_ref()],
                     |row| row.get(0),
                 ) {
-                    let file_name = target_path.file_name()
+                    let file_name = target_path
+                        .file_name()
                         .map(|n| n.to_string_lossy())
                         .unwrap_or_default();
                     conn.execute(

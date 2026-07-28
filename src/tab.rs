@@ -96,5 +96,3 @@ impl Tab {
         self.refresh(provider);
     }
 }
-
-

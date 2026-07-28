@@ -2,16 +2,15 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::FerrisExplorerApp;
 use crate::app::persistence::{IndexStatus, SavedSearchesStore, SearchHistoryStore};
+use crate::app::FerrisExplorerApp;
 use crate::core::{FileProvider, LocalFileProvider, VNode};
 use crate::db::DbManager;
 use crate::search::ParsedQuery;
 use crate::sys;
 use crate::tab::Tab;
 
-static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl FerrisExplorerApp {
     pub fn show_tab_bar(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
@@ -36,11 +35,7 @@ impl FerrisExplorerApp {
                         {
                             self.active_tab_idx = idx;
                         }
-                        if ui
-                            .small_button("^")
-                            .on_hover_text("Detach tab")
-                            .clicked()
-                        {
+                        if ui.small_button("^").on_hover_text("Detach tab").clicked() {
                             tab_to_detach = Some(idx);
                         }
                         if self.tabs.len() > 1
@@ -69,12 +64,10 @@ impl FerrisExplorerApp {
 
                 if let Some(idx) = tab_to_detach {
                     let tab = self.tabs.remove(idx);
-                    let counter = VIEWPORT_COUNTER
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let viewport_id = egui::ViewportId::from_hash_of(&format!(
-                        "detached_tab_{}",
-                        counter
-                    ));
+                    let counter =
+                        VIEWPORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let viewport_id =
+                        egui::ViewportId::from_hash_of(format!("detached_tab_{}", counter));
                     self.detached_tabs.push((viewport_id, tab));
 
                     if self.tabs.is_empty() {
@@ -141,65 +134,58 @@ impl FerrisExplorerApp {
                     }
                 }
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let search_resp = ui.add_sized(
-                            [ui.available_width().max(180.0), 22.0],
-                            egui::TextEdit::singleline(&mut tab.search_query)
-                                .hint_text("Search  (type:pdf  size:>1mb  modified:<7d  here:)")
-                                .id(egui::Id::new("search_input")),
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let search_resp = ui.add_sized(
+                        [ui.available_width().max(180.0), 22.0],
+                        egui::TextEdit::singleline(&mut tab.search_query)
+                            .hint_text("Search  (type:pdf  size:>1mb  modified:<7d  here:)")
+                            .id(egui::Id::new("search_input")),
+                    );
+
+                    if search_resp.changed()
+                        || (search_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        SearchHistoryStore::push(
+                            &mut self.search_history,
+                            tab.search_query.clone(),
                         );
+                        *triggered_search = true;
+                    }
 
-                        if search_resp.changed()
-                            || (search_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            SearchHistoryStore::push(
-                                &mut self.search_history,
-                                tab.search_query.clone(),
-                            );
-                            *triggered_search = true;
-                        }
-
-                        if search_resp.gained_focus() || search_resp.changed() {
-                            self.show_history = !tab.search_query.is_empty();
-                        }
-                        if self.show_history && !self.search_history.is_empty() {
-                            let query_lower = tab.search_query.to_lowercase();
-                            let matches: Vec<&String> = self
-                                .search_history
-                                .iter()
-                                .filter(|h| h.to_lowercase().contains(&query_lower))
-                                .take(8)
-                                .collect();
-                            if !matches.is_empty() {
-                                let popup_id =
-                                    egui::Id::new("search_history_popup");
-                                egui::popup::popup_below_widget(
-                                    ui,
-                                    popup_id,
-                                    &search_resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(search_resp.rect.width());
-                                        for hist in matches {
-                                            if ui
-                                                .selectable_label(false, hist.as_str())
-                                                .clicked()
-                                            {
-                                                tab.search_query = hist.clone();
-                                                *triggered_search = true;
-                                                self.show_history = false;
-                                                ui.close_menu();
-                                            }
+                    if search_resp.gained_focus() || search_resp.changed() {
+                        self.show_history = !tab.search_query.is_empty();
+                    }
+                    if self.show_history && !self.search_history.is_empty() {
+                        let query_lower = tab.search_query.to_lowercase();
+                        let matches: Vec<&String> = self
+                            .search_history
+                            .iter()
+                            .filter(|h| h.to_lowercase().contains(&query_lower))
+                            .take(8)
+                            .collect();
+                        if !matches.is_empty() {
+                            let popup_id = egui::Id::new("search_history_popup");
+                            egui::popup::popup_below_widget(
+                                ui,
+                                popup_id,
+                                &search_resp,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(search_resp.rect.width());
+                                    for hist in matches {
+                                        if ui.selectable_label(false, hist.as_str()).clicked() {
+                                            tab.search_query = hist.clone();
+                                            *triggered_search = true;
+                                            self.show_history = false;
+                                            ui.close_menu();
                                         }
-                                    },
-                                );
-                            }
+                                    }
+                                },
+                            );
                         }
-                    },
-                );
+                    }
+                });
             });
 
             if !tab.search_query.is_empty() {
@@ -219,10 +205,7 @@ impl FerrisExplorerApp {
                         let mut query = tab.search_query.clone();
 
                         if let Some(ref ext) = parsed.ext {
-                            if ui
-                                .selectable_label(false, format!("{} [x]", ext))
-                                .clicked()
-                            {
+                            if ui.selectable_label(false, format!("{} [x]", ext)).clicked() {
                                 query = query
                                     .replace(&format!("type:{}", ext), "")
                                     .trim()
@@ -230,8 +213,7 @@ impl FerrisExplorerApp {
                             }
                         }
                         if let Some(min) = parsed.min_size {
-                            let label =
-                                format!(">{} [x]", FerrisExplorerApp::format_size(min));
+                            let label = format!(">{} [x]", FerrisExplorerApp::format_size(min));
                             if ui.selectable_label(false, &label).clicked() {
                                 query = query
                                     .split_whitespace()
@@ -241,8 +223,7 @@ impl FerrisExplorerApp {
                             }
                         }
                         if let Some(max) = parsed.max_size {
-                            let label =
-                                format!("<{} [x]", FerrisExplorerApp::format_size(max));
+                            let label = format!("<{} [x]", FerrisExplorerApp::format_size(max));
                             if ui.selectable_label(false, &label).clicked() {
                                 query = query
                                     .split_whitespace()
@@ -273,18 +254,17 @@ impl FerrisExplorerApp {
                                     .join(" ");
                             }
                         }
-                        if parsed.scope_current_dir {
-                            if ui
+                        if parsed.scope_current_dir
+                            && ui
                                 .selectable_label(false, "here: [x]")
                                 .on_hover_text("Searching current directory only")
                                 .clicked()
-                            {
-                                query = query
-                                    .split_whitespace()
-                                    .filter(|t| !t.starts_with("here:"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                            }
+                        {
+                            query = query
+                                .split_whitespace()
+                                .filter(|t| !t.starts_with("here:"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
                         }
 
                         if query != tab.search_query {
@@ -351,11 +331,7 @@ impl FerrisExplorerApp {
                     egui::CollapsingHeader::new("Index")
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&self.indexing_status)
-                                    .weak()
-                                    .small(),
-                            );
+                            ui.label(egui::RichText::new(&self.indexing_status).weak().small());
                             ui.add_space(4.0);
 
                             if self.indexing_in_progress {
@@ -382,38 +358,24 @@ impl FerrisExplorerApp {
                         .show(ui, |ui| {
                             if ui
                                 .button("Save Current Search")
-                                .on_hover_text(
-                                    "Save the current search query for quick access",
-                                )
+                                .on_hover_text("Save the current search query for quick access")
                                 .clicked()
                             {
                                 do_save_current_search = true;
                             }
 
-                            for (idx, saved) in
-                                self.saved_searches.iter().enumerate()
-                            {
+                            for (idx, saved) in self.saved_searches.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(false, saved.as_str())
-                                        .clicked()
-                                    {
+                                    if ui.selectable_label(false, saved.as_str()).clicked() {
                                         set_search_query = Some(saved.clone());
                                     }
-                                    if ui
-                                        .small_button("x")
-                                        .on_hover_text("Remove")
-                                        .clicked()
-                                    {
+                                    if ui.small_button("x").on_hover_text("Remove").clicked() {
                                         saved_search_to_remove = Some(idx);
                                     }
                                 });
                             }
                             if self.saved_searches.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No saved searches.")
-                                        .weak(),
-                                );
+                                ui.label(egui::RichText::new("No saved searches.").weak());
                             }
                         });
                 });
@@ -470,8 +432,11 @@ impl FerrisExplorerApp {
                 ui.separator();
                 let sel_count = tab.selected_nodes.len();
                 if sel_count > 0 {
-                    let sel_size: u64 =
-                        tab.selected_nodes.iter().map(|n| self.resolve_size(n)).sum();
+                    let sel_size: u64 = tab
+                        .selected_nodes
+                        .iter()
+                        .map(|n| self.resolve_size(n))
+                        .sum();
                     if sel_count == 1 {
                         ui.label("1 selected");
                     } else {
@@ -487,14 +452,13 @@ impl FerrisExplorerApp {
                     ui.label(FerrisExplorerApp::format_size(total_size));
                     ui.separator();
                 }
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.label("Click to select  ·  Ctrl+Click to multi-select  ·  Shift+Click for range");
-                        ui.separator();
-                        ui.label(&self.indexing_status);
-                    },
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        "Click to select  ·  Ctrl+Click to multi-select  ·  Shift+Click for range",
+                    );
+                    ui.separator();
+                    ui.label(&self.indexing_status);
+                });
             });
         });
     }
@@ -506,7 +470,11 @@ impl FerrisExplorerApp {
             let mut open = true;
             let count = targets.len();
             let title = if count == 1 {
-                if targets[0].1 { "Delete Folder" } else { "Delete File" }
+                if targets[0].1 {
+                    "Delete Folder"
+                } else {
+                    "Delete File"
+                }
             } else {
                 "Delete Multiple Items"
             };
@@ -531,21 +499,30 @@ impl FerrisExplorerApp {
                             ui.label("This cannot be undone.");
                         }
                     } else {
-                        ui.label(format!("Are you sure you want to permanently delete {} items?", count));
-                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                            for (path, _) in targets.iter() {
-                                ui.label(
-                                    egui::RichText::new(path.to_string_lossy().to_string())
-                                        .strong()
-                                        .small(),
-                                );
-                            }
-                        });
+                        ui.label(format!(
+                            "Are you sure you want to permanently delete {} items?",
+                            count
+                        ));
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for (path, _) in targets.iter() {
+                                    ui.label(
+                                        egui::RichText::new(path.to_string_lossy().to_string())
+                                            .strong()
+                                            .small(),
+                                    );
+                                }
+                            });
                         ui.label("This cannot be undone.");
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let delete_label = if count == 1 { "Delete".to_string() } else { format!("Delete {} items", count) };
+                        let delete_label = if count == 1 {
+                            "Delete".to_string()
+                        } else {
+                            format!("Delete {} items", count)
+                        };
                         if ui.button(delete_label).clicked() {
                             let db = IndexStatus::db_path();
                             for (path, is_dir) in targets.iter() {
@@ -622,31 +599,31 @@ impl FerrisExplorerApp {
                 let sel_count = tab.selected_nodes.len();
                 if sel_count == 0 {
                     ui.label(
-                        egui::RichText::new(
-                            "Select a file or folder to view details.",
-                        )
-                        .weak(),
+                        egui::RichText::new("Select a file or folder to view details.").weak(),
                     );
                 } else if sel_count > 1 {
-                    ui.label(
-                        egui::RichText::new(format!("{} items selected", sel_count)).strong(),
-                    );
+                    ui.label(egui::RichText::new(format!("{} items selected", sel_count)).strong());
                     let total_size: u64 = tab.selected_nodes.iter().map(|n| n.size).sum();
-                    ui.label(format!("Total size: {}", FerrisExplorerApp::format_size(total_size)));
+                    ui.label(format!(
+                        "Total size: {}",
+                        FerrisExplorerApp::format_size(total_size)
+                    ));
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Selected items:").weak().small());
-                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                        for node in &tab.selected_nodes {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "  {} {}",
-                                    if node.is_dir { "📁" } else { "📄" },
-                                    node.name
-                                ))
-                                .small(),
-                            );
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for node in &tab.selected_nodes {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "  {} {}",
+                                        if node.is_dir { "📁" } else { "📄" },
+                                        node.name
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        });
                     ui.add_space(4.0);
                     let sel_paths: Vec<(PathBuf, bool)> = tab
                         .selected_nodes
@@ -661,9 +638,7 @@ impl FerrisExplorerApp {
                         self.confirm_delete = Some(sel_paths);
                     }
                 } else if let Some(node) = tab.selected_nodes.first().cloned() {
-                    ui.label(
-                        egui::RichText::new(&node.name).strong(),
-                    );
+                    ui.label(egui::RichText::new(&node.name).strong());
                     ui.label(
                         egui::RichText::new(node.path.to_string_lossy().to_string())
                             .weak()
@@ -674,10 +649,7 @@ impl FerrisExplorerApp {
                         "Size: {}",
                         FerrisExplorerApp::format_size(node.size)
                     ));
-                    ui.label(format!(
-                        "Kind: {}",
-                        FerrisExplorerApp::kind_label(&node)
-                    ));
+                    ui.label(format!("Kind: {}", FerrisExplorerApp::kind_label(&node)));
                     ui.label(format!(
                         "Modified: {}",
                         FerrisExplorerApp::format_timestamp(node.modified_at)
@@ -696,9 +668,8 @@ impl FerrisExplorerApp {
                         tab.analyzer_target = Some(node.path.clone());
                         tab.analyzer_result = None;
                         let path = node.path.clone();
-                        self.analyzer_worker = Some(
-                            crate::app::workers::AnalyzerWorker::start(path),
-                        );
+                        self.analyzer_worker =
+                            Some(crate::app::workers::AnalyzerWorker::start(path));
                     }
 
                     if !node.is_dir {
@@ -724,7 +695,7 @@ impl FerrisExplorerApp {
                         ui.add_space(4.0);
                         ui.label("Largest items:");
                         let mut sorted = children.clone();
-                        sorted.sort_by(|a, b| b.size.cmp(&a.size));
+                        sorted.sort_by_key(|c| std::cmp::Reverse(c.size));
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for child in sorted.iter().take(5) {
                                 ui.label(format!(
@@ -755,35 +726,23 @@ impl FerrisExplorerApp {
                 let (w, h) = (img.width(), img.height());
                 let rgba = img.to_rgba8();
                 let pixels = rgba.into_raw();
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [w as usize, h as usize],
-                    &pixels,
-                );
-                let max_w = ui.available_width().max(60.0).min(200.0);
-                let scale =
-                    (max_w / w as f32).min(200.0 / h as f32).min(1.0);
-                let preview_size =
-                    egui::Vec2::new(w as f32 * scale, h as f32 * scale);
+                let color_img =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+                let max_w = ui.available_width().clamp(60.0, 200.0);
+                let scale = (max_w / w as f32).min(200.0 / h as f32).min(1.0);
+                let preview_size = egui::Vec2::new(w as f32 * scale, h as f32 * scale);
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(egui::RichText::new("Preview").strong());
-                let texture = ctx.load_texture(
-                    "preview_img",
-                    color_img,
-                    Default::default(),
-                );
-                ui.add(
-                    egui::Image::from_texture(&texture)
-                        .fit_to_exact_size(preview_size),
-                );
+                let texture = ctx.load_texture("preview_img", color_img, Default::default());
+                ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(preview_size));
                 ui.label(format!("{} x {}", w, h));
             }
         }
 
         let text_extensions = [
-            "txt", "rs", "py", "js", "ts", "toml", "json", "md", "css",
-            "html", "xml", "yaml", "yml", "sh", "bat", "ini", "cfg", "log",
-            "csv",
+            "txt", "rs", "py", "js", "ts", "toml", "json", "md", "css", "html", "xml", "yaml",
+            "yml", "sh", "bat", "ini", "cfg", "log", "csv",
         ];
         if text_extensions.contains(&ext.as_str()) {
             if let Ok(content) = std::fs::read_to_string(&node.path) {
@@ -791,24 +750,15 @@ impl FerrisExplorerApp {
                 if !lines.is_empty() {
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new("Preview (first 30 lines)")
-                            .strong(),
-                    );
+                    ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
                     egui::ScrollArea::vertical()
                         .max_height(150.0)
                         .show(ui, |ui| {
                             for line in &lines {
-                                ui.label(
-                                    egui::RichText::new(*line)
-                                        .monospace()
-                                        .size(11.0),
-                                );
+                                ui.label(egui::RichText::new(*line).monospace().size(11.0));
                             }
                             if content.lines().count() > 30 {
-                                ui.label(
-                                    egui::RichText::new("...").italics(),
-                                );
+                                ui.label(egui::RichText::new("...").italics());
                             }
                         });
                 }
