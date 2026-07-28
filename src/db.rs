@@ -35,13 +35,9 @@ CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
 CREATE INDEX IF NOT EXISTS idx_files_metadata ON files(extension, size, modified_at);
 "#;
 
-// ── Shared filesystem walk helpers ──────────────────────────────────────────
-
-fn skip_dir(name: &str) -> bool {
-    name.starts_with('.') || name == "Library" || name == "node_modules" || name == "target"
-}
-
 // ── Walk helpers ──────────────────────────────────────────────────────────────
+
+use crate::search::is_skipped_dir as skip_dir;
 
 enum WalkItem {
     Dir {

@@ -127,73 +127,104 @@ impl ParsedQuery {
     }
 }
 
-/// Score a VNode against a parsed query for ranking results.
-/// Higher score = better match.
-pub fn rank_result(node: &VNode, query: &ParsedQuery) -> i64 {
-    let mut score: i64 = 0;
+/// Characters that count as a word boundary in a file name, so that "main"
+/// scores well against "my_main.rs".
+const WORD_SEPARATORS: [char; 3] = [' ', '_', '-'];
 
-    let name_lower = node.name.to_lowercase();
-    let text_lower = query.text.to_lowercase();
+/// Query-wide state hoisted out of the per-node scoring loop: the lowercased
+/// query text and the reference timestamp are the same for every node, so
+/// computing them once per sort rather than once per comparison turns an
+/// O(n log n) pile of allocations and `SystemTime::now()` syscalls into O(n).
+struct RankContext {
+    text_lower: String,
+    now_secs: i64,
+}
 
-    // Exact match (highest)
-    if name_lower == text_lower {
-        score += 1000;
-    }
-    // Prefix match (starts with)
-    else if name_lower.starts_with(&text_lower) {
-        score += 500;
-    }
-    // Word boundary match (e.g. "main" in "main.rs")
-    else if name_lower.contains(&format!(" {text_lower}"))
-        || name_lower.contains(&format!("_{text_lower}"))
-        || name_lower.contains(&format!("-{text_lower}"))
-    {
-        score += 300;
-    }
-    // Substring match
-    else if name_lower.contains(&text_lower) {
-        score += 100;
-    }
-
-    // Boost for shorter names (less path noise)
-    score -= (node.name.len() as i64) * 2;
-
-    // Penalize deep paths (users typically search near their working dir)
-    let depth = node.path.components().count() as i64;
-    score -= depth * 5;
-
-    // Boost for recent files
-    if node.modified_at > 0 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let age_days = (now - node.modified_at as i64) / 86400;
-        if age_days < 1 {
-            score += 200;
-        } else if age_days < 7 {
-            score += 100;
-        } else if age_days < 30 {
-            score += 50;
+impl RankContext {
+    fn new(query: &ParsedQuery) -> Self {
+        Self {
+            text_lower: query.text.to_lowercase(),
+            now_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
         }
     }
 
-    // Boost for smaller files (faster to open/preview)
-    if !node.is_dir && node.size > 0 && node.size < 100_000 {
-        score += 30;
+    /// How well the node's name matches the query text. Allocation-free: the
+    /// word-boundary test inspects the character before each match instead of
+    /// building `" {text}"`, `"_{text}"` and `"-{text}"` needles.
+    fn text_score(&self, name_lower: &str) -> i64 {
+        if self.text_lower.is_empty() {
+            return 0;
+        }
+        if name_lower == self.text_lower {
+            return 1000;
+        }
+        if name_lower.starts_with(&self.text_lower) {
+            return 500;
+        }
+        let mut matched = false;
+        for (idx, _) in name_lower.match_indices(&self.text_lower) {
+            matched = true;
+            if name_lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| WORD_SEPARATORS.contains(&c))
+            {
+                return 300;
+            }
+        }
+        if matched {
+            100
+        } else {
+            0
+        }
     }
 
-    score
+    fn score(&self, node: &VNode) -> i64 {
+        let mut score = self.text_score(&node.name.to_lowercase());
+
+        // Boost for shorter names (less path noise)
+        score -= (node.name.len() as i64) * 2;
+
+        // Penalize deep paths (users typically search near their working dir)
+        score -= (node.path.components().count() as i64) * 5;
+
+        // Boost for recent files
+        if node.modified_at > 0 {
+            let age_days = (self.now_secs - node.modified_at as i64) / 86400;
+            if age_days < 1 {
+                score += 200;
+            } else if age_days < 7 {
+                score += 100;
+            } else if age_days < 30 {
+                score += 50;
+            }
+        }
+
+        // Boost for smaller files (faster to open/preview)
+        if !node.is_dir && node.size > 0 && node.size < 100_000 {
+            score += 30;
+        }
+
+        score
+    }
 }
 
 /// Sort nodes by rank score descending, then by name alphabetically.
 pub fn sort_by_rank(nodes: &mut [VNode], query: &ParsedQuery) {
-    nodes.sort_by(|a, b| {
-        let score_a = rank_result(a, query);
-        let score_b = rank_result(b, query);
-        score_b.cmp(&score_a).then(a.name.cmp(&b.name))
-    });
+    let ctx = RankContext::new(query);
+    // Name is the tie-break. Sorting by name first and then applying a *stable*
+    // sort on the score yields the same order as a combined comparator while
+    // letting `sort_by_cached_key` score each node exactly once.
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    nodes.sort_by_cached_key(|node| std::cmp::Reverse(ctx.score(node)));
 }
+
+/// Upper bound on how many ranked results are handed to the UI. Only applies
+/// to *search* results — a plain directory listing is never truncated.
+pub const MAX_VISIBLE_RESULTS: usize = 200;
 
 /// Filter a node list by the parsed query criteria.
 pub fn filter_and_rank(nodes: Vec<VNode>, query: &ParsedQuery, now_secs: u64) -> Vec<VNode> {
@@ -202,7 +233,7 @@ pub fn filter_and_rank(nodes: Vec<VNode>, query: &ParsedQuery, now_secs: u64) ->
         .filter(|n| query.matches(n, now_secs))
         .collect();
     sort_by_rank(&mut results, query);
-    results.truncate(200);
+    results.truncate(MAX_VISIBLE_RESULTS);
     results
 }
 
@@ -285,6 +316,31 @@ pub fn fuzzy_match(name: &str, query: &str) -> bool {
     name_lower.contains(&query_lower)
 }
 
+/// Directories that are never descended into during a search or an index
+/// build: dotfiles plus the usual high-volume, low-value build/cache trees.
+pub fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "Library" || name == "node_modules" || name == "target"
+}
+
+/// Stop the crawl once this many matches have been collected.
+const MAX_WALK_RESULTS: usize = 1000;
+
+/// Minimum wall-clock gap between progressive updates pushed to the UI.
+///
+/// This used to fire every 20 matches, but each update clones and re-ranks the
+/// entire result set, which made a long crawl quadratic in the number of
+/// matches. Throttling by time bounds the ranking work regardless of how fast
+/// matches arrive.
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Rank a snapshot of the results and cut it down to what the UI will show.
+fn ranked_snapshot(results: &[VNode], query: &ParsedQuery) -> Vec<VNode> {
+    let mut batch = results.to_vec();
+    sort_by_rank(&mut batch, query);
+    batch.truncate(MAX_VISIBLE_RESULTS);
+    batch
+}
+
 /// Live filesystem crawler: walks directories, filters + ranks results.
 pub fn walk_dir_search(
     path: PathBuf,
@@ -294,7 +350,8 @@ pub fn walk_dir_search(
     query_id: String,
 ) {
     let mut stack = vec![path];
-    let mut results = Vec::new();
+    let mut results: Vec<VNode> = Vec::new();
+    let mut last_sent = std::time::Instant::now();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -305,85 +362,78 @@ pub fn walk_dir_search(
             return;
         }
 
-        if let Ok(entries) = std::fs::read_dir(&current_path) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
+        let entries = match std::fs::read_dir(&current_path) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
 
-                let path = entry.path();
-                let file_name = path
+        for entry in entries.filter_map(|e| e.ok()) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+
+            let node = VNode {
+                name: path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .unwrap_or_default(),
+                size: meta.len(),
+                is_dir,
+                is_symlink: meta.file_type().is_symlink(),
+                modified_at: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                created_at: meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                readonly: meta.permissions().readonly(),
+                mime_type: if is_dir {
+                    "inode/directory".to_string()
+                } else {
+                    "application/octet-stream".to_string()
+                },
+                path: path.clone(),
+            };
 
-                if let Ok(meta) = entry.metadata() {
-                    let node = VNode {
-                        name: file_name,
-                        path: path.clone(),
-                        size: meta.len(),
-                        is_dir: meta.is_dir(),
-                        is_symlink: meta.file_type().is_symlink(),
-                        modified_at: meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        created_at: meta
-                            .created()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        readonly: meta.permissions().readonly(),
-                        mime_type: if meta.is_dir() {
-                            "inode/directory".to_string()
-                        } else {
-                            "application/octet-stream".to_string()
-                        },
-                    };
+            if query.matches(&node, now_secs) {
+                results.push(node);
 
-                    if query.matches(&node, now_secs) {
-                        results.push(node);
-
-                        // Progressive batches of 20
-                        if results.len() % 20 == 0 {
-                            // Sort progressively by rank
-                            let mut batch = results.clone();
-                            sort_by_rank(&mut batch, &query);
-                            batch.truncate(200);
-                            let _ = tx.send((query_id.clone(), batch));
-                        }
-                        if results.len() >= 1000 {
-                            let mut final_batch = results;
-                            sort_by_rank(&mut final_batch, &query);
-                            final_batch.truncate(200);
-                            let _ = tx.send((query_id.clone(), final_batch));
-                            return;
-                        }
-                    }
+                if results.len() >= MAX_WALK_RESULTS {
+                    let _ = tx.send((query_id, ranked_snapshot(&results, &query)));
+                    return;
                 }
+                if last_sent.elapsed() >= PROGRESS_INTERVAL {
+                    let _ = tx.send((query_id.clone(), ranked_snapshot(&results, &query)));
+                    last_sent = std::time::Instant::now();
+                }
+            }
 
-                if path.is_dir() && !query.scope_current_dir {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if !name.starts_with('.')
-                            && name != "Library"
-                            && name != "node_modules"
-                            && name != "target"
-                        {
-                            stack.push(path);
-                        }
+            // `meta` comes from the directory entry and so does not follow
+            // symlinks. Descending through symlinked directories risks looping
+            // forever on a link that points back at an ancestor.
+            if is_dir && !query.scope_current_dir {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !is_skipped_dir(name) {
+                        stack.push(path);
                     }
                 }
             }
         }
     }
 
-    // Final check-in with ranking
-    sort_by_rank(&mut results, &query);
-    results.truncate(200);
-    let _ = tx.send((query_id, results));
+    let _ = tx.send((query_id, ranked_snapshot(&results, &query)));
 }
 
 #[cfg(test)]
@@ -413,6 +463,13 @@ mod tests {
             is_dir: true,
             ..node(name, 0, NOW)
         }
+    }
+
+    /// Score a single node against a query, for asserting on scoring rules in
+    /// isolation. Production code scores through `sort_by_rank`, which builds
+    /// the context once for the whole slice.
+    fn rank_result(node: &VNode, query: &ParsedQuery) -> i64 {
+        RankContext::new(query).score(node)
     }
 
     // ── parse_size ────────────────────────────────────────────────────────
@@ -632,6 +689,81 @@ mod tests {
             .collect();
         let out = filter_and_rank(items, &ParsedQuery::parse("type:rs"), NOW);
         assert_eq!(out.len(), 200);
+    }
+
+    #[test]
+    fn rank_scores_word_boundary_above_bare_substring() {
+        let q = ParsedQuery::parse("main");
+        // Same name length, so only the text score differs.
+        let boundary = rank_result(&node("my_main", 1, 0), &q);
+        let embedded = rank_result(&node("xymainz", 1, 0), &q);
+        assert!(boundary > embedded, "{boundary} !> {embedded}");
+    }
+
+    #[test]
+    fn rank_word_boundary_accepts_each_separator() {
+        let q = ParsedQuery::parse("main");
+        let embedded = rank_result(&node("xymainz", 1, 0), &q);
+        for name in ["a main", "a_main", "a-main"] {
+            assert!(
+                rank_result(&node(name, 1, 0), &q) > embedded,
+                "{name} should outrank a bare substring match"
+            );
+        }
+    }
+
+    #[test]
+    fn rank_ignores_text_score_for_filter_only_queries() {
+        // With no text component every node must get the same text score, so
+        // ordering falls through to the name/depth/recency signals.
+        let q = ParsedQuery::parse("type:rs");
+        let short = rank_result(&node("a.rs", 1, 0), &q);
+        let long = rank_result(&node("a_very_long_name.rs", 1, 0), &q);
+        assert!(
+            short > long,
+            "shorter names should still win: {short} !> {long}"
+        );
+    }
+
+    #[test]
+    fn sort_by_rank_matches_a_naive_comparator() {
+        // Guards the decorate-sort-undecorate rewrite: the cached-key sort must
+        // order identically to scoring inside the comparator.
+        let q = ParsedQuery::parse("main");
+        let items: Vec<VNode> = [
+            ("main", 10_u64),
+            ("main.rs", 20),
+            ("my_main.rs", 30),
+            ("domain.txt", 40),
+            ("unrelated", 50),
+            ("MAIN", 60),
+        ]
+        .iter()
+        .map(|(n, s)| node(n, *s, 0))
+        .collect();
+
+        let mut actual = items.clone();
+        sort_by_rank(&mut actual, &q);
+
+        let mut expected = items;
+        expected.sort_by(|a, b| {
+            let (sa, sb) = (rank_result(a, &q), rank_result(b, &q));
+            sb.cmp(&sa).then(a.name.cmp(&b.name))
+        });
+
+        let actual: Vec<&str> = actual.iter().map(|n| n.name.as_str()).collect();
+        let expected: Vec<&str> = expected.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn is_skipped_dir_covers_dotfiles_and_build_trees() {
+        assert!(is_skipped_dir(".git"));
+        assert!(is_skipped_dir("node_modules"));
+        assert!(is_skipped_dir("target"));
+        assert!(is_skipped_dir("Library"));
+        assert!(!is_skipped_dir("src"));
+        assert!(!is_skipped_dir("targets"));
     }
 
     #[test]

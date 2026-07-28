@@ -6,7 +6,6 @@ use eframe::egui;
 use crate::app::workers::DirectorySizeState;
 use crate::app::FerrisExplorerApp;
 use crate::core::{LocalFileProvider, VNode};
-use crate::search::{filter_and_rank, ParsedQuery};
 use crate::sort::{SortColumn, SortDirection};
 use crate::ui::helpers::ROW_HEIGHT;
 
@@ -14,7 +13,7 @@ impl FerrisExplorerApp {
     pub fn show_file_list(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
         let active_idx = self.active_tab_idx;
 
-        let is_searching = !self.tabs[active_idx].search_query.is_empty();
+        let is_searching = self.tabs[active_idx].is_searching();
         let header_text = if is_searching {
             format!(
                 "Search: '{}' -- {} results",
@@ -28,24 +27,15 @@ impl FerrisExplorerApp {
                 .to_string()
         };
 
-        let display_items: Vec<VNode> = if is_searching {
-            self.tabs[active_idx].search_results.clone()
-        } else {
-            let parsed = ParsedQuery::parse(&self.tabs[active_idx].search_query);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            filter_and_rank(self.tabs[active_idx].items.clone(), &parsed, now)
-        };
-
         let sort_col = self.tabs[active_idx].sort_column.clone();
         let sort_dir = self.tabs[active_idx].sort_direction.clone();
 
-        let mut sorted_items = display_items;
+        let mut sorted_items = self.tabs[active_idx].display_items().to_vec();
         Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
-        let dir_size_snapshot: HashMap<PathBuf, DirectorySizeState> = self.dir_sizes.clone();
+        // Borrowed for the duration of the panel closure only; `self.dir_sizes`
+        // is mutated again once the closure has returned.
+        let dir_size_snapshot: &HashMap<PathBuf, DirectorySizeState> = &self.dir_sizes;
 
         let selected_paths: std::collections::HashSet<PathBuf> = self.tabs[active_idx]
             .selected_nodes
