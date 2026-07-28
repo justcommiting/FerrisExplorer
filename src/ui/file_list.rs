@@ -9,6 +9,26 @@ use crate::core::{LocalFileProvider, VNode};
 use crate::sort::{SortColumn, SortDirection};
 use crate::ui::helpers::ROW_HEIGHT;
 
+/// Request a size for every directory in `items` that does not have one yet.
+///
+/// This runs over the whole listing rather than over the painted rows: the
+/// table is virtualized, so driving it from the paint loop would leave
+/// off-screen directories permanently unsized and sorting by size would never
+/// settle. Marking each directory `Calculating` is what keeps it from being
+/// re-queued on every subsequent frame.
+fn queue_dir_sizes(
+    items: &[VNode],
+    dir_sizes: &mut HashMap<PathBuf, DirectorySizeState>,
+    mut enqueue: impl FnMut(PathBuf),
+) {
+    for node in items {
+        if node.is_dir && !dir_sizes.contains_key(&node.path) {
+            dir_sizes.insert(node.path.clone(), DirectorySizeState::Calculating);
+            enqueue(node.path.clone());
+        }
+    }
+}
+
 impl FerrisExplorerApp {
     pub fn show_file_list(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
         let active_idx = self.active_tab_idx;
@@ -33,6 +53,15 @@ impl FerrisExplorerApp {
         let mut sorted_items = self.tabs[active_idx].display_items().to_vec();
         Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
+        {
+            // Disjoint field borrows: the queue is read while the cache is
+            // written.
+            let worker = &self.dir_size_worker;
+            queue_dir_sizes(&sorted_items, &mut self.dir_sizes, |path| {
+                worker.spawn(path)
+            });
+        }
+
         // Borrowed for the duration of the panel closure only; `self.dir_sizes`
         // is mutated again once the closure has returned.
         let dir_size_snapshot: &HashMap<PathBuf, DirectorySizeState> = &self.dir_sizes;
@@ -55,7 +84,6 @@ impl FerrisExplorerApp {
         let mut new_sort_col: Option<SortColumn> = None;
 
         let mut confirm_delete: Option<Vec<(PathBuf, bool)>> = None;
-        let mut dir_size_requests: Vec<PathBuf> = Vec::new();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.label(&header_text);
@@ -145,11 +173,14 @@ impl FerrisExplorerApp {
                         ui.label(egui::RichText::new("Kind"));
                     });
                 })
-                .body(|mut body| {
-                    for node in &sorted_items {
-                        let is_selected = selected_paths.contains(&node.path);
-
-                        body.row(ROW_HEIGHT, |mut row| {
+                // Virtualized: only the rows actually on screen are built.
+                // Laying out every row meant a 10,000-entry directory ran
+                // 10,000 row closures per frame.
+                .body(|body| {
+                    body.rows(ROW_HEIGHT, sorted_items.len(), |mut row| {
+                        let node = &sorted_items[row.index()];
+                        {
+                            let is_selected = selected_paths.contains(&node.path);
                             row.set_selected(is_selected);
 
                             row.col(|ui| {
@@ -157,42 +188,23 @@ impl FerrisExplorerApp {
                             });
 
                             row.col(|ui| {
-                                if node.is_dir {
+                                let text = if node.is_dir {
                                     match dir_size_snapshot.get(&node.path) {
                                         Some(DirectorySizeState::Done(size)) => {
-                                            ui.add(
-                                                egui::Label::new(FerrisExplorerApp::format_size(
-                                                    *size,
-                                                ))
-                                                .truncate(),
-                                            );
-                                        }
-                                        Some(DirectorySizeState::Calculating) => {
-                                            ui.add(
-                                                egui::Label::new(egui::RichText::new("...").weak())
-                                                    .truncate(),
-                                            );
+                                            egui::RichText::new(FerrisExplorerApp::format_size(
+                                                *size,
+                                            ))
                                         }
                                         Some(DirectorySizeState::Failed) => {
-                                            ui.add(
-                                                egui::Label::new(egui::RichText::new("--").weak())
-                                                    .truncate(),
-                                            );
+                                            egui::RichText::new("--").weak()
                                         }
-                                        None => {
-                                            dir_size_requests.push(node.path.clone());
-                                            ui.add(
-                                                egui::Label::new(egui::RichText::new("...").weak())
-                                                    .truncate(),
-                                            );
-                                        }
+                                        // Queued or not yet requested.
+                                        _ => egui::RichText::new("...").weak(),
                                     }
                                 } else {
-                                    ui.add(
-                                        egui::Label::new(FerrisExplorerApp::format_size(node.size))
-                                            .truncate(),
-                                    );
-                                }
+                                    egui::RichText::new(FerrisExplorerApp::format_size(node.size))
+                                };
+                                ui.add(egui::Label::new(text).truncate());
                             });
 
                             row.col(|ui| {
@@ -265,8 +277,8 @@ impl FerrisExplorerApp {
                                     ui.close_menu();
                                 }
                             });
-                        });
-                    }
+                        }
+                    });
                 });
         });
 
@@ -351,11 +363,6 @@ impl FerrisExplorerApp {
             }
             self.confirm_delete = Some(del_targets.clone());
         }
-        for path in dir_size_requests {
-            self.dir_sizes
-                .insert(path.clone(), DirectorySizeState::Calculating);
-            self.dir_size_worker.spawn(path);
-        }
     }
 
     pub fn sort_items(
@@ -437,5 +444,92 @@ impl FerrisExplorerApp {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, is_dir: bool) -> VNode {
+        VNode {
+            name: name.to_string(),
+            path: PathBuf::from("/tmp").join(name),
+            size: 0,
+            is_dir,
+            is_symlink: false,
+            modified_at: 0,
+            created_at: 0,
+            readonly: false,
+            mime_type: String::new(),
+        }
+    }
+
+    #[test]
+    fn queues_every_directory_in_the_listing_not_just_visible_rows() {
+        // The table is virtualized, so this must cover the whole listing --
+        // far more entries than could ever be on screen at once.
+        let items: Vec<VNode> = (0..500)
+            .map(|i| node(&format!("d{i}"), i % 2 == 0))
+            .collect();
+        let mut cache = HashMap::new();
+        let mut queued = Vec::new();
+
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+
+        assert_eq!(queued.len(), 250, "one request per directory");
+        assert_eq!(cache.len(), 250, "files must not be cached");
+        assert!(cache
+            .values()
+            .all(|s| *s == DirectorySizeState::Calculating));
+    }
+
+    #[test]
+    fn does_not_requeue_on_later_frames() {
+        // show_file_list runs every frame; without the Calculating marker this
+        // would re-queue the whole listing 60 times a second.
+        let items = vec![node("a", true), node("b", true)];
+        let mut cache = HashMap::new();
+        let mut queued = Vec::new();
+
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+
+        assert_eq!(queued.len(), 2);
+    }
+
+    #[test]
+    fn does_not_requeue_settled_or_failed_directories() {
+        let items = vec![
+            node("done", true),
+            node("failed", true),
+            node("fresh", true),
+        ];
+        let mut cache = HashMap::new();
+        cache.insert(PathBuf::from("/tmp/done"), DirectorySizeState::Done(123));
+        cache.insert(PathBuf::from("/tmp/failed"), DirectorySizeState::Failed);
+        let mut queued = Vec::new();
+
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+
+        assert_eq!(queued, vec![PathBuf::from("/tmp/fresh")]);
+        // A completed size is not discarded by the pass.
+        assert_eq!(
+            cache[&PathBuf::from("/tmp/done")],
+            DirectorySizeState::Done(123)
+        );
+    }
+
+    #[test]
+    fn queues_nothing_for_a_listing_of_only_files() {
+        let items = vec![node("a.txt", false), node("b.rs", false)];
+        let mut cache = HashMap::new();
+        let mut queued = Vec::new();
+
+        queue_dir_sizes(&items, &mut cache, |p| queued.push(p));
+
+        assert!(queued.is_empty());
+        assert!(cache.is_empty());
     }
 }
