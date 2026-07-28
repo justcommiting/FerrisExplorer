@@ -178,53 +178,91 @@ Dates remain UTC; local time would need a timezone database.
 
 ---
 
+## Iteration 6 — Bounded pool for directory sizes
+
+`DirSizeWorker::spawn` started a dedicated `std::thread` **per request**, and
+the file list requested a size for every directory row it painted. Opening a
+folder with a thousand subdirectories spawned a thousand OS threads at once,
+each starting its own recursive walk — thrashing the disk and finishing none
+of them sooner. Requests are now queued to four long-lived workers via the
+standard `Arc<Mutex<Receiver>>` pattern.
+
+The walk also returned `Ok` unconditionally, so `DirectorySizeState::Failed`
+was **unreachable** and an unreadable directory showed a confident "0 B".
+`directory_size` now probes the root and reports an error for it, while still
+skipping unreadable *subdirectories* so the total remains a best-effort lower
+bound. The running total saturates instead of overflowing.
+
+Added `src/testutil.rs` with a self-cleaning `TempDir` that restores
+permissions on drop — otherwise the permission-denied test would leave behind
+a directory the harness could not remove.
+
+---
+
+## Iteration 7 — Virtualized the file list
+
+`TableBody::row` invokes every row's content closure unconditionally, so the
+list built all rows every frame — 10,000 row closures per frame in a
+10,000-entry directory, each formatting a size, timestamp and kind label for
+something almost always off screen. `TableBody::rows` builds only the visible
+rows and pads the scroll area for the rest.
+
+That change alone would have **broken the size column**: requests were issued
+from inside the paint loop, so an off-screen directory would never be sized
+and sorting by size would never settle. Queueing moved out of the paint loop
+into `queue_dir_sizes`, which walks the whole listing; it stays cheap because
+the `Calculating` marker means each directory is queued once, and iteration
+6's pool bounds how many run at a time.
+
+Verified by source inspection of egui_extras 0.29.1 (`rows` iterates only
+`min_row..max_row`) plus a smoke test against a 5,003-entry directory. Not
+benchmarked: eframe only repaints on demand, so an idle CPU comparison would
+not have measured anything meaningful.
+
+---
+
 ## Final state
 
 | Gate | Before | After |
 | --- | --- | --- |
 | `cargo build` | 5 warnings | clean |
-| `cargo test` | 0 tests | **54 passing** |
+| `cargo test` | 0 tests | **65 passing** |
 | `cargo clippy -- -D warnings` | 20 errors | clean |
 | `cargo fmt --check` | unformatted | clean |
 
 ---
 
-## Remaining findings (not fixed — 5-iteration cap reached)
+## Remaining findings (not fixed)
 
-Ordered by my estimate of severity. Nothing here is a regression from this
-work; all of it predates it.
+Nothing here is a regression from this work; all of it predates it.
 
-1. **One OS thread per directory row.** `show_file_list` requests a size for
-   every directory row lacking a cached one, and `DirSizeWorker::spawn` starts
-   a dedicated `std::thread` for each. Opening a folder with 1,000
-   subdirectories spawns ~1,000 threads at once, each recursively walking the
-   filesystem. Wants a bounded worker pool (or rayon) and a queue.
+1. **Navigation still blocks the UI thread.** Iteration 3 made it ~8× cheaper
+   (~13 ms for a 10,000-entry local directory), but a slow or network mount
+   will still stall the window. The fix is to load in the background behind a
+   loading state. That needs a loader handle on `Tab` — `Tab` must stay
+   `Clone` for detached viewports, so an mpsc `Sender` rather than a
+   `Receiver` — plus routing by `TabId`, which iteration 4 already put in
+   place.
 
-2. **The file list is not virtualized.** `egui_extras::TableBody::row`
-   unconditionally invokes each row's content closure (verified in the 0.29.1
-   source), so a 10,000-entry directory runs 10,000 row closures per frame.
-   `body.rows(height, count, …)` renders only visible rows and would also
-   naturally bound finding 1.
+2. **`show_file_list` clones the display vector every frame.** Much less
+   pressing now that rendering is virtualized, but the clone is still O(n) in
+   the directory size. Wants a cached sorted view invalidated on
+   listing/sort/`dir_sizes` change.
 
-3. **Directory-size failures are invisible.** `DirSizeWorker::spawn` always
-   sends `Ok(total)` and swallows `read_dir` errors mid-walk, so
-   `DirectorySizeState::Failed` is unreachable and a permission-denied subtree
-   silently reports a size that is too small rather than "--".
+3. **Sizing every directory in a listing is eager.** `queue_dir_sizes` covers
+   the whole listing so sort-by-size settles, which means browsing into a
+   large folder still queues a recursive walk per subdirectory. Bounded by the
+   pool, so it no longer harms responsiveness, but it is real I/O. Could be
+   made lazy (visible rows only) *except* when sorting by size.
 
 4. **`Tab::refresh` swallows the listing error** (`unwrap_or_default()`), so a
    directory that cannot be read is indistinguishable from an empty one — the
-   UI says "This folder is empty."
+   UI says "This folder is empty." `list_dir` returns a proper error; the call
+   site just drops it.
 
-5. **Navigation still blocks the UI thread.** Iteration 3 made it ~8× cheaper,
-   which puts a 10,000-entry local directory at ~13 ms, but a slow or network
-   mount will still stall the window. The real fix is to load in the
-   background and show a loading state; that needs a loader handle threaded
-   through `Tab` (kept `Clone`-able via an mpsc `Sender`) and tab-id routing —
-   the routing groundwork from iteration 4 is already in place.
+5. **`dir_sizes` grows without bound** as you browse; entries are only removed
+   on delete. A long session accumulates one entry per directory ever seen.
 
-6. **`show_file_list` still clones the display vector every frame.** Bounded
-   by finding 2; worth revisiting together.
-
-7. Minor: `update_node_size` takes `&PathBuf` rather than `&Path`;
+6. Minor: `update_node_size` takes `&PathBuf` rather than `&Path`;
    `search_service.rs` is entirely `#[allow(dead_code)]` and unused — either
    wire it up or delete it.
