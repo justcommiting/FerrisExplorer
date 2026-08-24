@@ -36,6 +36,7 @@ impl FerrisExplorerApp {
                     Ok(results) => self.space_hoggers_results = results,
                     Err(err) => self.space_hoggers_error = Some(err),
                 }
+                self.space_hoggers_in_progress = false;
             }
         }
 
@@ -110,5 +111,45 @@ impl FerrisExplorerApp {
                 node.size = size;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::workers::SpaceHoggerWorker;
+    use crate::app::FerrisExplorerApp;
+    use std::sync::mpsc;
+
+    /// `start_space_hogger_scan` sets `space_hoggers_in_progress = true` so
+    /// the overlay shows "Analysing index...". Nothing else in the codebase
+    /// ever set it back to `false`, so once a scan completed the overlay was
+    /// stuck showing the spinner forever, even though `space_hoggers_results`
+    /// (or `_error`) had already been populated.
+    #[test]
+    fn space_hogger_completion_clears_the_in_progress_flag() {
+        let mut app = FerrisExplorerApp::new();
+        app.space_hoggers_in_progress = true;
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(vec![])).unwrap();
+        app.space_hogger_worker = Some(SpaceHoggerWorker { rx: Some(rx) });
+
+        app.process_background_messages();
+
+        assert!(!app.space_hoggers_in_progress);
+    }
+
+    #[test]
+    fn space_hogger_error_also_clears_the_in_progress_flag() {
+        let mut app = FerrisExplorerApp::new();
+        app.space_hoggers_in_progress = true;
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("no index".to_string())).unwrap();
+        app.space_hogger_worker = Some(SpaceHoggerWorker { rx: Some(rx) });
+
+        app.process_background_messages();
+
+        assert!(!app.space_hoggers_in_progress);
     }
 }

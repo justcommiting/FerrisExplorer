@@ -451,6 +451,30 @@ observed).
 
 ---
 
+## Iteration 12 — Space Usage Finder never stopped showing "Analysing index..."
+
+**Reported symptom:** "the space usage finder really wastes time when
+analysing, it takes ages." Reproduced live: opened the panel, watched it sit
+on "Analysing index..." for 90+ seconds with nothing rendering.
+
+The query it runs (`query_space_hoggers_from_sqlite`, a single indexed
+`SELECT ... ORDER BY direct_size DESC LIMIT 50`) finishes in milliseconds, so
+it wasn't actually slow — `process_background_messages` set
+`space_hoggers_results`/`space_hoggers_error` when the worker's result
+arrived but never cleared `space_hoggers_in_progress`, which is set `true` in
+exactly one place (`start_space_hogger_scan`) and nowhere else. The overlay
+gates its spinner on that flag, so it stayed stuck showing "Analysing
+index..." forever after the first open, regardless of how fast the query
+actually was.
+
+Fixed by clearing the flag alongside both completion branches. Verified
+red/green: removed the fix, confirmed the new regression tests fail with the
+exact old symptom (`assertion failed: !app.space_hoggers_in_progress`),
+restored it, confirmed green. Also rebuilt and drove the real app end to end
+— the panel now populates (e.g. `~/Downloads` at 70.3 GB) instead of hanging.
+
+---
+
 ## Final state
 
 | Gate | Before | After |
