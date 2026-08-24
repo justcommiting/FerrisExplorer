@@ -55,8 +55,20 @@ pub struct FerrisExplorerApp {
 
     pub(crate) show_overlay: bool,
     pub(crate) overlay_query: String,
+    /// The query `overlay_results` currently answers. The overlay re-queries
+    /// the disk index only when this drops out of sync with `overlay_query`
+    /// -- otherwise it would rerun the query (and its SQLite round trip)
+    /// synchronously on every repaint, including ones with no relevant
+    /// change, such as a text cursor blinking.
+    pub(crate) overlay_last_query: String,
     pub(crate) overlay_results: Vec<VNode>,
     pub(crate) overlay_selected_idx: usize,
+
+    /// Decoded texture / text lines for the currently selected file in the
+    /// details panel, keyed by path. `show_file_preview` used to decode the
+    /// image and re-read the text file from scratch on every frame the
+    /// selection was held.
+    pub(crate) preview_cache: Option<crate::ui::panels::PreviewCache>,
 }
 
 impl FerrisExplorerApp {
@@ -105,8 +117,10 @@ impl FerrisExplorerApp {
             confirm_delete: None,
             show_overlay: false,
             overlay_query: String::new(),
+            overlay_last_query: String::new(),
             overlay_results: Vec::new(),
             overlay_selected_idx: 0,
+            preview_cache: None,
         }
     }
 }
@@ -116,12 +130,7 @@ impl eframe::App for FerrisExplorerApp {
         self.process_background_messages();
 
         if !self.visuals_initialized {
-            let mut visuals = egui::Visuals::dark();
-            visuals.widgets.hovered.bg_stroke =
-                egui::Stroke::new(1.0_f32, crate::ui::helpers::COLOUR_ACCENT);
-            visuals.widgets.active.bg_stroke =
-                egui::Stroke::new(1.5_f32, crate::ui::helpers::COLOUR_ACCENT);
-            ctx.set_visuals(visuals);
+            crate::ui::helpers::apply_theme(ctx);
             self.visuals_initialized = true;
         }
 
@@ -167,6 +176,7 @@ impl FerrisExplorerApp {
             self.show_overlay = !self.show_overlay;
             if self.show_overlay {
                 self.overlay_query.clear();
+                self.overlay_last_query.clear();
                 self.overlay_results.clear();
                 self.overlay_selected_idx = 0;
             }
@@ -237,9 +247,27 @@ impl FerrisExplorerApp {
             .as_secs();
 
         if db.exists() {
-            if let Ok(res) = DbManager::query_disk_index(&db, &parsed) {
-                tab.search_results = filter_and_rank(res, &parsed, now);
-            }
+            // Run off the UI thread, same as the no-index walk below: this
+            // used to call `query_disk_index` inline here, blocking the
+            // render thread on a SQLite round trip on *every keystroke*
+            // (`show_navigation_bar` triggers a search on every `changed()`
+            // event). `SearchUpdate`/`apply_search_results` already discard
+            // a result that lands after the query has moved on, so a
+            // fast-typing user just gets the last keystroke's answer rather
+            // than stalling on every one of them.
+            let tab_id = tab.id;
+            let tx = self.search_tx.clone();
+            let query_id = tab.search_query.clone();
+            std::thread::spawn(move || {
+                if let Ok(res) = DbManager::query_disk_index(&db, &parsed) {
+                    let results = filter_and_rank(res, &parsed, now);
+                    let _ = tx.send(SearchUpdate {
+                        tab: tab_id,
+                        query: query_id,
+                        results,
+                    });
+                }
+            });
         } else {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             tab.search_cancel = Some(cancel.clone());

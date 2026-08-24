@@ -16,8 +16,8 @@ use crate::ui::helpers::ROW_HEIGHT;
 /// off-screen directories permanently unsized and sorting by size would never
 /// settle. Marking each directory `Calculating` is what keeps it from being
 /// re-queued on every subsequent frame.
-fn queue_dir_sizes(
-    items: &[VNode],
+fn queue_dir_sizes<'a>(
+    items: impl IntoIterator<Item = &'a VNode>,
     dir_sizes: &mut HashMap<PathBuf, DirectorySizeState>,
     mut enqueue: impl FnMut(PathBuf),
 ) {
@@ -50,14 +50,19 @@ impl FerrisExplorerApp {
         let sort_col = self.tabs[active_idx].sort_column.clone();
         let sort_dir = self.tabs[active_idx].sort_direction.clone();
 
-        let mut sorted_items = self.tabs[active_idx].display_items().to_vec();
+        // Borrow the listing rather than deep-cloning every `VNode` (two
+        // `String`s and a `PathBuf` each) on every single frame -- this ran
+        // unconditionally regardless of whether anything actually changed,
+        // so a large directory paid a full clone-and-resort 60 times a
+        // second just to keep the same handful of rows on screen.
+        let mut sorted_items: Vec<&VNode> = self.tabs[active_idx].display_items().iter().collect();
         Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
         {
             // Disjoint field borrows: the queue is read while the cache is
             // written.
             let worker = &self.dir_size_worker;
-            queue_dir_sizes(&sorted_items, &mut self.dir_sizes, |path| {
+            queue_dir_sizes(sorted_items.iter().copied(), &mut self.dir_sizes, |path| {
                 worker.spawn(path)
             });
         }
@@ -86,9 +91,11 @@ impl FerrisExplorerApp {
         let mut confirm_delete: Option<Vec<(PathBuf, bool)>> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(&header_text);
-            ui.separator();
             ui.add_space(2.0);
+            ui.label(egui::RichText::new(&header_text).strong());
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
 
             if sorted_items.is_empty() {
                 if is_searching {
@@ -132,7 +139,7 @@ impl FerrisExplorerApp {
                         .clip(true),
                 )
                 .sense(egui::Sense::click())
-                .header(20.0, |mut header| {
+                .header(26.0, |mut header| {
                     header.col(|ui| {
                         if let Some(col) = FerrisExplorerApp::column_header(
                             ui,
@@ -170,7 +177,7 @@ impl FerrisExplorerApp {
                         }
                     });
                     header.col(|ui| {
-                        ui.label(egui::RichText::new("Kind"));
+                        ui.label(egui::RichText::new("Kind").strong());
                     });
                 })
                 // Virtualized: only the rows actually on screen are built.
@@ -178,13 +185,17 @@ impl FerrisExplorerApp {
                 // 10,000 row closures per frame.
                 .body(|body| {
                     body.rows(ROW_HEIGHT, sorted_items.len(), |mut row| {
-                        let node = &sorted_items[row.index()];
+                        let node = sorted_items[row.index()];
                         {
                             let is_selected = selected_paths.contains(&node.path);
                             row.set_selected(is_selected);
 
                             row.col(|ui| {
-                                ui.add(egui::Label::new(&node.name).truncate());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(FerrisExplorerApp::kind_icon(node));
+                                    ui.add(egui::Label::new(&node.name).truncate());
+                                });
                             });
 
                             row.col(|ui| {
@@ -300,32 +311,41 @@ impl FerrisExplorerApp {
                 }
                 SelectAction::Range(node) => {
                     let anchor = last_selected_path.clone();
-                    let tab = &mut self.tabs[active_idx];
-                    if let Some(anchor_path) = anchor {
+                    // Every read of `sorted_items` (which borrows
+                    // `self.tabs[active_idx]`) happens before the mutable
+                    // borrow below is taken.
+                    let range: Option<Vec<VNode>> = anchor.and_then(|anchor_path| {
                         let positions: Vec<usize> = sorted_items
                             .iter()
                             .enumerate()
                             .filter(|(_, n)| n.path == anchor_path || n.path == node.path)
                             .map(|(i, _)| i)
                             .collect();
-                        if positions.len() >= 2 {
-                            let start = *positions.iter().min().unwrap();
-                            let end = *positions.iter().max().unwrap();
-                            let range_nodes: Vec<VNode> = sorted_items[start..=end].to_vec();
-                            let mut merged: Vec<VNode> = tab
-                                .selected_nodes
-                                .iter()
-                                .filter(|n| {
-                                    !sorted_items[start..=end].iter().any(|r| r.path == n.path)
-                                })
-                                .cloned()
-                                .collect();
-                            merged.extend(range_nodes);
-                            tab.selected_nodes = merged;
-                        } else {
-                            tab.selected_nodes = vec![node.clone()];
-                            tab.last_selected_path = Some(node.path.clone());
+                        if positions.len() < 2 {
+                            return None;
                         }
+                        let start = *positions.iter().min().unwrap();
+                        let end = *positions.iter().max().unwrap();
+                        Some(
+                            sorted_items[start..=end]
+                                .iter()
+                                .map(|n| (*n).clone())
+                                .collect(),
+                        )
+                    });
+
+                    let tab = &mut self.tabs[active_idx];
+                    if let Some(range_nodes) = range {
+                        let range_paths: std::collections::HashSet<&PathBuf> =
+                            range_nodes.iter().map(|n| &n.path).collect();
+                        let mut merged: Vec<VNode> = tab
+                            .selected_nodes
+                            .iter()
+                            .filter(|n| !range_paths.contains(&n.path))
+                            .cloned()
+                            .collect();
+                        merged.extend(range_nodes);
+                        tab.selected_nodes = merged;
                     } else {
                         tab.selected_nodes = vec![node.clone()];
                         tab.last_selected_path = Some(node.path.clone());
@@ -367,7 +387,7 @@ impl FerrisExplorerApp {
 
     pub fn sort_items(
         tab: &crate::tab::Tab,
-        items: &mut [VNode],
+        items: &mut [&VNode],
         dir_sizes: &HashMap<PathBuf, DirectorySizeState>,
     ) {
         let resolve_size = |node: &VNode| -> u64 {
@@ -380,38 +400,23 @@ impl FerrisExplorerApp {
                 node.size
             }
         };
+        // `Reverse` flips the *comparison*, not the array, so elements that
+        // compare equal (e.g. several directories still "Calculating", or
+        // files written in the same second) keep their original relative
+        // order in both directions -- reversing the sorted slice instead
+        // would reverse ties too.
+        let descending = tab.sort_direction == SortDirection::Descending;
+        use std::cmp::Reverse;
 
-        match tab.sort_column {
-            SortColumn::Name => {
-                items.sort_by(|a, b| {
-                    let cmp = a.name.to_lowercase().cmp(&b.name.to_lowercase());
-                    if tab.sort_direction == SortDirection::Descending {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
+        match (&tab.sort_column, descending) {
+            (SortColumn::Name, false) => items.sort_by_cached_key(|n| n.name.to_lowercase()),
+            (SortColumn::Name, true) => {
+                items.sort_by_cached_key(|n| Reverse(n.name.to_lowercase()))
             }
-            SortColumn::Size => {
-                items.sort_by(|a, b| {
-                    let cmp = resolve_size(a).cmp(&resolve_size(b));
-                    if tab.sort_direction == SortDirection::Descending {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
-            }
-            SortColumn::Modified => {
-                items.sort_by(|a, b| {
-                    let cmp = a.modified_at.cmp(&b.modified_at);
-                    if tab.sort_direction == SortDirection::Descending {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
-            }
+            (SortColumn::Size, false) => items.sort_by_key(|n| resolve_size(n)),
+            (SortColumn::Size, true) => items.sort_by_key(|n| Reverse(resolve_size(n))),
+            (SortColumn::Modified, false) => items.sort_by_key(|n| n.modified_at),
+            (SortColumn::Modified, true) => items.sort_by_key(|n| Reverse(n.modified_at)),
         }
     }
 
@@ -425,19 +430,18 @@ impl FerrisExplorerApp {
     ) -> Option<SortColumn> {
         let text = if *current_col == this_col {
             let arrow = match current_dir {
-                SortDirection::Ascending => " ^",
-                SortDirection::Descending => " v",
+                SortDirection::Ascending => " 🔼",
+                SortDirection::Descending => " 🔽",
             };
-            format!("{}{}", label, arrow)
+            egui::RichText::new(format!("{}{}", label, arrow))
+                .strong()
+                .color(crate::ui::helpers::COLOUR_ACCENT)
         } else {
-            label.to_string()
+            egui::RichText::new(label).strong()
         };
 
         if ui
-            .add_sized(
-                [width, 20.0],
-                egui::Button::new(egui::RichText::new(text)).frame(false),
-            )
+            .add_sized([width, 22.0], egui::Button::new(text).frame(false))
             .clicked()
         {
             Some(this_col)
@@ -531,5 +535,69 @@ mod tests {
 
         assert!(queued.is_empty());
         assert!(cache.is_empty());
+    }
+
+    // ── sort_items ────────────────────────────────────────────────────────
+
+    fn tab_sorted(col: SortColumn, dir: SortDirection) -> crate::tab::Tab {
+        let mut tab = crate::tab::Tab::new(PathBuf::from("/tmp"));
+        tab.sort_column = col;
+        tab.sort_direction = dir;
+        tab
+    }
+
+    fn names<'a>(items: &'a [&VNode]) -> Vec<&'a str> {
+        items.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_items_by_name_is_case_insensitive_in_both_directions() {
+        let items = [
+            node("banana", false),
+            node("Apple", false),
+            node("cherry", false),
+        ];
+        let refs: Vec<&VNode> = items.iter().collect();
+        let dir_sizes = HashMap::new();
+
+        let mut asc = refs.clone();
+        let tab = tab_sorted(SortColumn::Name, SortDirection::Ascending);
+        FerrisExplorerApp::sort_items(&tab, &mut asc, &dir_sizes);
+        assert_eq!(names(&asc), vec!["Apple", "banana", "cherry"]);
+
+        let mut desc = refs;
+        let tab = tab_sorted(SortColumn::Name, SortDirection::Descending);
+        FerrisExplorerApp::sort_items(&tab, &mut desc, &dir_sizes);
+        assert_eq!(names(&desc), vec!["cherry", "banana", "Apple"]);
+    }
+
+    #[test]
+    fn sort_items_keeps_original_order_for_ties_in_both_directions() {
+        // Regression: sorting ascending and then reversing the whole slice
+        // (rather than reversing the comparison) would flip the relative
+        // order of equal-size entries when sorting descending.
+        let mut a = node("a", false);
+        a.size = 10;
+        let mut b = node("b", false);
+        b.size = 10;
+        let mut c = node("c", false);
+        c.size = 10;
+        let items = [a, b, c];
+        let refs: Vec<&VNode> = items.iter().collect();
+        let dir_sizes = HashMap::new();
+
+        let mut asc = refs.clone();
+        let tab = tab_sorted(SortColumn::Size, SortDirection::Ascending);
+        FerrisExplorerApp::sort_items(&tab, &mut asc, &dir_sizes);
+        assert_eq!(names(&asc), vec!["a", "b", "c"]);
+
+        let mut desc = refs;
+        let tab = tab_sorted(SortColumn::Size, SortDirection::Descending);
+        FerrisExplorerApp::sort_items(&tab, &mut desc, &dir_sizes);
+        assert_eq!(
+            names(&desc),
+            vec!["a", "b", "c"],
+            "equal sizes must keep their original order regardless of direction"
+        );
     }
 }

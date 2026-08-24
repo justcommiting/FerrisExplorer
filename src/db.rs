@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS files (
     attributes INTEGER NOT NULL,
     extension TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_files_dir_name ON files(directory_id, name);
 CREATE INDEX IF NOT EXISTS idx_files_directory ON files(directory_id);
 CREATE INDEX IF NOT EXISTS idx_files_dir_size ON files(directory_id, size);
 CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
@@ -286,10 +287,26 @@ impl DbManager {
 
         // Single writer: drain the channel and insert into SQLite.
         let db_tx = conn.transaction()?;
-        let mut dir_stmt =
-            db_tx.prepare("INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?)")?;
+        // Roots can legitimately overlap on disk -- e.g. on macOS `/Volumes`
+        // usually contains an entry that is the boot volume mounted a second
+        // time, so two independent root walks can reach the same logical
+        // directory (same parent, same name) by different paths. Insert is
+        // therefore an upsert: a colliding row is treated as "already
+        // indexed" rather than crashing the whole index build on
+        // `UNIQUE constraint failed: directories.parent_id, directories.name`.
+        let mut dir_stmt = db_tx.prepare(
+            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?) \
+             ON CONFLICT(parent_id, name) DO UPDATE SET path = excluded.path \
+             RETURNING id",
+        )?;
+        // Same overlap as above, one level down: a file reached through two
+        // different root walks resolves to the same `dir_id` (via the
+        // directory upsert) but was still inserted twice, silently doubling
+        // its size in both the file's own row and the running directory
+        // total. `OR IGNORE` plus the unique index makes the second attempt
+        // a no-op instead of a duplicate row.
         let mut file_stmt = db_tx.prepare(
-            "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension) \
+            "INSERT OR IGNORE INTO files (directory_id, name, size, modified_at, created_at, attributes, extension) \
              VALUES (?, ?, ?, ?, ?, 0, ?)",
         )?;
 
@@ -307,10 +324,29 @@ impl DbManager {
                     let parent_id: Option<i64> =
                         parent_path.as_ref().and_then(|p| dir_map.get(p)).copied();
                     let path_str = path.to_string_lossy().into_owned();
-                    dir_stmt.execute(rusqlite::params![parent_id, name, path_str])?;
-                    let id = db_tx.last_insert_rowid();
-                    dir_map.insert(path, id);
-                    dir_sizes.insert(id, 0);
+                    let id: i64 = dir_stmt
+                        .query_row(rusqlite::params![parent_id, name, path_str], |row| {
+                            row.get(0)
+                        })?;
+                    // First write wins, not last: two overlapping root walks
+                    // can each produce a `Dir` event for the exact same
+                    // path (this is *guaranteed* at the root itself, since a
+                    // NULL `parent_id` never collides with another NULL
+                    // under the unique index, so the DB-level upsert above
+                    // cannot dedupe two root-level inserts the way it can
+                    // for real, non-null parents). Overwriting here would
+                    // let the id a path resolves to change mid-stream
+                    // depending on how the two threads interleaved, so a
+                    // child could resolve its parent to one id while a
+                    // sibling from the other walk resolves the *same*
+                    // logical parent to another -- splitting one real file
+                    // across two directory rows and defeating the
+                    // `(directory_id, name)` dedup below. Keeping the first
+                    // id seen for a path makes every later duplicate for
+                    // that path -- at any depth -- resolve consistently,
+                    // regardless of thread interleaving.
+                    dir_map.entry(path).or_insert(id);
+                    dir_sizes.entry(id).or_insert(0);
                 }
                 WalkItem::File {
                     dir_path,
@@ -321,13 +357,19 @@ impl DbManager {
                     extension,
                 } => {
                     if let Some(&dir_id) = dir_map.get(&dir_path) {
-                        file_stmt.execute(rusqlite::params![
+                        let inserted = file_stmt.execute(rusqlite::params![
                             dir_id, name, size, modified, created, extension,
                         ])?;
-                        *dir_sizes.entry(dir_id).or_insert(0) += size;
-                        total_indexed += 1;
-                        if total_indexed.is_multiple_of(5000) {
-                            let _ = progress_tx.send(total_indexed);
+                        // `execute` returns the row count actually changed,
+                        // so a row skipped by `OR IGNORE` (already indexed
+                        // under this directory) does not double-count its
+                        // size or the progress total.
+                        if inserted > 0 {
+                            *dir_sizes.entry(dir_id).or_insert(0) += size;
+                            total_indexed += 1;
+                            if total_indexed.is_multiple_of(5000) {
+                                let _ = progress_tx.send(total_indexed);
+                            }
                         }
                     }
                 }
@@ -416,5 +458,94 @@ impl DbManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn indexing_the_same_root_twice_does_not_violate_the_unique_constraint() {
+        // Regression: two independently walked roots that reach the same
+        // logical directory tree (as happens on macOS, where `/Volumes`
+        // usually contains an entry that is the boot volume mounted a
+        // second time) used to crash the whole index build with
+        // "UNIQUE constraint failed: directories.parent_id, directories.name"
+        // the moment both walks inserted the same (parent, name) pair.
+        let tmp = TempDir::new("db_overlap");
+        tmp.file("a.txt", b"hello");
+        tmp.file("sub/b.txt", b"world");
+        tmp.dir("sub/empty");
+
+        // Kept outside the indexed tree -- see the sibling file-count test
+        // for why.
+        let db_dir = TempDir::new("db_overlap_db");
+        let db_path = db_dir.path().join("index.db");
+        let roots = vec![tmp.path().to_path_buf(), tmp.path().to_path_buf()];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        let result = DbManager::index_multiple_to_sqlite(&db_path, &roots, cancel, tx);
+        assert!(
+            result.is_ok(),
+            "indexing overlapping roots failed: {result:?}"
+        );
+
+        // No directory row exists twice under the same *non-root* parent.
+        // (Two root rows sharing a name are fine: SQLite's unique index
+        // treats each NULL `parent_id` as distinct from every other, same as
+        // the constraint that was violated for real, non-null parents.)
+        let conn = Connection::open(&db_path).expect("open");
+        let dupes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT parent_id, name, COUNT(*) c FROM directories
+                     WHERE parent_id IS NOT NULL
+                     GROUP BY parent_id, name HAVING c > 1
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query");
+        assert_eq!(dupes, 0);
+    }
+
+    #[test]
+    fn indexing_the_same_root_twice_does_not_double_count_files() {
+        // Regression: the directory upsert above stopped the crash, but
+        // `files` had no equivalent dedup, so a file reached through both
+        // overlapping walks was inserted twice under the same (now-shared)
+        // directory id -- doubling both the file count and every size total
+        // derived from it (the index, and the space-hogger scan).
+        let tmp = TempDir::new("db_overlap_files");
+        tmp.file("a.txt", &[0u8; 100]);
+        tmp.file("sub/b.txt", &[0u8; 250]);
+        // The db (plus its `-wal`/`-shm` siblings) must live outside the
+        // tree being indexed, or the walk would pick up SQLite's own files
+        // as extra, spuriously "unindexed-until-now" entries.
+        let db_dir = TempDir::new("db_overlap_files_db");
+        let db_path = db_dir.path().join("index.db");
+        let roots = vec![tmp.path().to_path_buf(), tmp.path().to_path_buf()];
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        let indexed = DbManager::index_multiple_to_sqlite(&db_path, &roots, cancel, tx)
+            .expect("indexing overlapping roots");
+        assert_eq!(indexed, 2, "each real file must be counted exactly once");
+
+        let conn = Connection::open(&db_path).expect("open");
+        let file_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .expect("query");
+        assert_eq!(file_count, 2);
+
+        let total_size: i64 = conn
+            .query_row("SELECT COALESCE(SUM(size), 0) FROM files", [], |row| {
+                row.get(0)
+            })
+            .expect("query");
+        assert_eq!(total_size, 350, "sizes must not be doubled");
     }
 }

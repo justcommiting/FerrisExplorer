@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use eframe::egui;
 
 use crate::app::messages::ViewportMessage;
@@ -6,19 +8,26 @@ use crate::app::FerrisExplorerApp;
 use crate::core::{LocalFileProvider, VNode};
 use crate::db::DbManager;
 use crate::search::{filter_and_rank, fuzzy_match, ParsedQuery};
-use crate::ui::helpers::{
-    COLOUR_ACCENT, COLOUR_OVERLAY_BG, COLOUR_OVERLAY_BORDER, COLOUR_SELECTED_ROW,
-};
+use crate::ui::helpers::{COLOUR_OVERLAY_BG, COLOUR_OVERLAY_BORDER, COLOUR_SELECTED_ROW};
 
 impl FerrisExplorerApp {
     pub fn show_detached_viewports(&mut self, ctx: &egui::Context) {
         let tx = self.tx.clone();
 
-        for (vp_id, tab) in &self.detached_tabs {
+        // `show_viewport_immediate`'s callback runs synchronously within this
+        // call (it is not stored for a later frame), so the tab it operates
+        // on can be borrowed in place instead of deep-cloned -- this used to
+        // clone the whole `Tab` (its full directory listing included) on
+        // every repaint of every detached window, then ship the mutated copy
+        // back to `self.detached_tabs` over a channel. `navigate_to`/
+        // `launch_path` are deferred past the borrow the same way the main
+        // file list defers them, so the click handlers don't need their own
+        // clone of the tab to call back into.
+        for (vp_id, tab) in &mut self.detached_tabs {
             let vp_id = *vp_id;
-            let mut tab = tab.clone();
-            let provider = LocalFileProvider;
             let tx = tx.clone();
+            let mut navigate_to: Option<PathBuf> = None;
+            let mut launch_path: Option<PathBuf> = None;
 
             ctx.show_viewport_immediate(
                 vp_id,
@@ -31,43 +40,34 @@ impl FerrisExplorerApp {
                             .unwrap_or_else(|| "/".to_string())
                     ))
                     .with_inner_size([800.0, 500.0]),
-                move |ctx, _| {
-                    let mut visuals = egui::Visuals::dark();
-                    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COLOUR_ACCENT);
-                    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, COLOUR_ACCENT);
-                    ctx.set_visuals(visuals);
+                |ctx, _| {
+                    crate::ui::helpers::apply_theme(ctx);
 
                     egui::TopBottomPanel::top("detached_top").show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(format!("{}", tab.current_dir.to_string_lossy()));
+                            ui.label(tab.current_dir.to_string_lossy().to_string());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.button("Merge Back").clicked() {
-                                        let _ = tx.send(ViewportMessage::Remerge(tab.clone()));
+                                        let _ = tx
+                                            .send(ViewportMessage::Remerge(Box::new(tab.clone())));
                                         let _ = tx.send(ViewportMessage::Close(vp_id));
                                     }
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut tab.search_query)
-                                                .desired_width(120.0),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ =
-                                            tx.send(ViewportMessage::UpdateTab(vp_id, tab.clone()));
-                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut tab.search_query)
+                                            .desired_width(120.0),
+                                    );
                                 },
                             );
                         });
                     });
 
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let filtered: Vec<VNode> = tab
+                        let filtered: Vec<&VNode> = tab
                             .items
                             .iter()
                             .filter(|n| fuzzy_match(&n.name, &tab.search_query))
-                            .cloned()
                             .collect();
 
                         if filtered.is_empty() {
@@ -108,46 +108,42 @@ impl FerrisExplorerApp {
                                         ui.strong("Modified");
                                     });
                                 })
-                                .body(|mut body| {
-                                    for node in &filtered {
-                                        body.row(20.0, |mut row| {
-                                            row.col(|ui| {
-                                                let resp = ui.selectable_label(false, &node.name);
-                                                if resp.double_clicked() {
-                                                    if node.is_dir {
-                                                        tab.navigate_to(
-                                                            node.path.clone(),
-                                                            &provider,
-                                                        );
-                                                        let _ =
-                                                            tx.send(ViewportMessage::UpdateTab(
-                                                                vp_id,
-                                                                tab.clone(),
-                                                            ));
-                                                    } else {
-                                                        FerrisExplorerApp::launch_file(&node.path);
-                                                    }
-                                                }
-                                            });
-                                            row.col(|ui| {
-                                                let size_str = if node.is_dir {
-                                                    if node.size > 0 {
-                                                        FerrisExplorerApp::format_size(node.size)
-                                                    } else {
-                                                        "--".to_string()
-                                                    }
+                                // Virtualized, same as the main file list
+                                // (iteration 7): a `for` loop calling
+                                // `body.row()` once per filtered entry built
+                                // every row every frame regardless of what
+                                // was actually on screen.
+                                .body(|body| {
+                                    body.rows(20.0, filtered.len(), |mut row| {
+                                        let node = filtered[row.index()];
+                                        row.col(|ui| {
+                                            let resp = ui.selectable_label(false, &node.name);
+                                            if resp.double_clicked() {
+                                                if node.is_dir {
+                                                    navigate_to = Some(node.path.clone());
                                                 } else {
-                                                    FerrisExplorerApp::format_size(node.size)
-                                                };
-                                                ui.label(size_str);
-                                            });
-                                            row.col(|ui| {
-                                                ui.label(FerrisExplorerApp::format_timestamp(
-                                                    node.modified_at,
-                                                ));
-                                            });
+                                                    launch_path = Some(node.path.clone());
+                                                }
+                                            }
                                         });
-                                    }
+                                        row.col(|ui| {
+                                            let size_str = if node.is_dir {
+                                                if node.size > 0 {
+                                                    FerrisExplorerApp::format_size(node.size)
+                                                } else {
+                                                    "--".to_string()
+                                                }
+                                            } else {
+                                                FerrisExplorerApp::format_size(node.size)
+                                            };
+                                            ui.label(size_str);
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(FerrisExplorerApp::format_timestamp(
+                                                node.modified_at,
+                                            ));
+                                        });
+                                    });
                                 });
                         }
                     });
@@ -157,6 +153,13 @@ impl FerrisExplorerApp {
                     }
                 },
             );
+
+            if let Some(path) = navigate_to {
+                tab.navigate_to(path, &LocalFileProvider);
+            }
+            if let Some(path) = launch_path {
+                FerrisExplorerApp::launch_file(&path);
+            }
         }
     }
 }
@@ -308,16 +311,33 @@ impl FerrisExplorerApp {
                             mem.request_focus(egui::Id::new("overlay_search_input"))
                         });
 
-                        if !self.overlay_query.is_empty() {
-                            let p = ParsedQuery::parse(&self.overlay_query);
-                            let db = IndexStatus::db_path();
-                            if db.exists() {
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                if let Ok(res) = DbManager::query_disk_index(&db, &p) {
-                                    self.overlay_results = filter_and_rank(res, &p, now);
+                        // This is the whole cost of the overlay: opening the
+                        // SQLite index, running a LIKE query and re-ranking
+                        // up to 500 rows, all synchronously on the UI thread.
+                        // It used to run on *every frame* the overlay was
+                        // open with non-empty text -- a repaint is not only
+                        // triggered by typing (cursor blink and hover count
+                        // too), and each one re-ran the query against
+                        // whatever text was already there. Rerun it only
+                        // when the text has actually changed since the last
+                        // run -- compared against `overlay_last_query`
+                        // rather than `search_resp.changed()`, since a click
+                        // on a recent-search entry (below) sets
+                        // `overlay_query` without the text edit widget itself
+                        // reporting a change.
+                        if self.overlay_query != self.overlay_last_query {
+                            self.overlay_last_query.clone_from(&self.overlay_query);
+                            if !self.overlay_query.is_empty() {
+                                let p = ParsedQuery::parse(&self.overlay_query);
+                                let db = IndexStatus::db_path();
+                                if db.exists() {
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    if let Ok(res) = DbManager::query_disk_index(&db, &p) {
+                                        self.overlay_results = filter_and_rank(res, &p, now);
+                                    }
                                 }
                             }
                         }
@@ -403,7 +423,7 @@ impl FerrisExplorerApp {
                                         };
                                         ui.painter().rect_filled(
                                             row_rect,
-                                            egui::Rounding::same(2.0),
+                                            egui::Rounding::same(4.0),
                                             bg,
                                         );
 

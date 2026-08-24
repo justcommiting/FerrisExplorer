@@ -5,12 +5,59 @@ use eframe::egui;
 use crate::app::FerrisExplorerApp;
 use crate::core::VNode;
 
-pub const COLOUR_SELECTED_ROW: egui::Color32 = egui::Color32::from_rgb(9, 71, 119);
-pub const COLOUR_OVERLAY_BG: egui::Color32 = egui::Color32::from_rgb(37, 37, 38);
-pub const COLOUR_OVERLAY_BORDER: egui::Color32 = egui::Color32::from_rgb(60, 60, 60);
-pub const COLOUR_ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 132, 206);
+// Shared palette. Everything else in the UI is built from these few tones so
+// panels, overlays, and detached viewports read as one theme rather than a
+// patchwork of ad-hoc colours.
+pub const COLOUR_ACCENT: egui::Color32 = egui::Color32::from_rgb(74, 158, 235);
+pub const COLOUR_BG_BASE: egui::Color32 = egui::Color32::from_rgb(24, 24, 26);
+pub const COLOUR_BG_PANEL: egui::Color32 = egui::Color32::from_rgb(30, 30, 33);
+pub const COLOUR_BG_ELEVATED: egui::Color32 = egui::Color32::from_rgb(38, 38, 42);
+pub const COLOUR_BORDER: egui::Color32 = egui::Color32::from_rgb(54, 54, 58);
+pub const COLOUR_SELECTED_ROW: egui::Color32 =
+    egui::Color32::from_rgba_premultiplied(20, 45, 66, 200);
+pub const COLOUR_OVERLAY_BG: egui::Color32 = COLOUR_BG_ELEVATED;
+pub const COLOUR_OVERLAY_BORDER: egui::Color32 = COLOUR_BORDER;
 
-pub const ROW_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 26.0;
+
+/// Apply the app's theme (colours, spacing, rounding) to a context. Called
+/// once for the main window and again for each detached viewport so every
+/// window matches -- `egui::Context::set_visuals` is per-viewport, it does
+/// not inherit from the parent.
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.panel_fill = COLOUR_BG_PANEL;
+    visuals.window_fill = COLOUR_BG_ELEVATED;
+    visuals.extreme_bg_color = COLOUR_BG_BASE;
+    visuals.faint_bg_color = egui::Color32::from_rgb(34, 34, 37);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, COLOUR_BORDER);
+
+    visuals.selection.bg_fill = COLOUR_ACCENT.linear_multiply(0.35);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, COLOUR_ACCENT);
+
+    visuals.widgets.noninteractive.bg_fill = COLOUR_BG_PANEL;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, COLOUR_BORDER);
+
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(44, 44, 48);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(4.0);
+
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(52, 52, 58);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COLOUR_ACCENT);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(4.0);
+
+    visuals.widgets.active.bg_fill = COLOUR_ACCENT.linear_multiply(0.5);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, COLOUR_ACCENT);
+    visuals.widgets.active.rounding = egui::Rounding::same(4.0);
+
+    ctx.set_visuals(visuals);
+
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.window_margin = egui::Margin::same(10.0);
+    });
+}
 
 const SECS_PER_DAY: u64 = 86_400;
 
@@ -110,6 +157,35 @@ impl FerrisExplorerApp {
             Some("log") => "Log",
             Some("txt") => "Text",
             _ => "File",
+        }
+    }
+
+    /// A single glyph representing a node's kind, used ahead of the name in
+    /// row/list views so file type is scannable without reading the Kind
+    /// column.
+    pub fn kind_icon(node: &VNode) -> &'static str {
+        if node.is_dir {
+            return "📁";
+        }
+        match node
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .as_deref()
+        {
+            Some("rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "go" | "java" | "rb") => "📜",
+            Some("toml" | "json" | "yaml" | "yml" | "xml" | "ini" | "cfg") => "⚙",
+            Some("md" | "txt" | "log" | "csv") => "📄",
+            Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp") => "🖼",
+            Some("mp4" | "avi" | "mkv" | "mov") => "🎬",
+            Some("mp3" | "wav" | "flac" | "ogg") => "🎵",
+            Some("pdf") => "📕",
+            Some("zip" | "tar" | "gz" | "rar" | "7z") => "📦",
+            Some("html" | "css") => "🌐",
+            Some("sh" | "bat" | "ps1") => "🖥",
+            Some("exe" | "dll" | "msi") => "⚡",
+            _ => "📄",
         }
     }
 

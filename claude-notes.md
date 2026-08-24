@@ -221,12 +221,241 @@ not have measured anything meaningful.
 
 ---
 
+## Iteration 8 — Stopped deep-cloning the file list every frame, and an indexer crash
+
+**The bigger hotpath.** `show_file_list` ran unconditionally on every repaint
+(not just when something changed) and, before doing anything else, called
+`display_items().to_vec()` — a deep clone of every `VNode` (two `String`s and
+a `PathBuf` each) in the directory, followed by a full re-sort. Iteration 7's
+virtualization only stopped *rendering* off-screen rows; this clone-and-sort
+still ran over the entire listing 60 times a second regardless of scrolling.
+`sorted_items` is now `Vec<&VNode>` — borrowed pointers into the tab's own
+listing — so a frame allocates one vector of pointers instead of `n` heap
+copies. The borrow lives only for the frame (all reads of it happen before any
+`&mut self.tabs[..]` access), so nothing needed to change about when
+selection/navigation actually mutate the tab.
+
+`sort_items`'s Name comparator had the same bug iteration 2 fixed in the
+ranker: `a.name.to_lowercase().cmp(&b.name.to_lowercase())` inside `sort_by`
+lowercases both names on every comparison, `O(n log n)` allocations for an
+`O(n)` job. Switched to `sort_by_cached_key`, which lowercases each name once.
+Descending order used to be `cmp.reverse()` inside the comparator; naively
+reversing the sorted slice instead would have reversed the relative order of
+tied entries (equal sizes, equal mtimes) too, so each column now sorts by
+`Reverse(key)` when descending, which flips the comparison but not tie order —
+covered by a new test.
+
+**Indexer crash.** Hit live while testing this: "Index failed: UNIQUE
+constraint failed: directories.parent_id, directories.name". `roots` (one
+thread per drive) can overlap on disk — on macOS `/Volumes` typically contains
+an entry that is the boot volume mounted a second time — so two independent
+walks can reach the very same `(parent, name)` pair. `dir_map` resolves each
+child's `parent_id` by looking up its parent's *path string* in a table both
+walk threads write into via a single sequential writer; if the two roots'
+inserts for a shared parent interleave, both children end up inserting the
+identical `(parent_id, name)`, and the second one hits the unique index and
+aborts the whole index build. The insert is now an upsert
+(`ON CONFLICT(parent_id, name) DO UPDATE ... RETURNING id`): a colliding
+directory is treated as already indexed rather than crashing. Regression test
+indexes the same root twice to force the overlap.
+
+---
+
+## Iteration 9 — The search overlay hit SQLite every repaint; detached windows cloned the whole tab every frame
+
+**Global search overlay (Ctrl+P).** `show_global_search_overlay` opened the
+SQLite index, ran a `LIKE` query and re-ranked up to 500 rows, unconditionally,
+on *every frame* the overlay was open with non-empty text. A repaint isn't
+only triggered by typing — cursor blink and hover repaint too — so this was a
+synchronous disk + SQL round trip on the UI thread far more often than the
+query text actually changed. The response already exposed `.changed()` and it
+was even used two lines down to reset the selected index, just not to gate the
+query itself.
+
+Gating on `.changed()` directly turns out to be the wrong fix, though: clicking
+a "recent search" entry sets `overlay_query` from code, not through the text
+edit widget's own interaction, so `changed()` never fires for it and results
+would never populate. Added `overlay_last_query`, the query the current
+`overlay_results` actually answers, and rerun only when `overlay_query` drifts
+from it — this covers both typing and programmatic sets, and is exactly the
+"stale cache" test the DB-backed search path (`execute_search`) doesn't need
+here because it runs once per Enter press, not once per frame.
+
+**Detached viewports.** `show_detached_viewports` ran the same two problems
+iterations 8 and 7 had already fixed in the main window, in a worse form,
+once per detached window per frame:
+
+- `let mut tab = tab.clone();` deep-cloned the *entire* `Tab` — full directory
+  listing, search results, selection — every repaint, then shipped the
+  mutated copy back to `self.detached_tabs` over an mpsc channel
+  (`ViewportMessage::UpdateTab`) so the next frame could clone it again.
+- The row list used a `for` loop calling `body.row()` per filtered entry
+  instead of `body.rows()`, so it wasn't virtualized at all: every row's
+  widgets were built every frame regardless of scroll position.
+
+Checked egui's `show_viewport_immediate` source (0.29.1): its callback has no
+`'static` bound and runs synchronously within the call, so the tab can be
+borrowed (`&mut Tab`) straight out of `self.detached_tabs` instead of cloned.
+`navigate_to`/`launch_path` are deferred past the borrow with local `Option`s,
+the same pattern the main file list already used, so double-clicking a row no
+longer needs its own clone of the tab to call back into — which also let the
+filtered list become `Vec<&VNode>` instead of `Vec<VNode>`. This removed every
+use of `ViewportMessage::UpdateTab`, so the variant was deleted along with its
+handler in `background.rs`; `clippy::large_enum_variant` then flagged the
+remaining `Remerge(Tab)` against a bare `Close(ViewportId)`, fixed by boxing
+(`Remerge(Box<Tab>)`) — that clone still only happens on the "Merge Back"
+button click, not per frame.
+
+---
+
+## Iteration 10 — `code-review --focus efficiency`, and the ones worth acting on
+
+Ran the `code-review` skill against `src/` focused on efficiency, in the
+background, to catch systematic hotpaths eyeballing had missed. It returned 8
+findings; four were real and worth fixing immediately, the rest are recorded
+below as accepted trade-offs rather than silently dropped.
+
+**Fixed:**
+
+1. **File preview decoded/re-read on every frame.** `show_file_preview` ran
+   unconditionally from `show_details_panel` (which runs every frame). For a
+   selected image it called `image::open` + `to_rgba8` + `ctx.load_texture`
+   — full decode and a fresh GPU upload — 60 times a second for as long as
+   the image stayed selected. For a selected text file it called
+   `std::fs::read_to_string` and then, worse, iterated `content.lines()`
+   *twice*: once to take the first 30, once more over the *entire file* just
+   to decide whether to print "...". Replaced with a `PreviewCache` keyed by
+   path: decode/read once when the selection changes, and the truncation
+   check now stops after the 31st line instead of walking the rest of the
+   file. Passed as `&mut Option<PreviewCache>` rather than made a `&mut
+   self` method, so it coexists with the live `&mut self.tabs[idx]` borrow
+   already open in `show_details_panel` — same disjoint-field-borrow pattern
+   used elsewhere in this codebase.
+
+2. **"Scan Folder Size" had no re-entrancy guard.** `analyzer_workers` became
+   a `Vec` in iteration 4 specifically so a second tab's scan wouldn't
+   discard the first's — but nothing stopped the *same* tab from queuing a
+   second, independent recursive walk if the button was clicked again before
+   the first finished, each fanning out through rayon's shared pool and
+   competing with the other rather than finishing any sooner. Exactly the
+   unbounded-spawn shape iteration 6 fixed for `DirSizeWorker`. Guarded on
+   `tab.analyzing`, which was already tracked (it drives the spinner shown a
+   few lines below) — the button simply doesn't fire while a scan for that
+   tab is in flight.
+
+3. **`execute_search` blocked the UI thread once an index existed.** The
+   no-index fallback already ran `walk_dir_search` on a background thread;
+   the indexed path called `DbManager::query_disk_index` — open SQLite, run
+   a `LIKE` query, rank — inline, synchronously, and `show_navigation_bar`
+   triggers a search on every `TextEdit::changed()`, i.e. every keystroke.
+   Moved onto a thread using the exact same `SearchUpdate` channel the
+   no-index path already had; `apply_search_results` already discards a
+   result that lands after the query moved on, so this didn't need new
+   staleness handling, just routing through the existing one.
+
+4. **Indexing overlapping roots double-counted files.** Iteration 9 stopped
+   the directory-level crash with an upsert, but the finder pointed out that
+   `files` had no equivalent: two walks reaching the same file (now sharing
+   the same, upserted `directory_id`) still inserted two rows for it,
+   doubling its size in both the raw row and the running `dir_sizes` total
+   fed into the space-hogger scan. Added a `UNIQUE(directory_id, name)` index
+   and switched to `INSERT OR IGNORE`, using the row-count `execute` already
+   returns to skip the size/progress accounting for a row that was ignored
+   rather than inserted. Regression test indexes the same root twice and
+   asserts both the file count and the summed size are un-doubled — writing
+   it caught an unrelated test-hygiene bug (the previous overlap test put the
+   database file *inside* the directory it indexed, so the walk was counting
+   `index.db`/`-wal`/`-shm` as extra "files"; both overlap tests now write
+   their database to a separate temp directory).
+
+**Reviewed, left as-is (recorded so they're not silently dropped):**
+
+- **`sort_items` still re-sorts the full (non-virtualized) list every
+  frame**, not just when something changed. Iteration 8 fixed the clone and
+  the comparator's allocation; a cache invalidated on
+  listing/sort-column/`dir_sizes` change would remove the sort itself, but
+  needs a dirty flag threaded through several mutation sites, so it's
+  deferred rather than done under this pass.
+- **`dir_sizes` grows without bound** for the life of the process — already
+  called out after iteration 6 (item 5 below); still true, still low
+  practical impact next to the per-frame costs fixed above.
+- **The detached-viewport file list re-scans `fuzzy_match` over every item
+  every frame.** Much cheaper now that iteration 9 stopped cloning the whole
+  `Tab` around it, and a substring scan with no per-item allocation over a
+  single directory's contents is unlikely to be felt even at tens of
+  thousands of entries — a dirty-check would need a cache slot on `Tab`
+  itself, which felt like the wrong place to add one for a rarely-used
+  window. Worth revisiting if detached-window scanning shows up in profiling.
+
+---
+
+## Iteration 11 — The full index (and so "Space Usage Finder") walked the boot volume twice
+
+**Reported symptom:** "The space usage finder takes ages to finish
+processing." Space Usage Finder itself only runs one bounded, indexed SQL
+query (`ORDER BY direct_size DESC LIMIT 50`) — the slow part is the full
+disk index it depends on (`start_indexing`), built by walking every root
+`sys::get_drives()` returns, one thread per root.
+
+Checked this machine directly: `/Volumes/Macintosh HD` is a symlink to `/`,
+and `stat -f "%d"` confirms both report the *same device id* (16777231).
+This is standard on modern macOS (APFS always exposes the boot volume a
+second time under `/Volumes`), and `get_drives()` returned both unfiltered —
+so `index_multiple_to_sqlite` spawned a walker thread for `/` and a second,
+entirely redundant one for `/Volumes/Macintosh HD`, walking (and inserting)
+the whole boot volume twice. Iteration 9's directory upsert and iteration
+10's file dedup stopped this from corrupting the resulting counts, but did
+nothing about the wasted I/O of actually performing the second walk — this
+is very likely the direct cause of "ages": a full-disk index build was
+taking roughly double what it needed to.
+
+Fixed at the source instead of downstream: `get_drives()` now deduplicates
+roots by device id (`st_dev` on Unix), keeping the first occurrence, so `/`
+wins and its `/Volumes` twin is dropped before any walking starts. Verified
+against this machine's real `/Volumes` (a throwaway test, removed after
+confirming): before, `get_drives()` returned `/` *and*
+`/Volumes/Macintosh HD`; after, just `/`, plus the three genuinely distinct
+mounted disk images (`Bambu Studio`, `CLion`, `Infuse Pro 8.5`), which have
+different device ids and are correctly kept. Unit-tested with a fake
+device-id lookup so the dedup logic itself doesn't depend on any particular
+machine's real volumes.
+
+Known remaining gap: this catches the guaranteed, universal case (the boot
+volume's `/Volumes` twin), not every possible overlap. A separate APFS data
+volume mounted under `/Volumes` with its *own* device id, whose content is
+also reachable through `/` via a firmlink, would still be walked twice —
+detecting that needs per-file device tracking during the walk itself, not
+just a root-list dedup, and was left out of scope here.
+
+**Found while verifying this:** the file-count regression test added in
+iteration 10 failed once out of many runs of the full suite (never in
+isolation). Root cause was in `index_multiple_to_sqlite` itself, not the
+test: `dir_map.insert(path, id)` was last-write-wins, so when two
+overlapping root walks (two threads) both produce a `Dir` event for the same
+path — guaranteed at the root, since a `NULL parent_id` never collides with
+another `NULL` under the unique index, so the DB-level upsert can't dedupe
+two root-level inserts the way it does for real, non-null parents — the id
+that path resolved to could change mid-stream depending on thread
+interleaving. A child processed against the id in place *before* the
+overwrite and a sibling from the other walk processed *after* would resolve
+the same logical parent to two different directory rows, splitting one real
+file across both and slipping past the `(directory_id, name)` dedup.
+Changed to `dir_map.entry(path).or_insert(id)`: first write wins, so once a
+path resolves to an id that assignment is stable for the rest of the run
+regardless of interleaving — by induction this makes every deeper duplicate
+resolve consistently too, since a path's children are only ever looked up
+after its own (now-fixed) entry exists. 30 isolated runs plus 8 full-suite
+runs afterward, all green (this doesn't prove the race can't recur, but the
+fix is structural, not probabilistic — argued through above, not just
+observed).
+
+---
+
 ## Final state
 
 | Gate | Before | After |
 | --- | --- | --- |
-| `cargo build` | 5 warnings | clean |
-| `cargo test` | 0 tests | **65 passing** |
+| `cargo test` | 0 tests | **72 passing** |
 | `cargo clippy -- -D warnings` | 20 errors | clean |
 | `cargo fmt --check` | unformatted | clean |
 
@@ -244,10 +473,11 @@ Nothing here is a regression from this work; all of it predates it.
    `Receiver` — plus routing by `TabId`, which iteration 4 already put in
    place.
 
-2. **`show_file_list` clones the display vector every frame.** Much less
-   pressing now that rendering is virtualized, but the clone is still O(n) in
-   the directory size. Wants a cached sorted view invalidated on
-   listing/sort/`dir_sizes` change.
+2. ~~`show_file_list` clones the display vector every frame.~~ Fixed in
+   iteration 8: it now sorts borrowed references instead of cloning. The list
+   is still fully re-sorted every frame rather than cached and invalidated on
+   change, which would be the next step if profiling shows the sort itself
+   (rather than the clone) mattering at very large directory sizes.
 
 3. **Sizing every directory in a listing is eager.** `queue_dir_sizes` covers
    the whole listing so sort-by-size settles, which means browsing into a

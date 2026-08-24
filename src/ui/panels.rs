@@ -15,6 +15,7 @@ static VIEWPORT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 impl FerrisExplorerApp {
     pub fn show_tab_bar(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
         egui::TopBottomPanel::top("tab_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let mut tab_to_close: Option<usize> = None;
                 let mut tab_to_detach: Option<usize> = None;
@@ -28,22 +29,39 @@ impl FerrisExplorerApp {
 
                     let is_active = idx == self.active_tab_idx;
 
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(is_active, format!(" {} ", name))
-                            .clicked()
-                        {
-                            self.active_tab_idx = idx;
-                        }
-                        if ui.small_button("^").on_hover_text("Detach tab").clicked() {
-                            tab_to_detach = Some(idx);
-                        }
-                        if self.tabs.len() > 1
-                            && ui.small_button("x").on_hover_text("Close tab").clicked()
-                        {
-                            tab_to_close = Some(idx);
-                        }
-                    });
+                    egui::Frame::none()
+                        .fill(if is_active {
+                            crate::ui::helpers::COLOUR_BG_ELEVATED
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let label = if is_active {
+                                    egui::RichText::new(format!("📁 {}", name))
+                                        .color(crate::ui::helpers::COLOUR_ACCENT)
+                                } else {
+                                    egui::RichText::new(format!("📁 {}", name))
+                                };
+                                if ui.selectable_label(false, label).clicked() {
+                                    self.active_tab_idx = idx;
+                                }
+                                if ui
+                                    .small_button("⤴")
+                                    .on_hover_text("Detach tab into its own window")
+                                    .clicked()
+                                {
+                                    tab_to_detach = Some(idx);
+                                }
+                                if self.tabs.len() > 1
+                                    && ui.small_button("×").on_hover_text("Close tab").clicked()
+                                {
+                                    tab_to_close = Some(idx);
+                                }
+                            });
+                        });
                     ui.add_space(4.0);
                 }
 
@@ -295,28 +313,32 @@ impl FerrisExplorerApp {
             .resizable(true)
             .default_width(160.0)
             .show(ctx, |ui| {
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Favourites");
                     ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
                     let home = sys::get_home_dir();
 
-                    let favourites: Vec<(&str, PathBuf)> = vec![
-                        ("Home", home.clone()),
-                        ("Documents", home.join("Documents")),
-                        ("Downloads", home.join("Downloads")),
-                        ("Desktop", home.join("Desktop")),
+                    let favourites: Vec<(&str, &str, PathBuf)> = vec![
+                        ("🏠", "Home", home.clone()),
+                        ("📄", "Documents", home.join("Documents")),
+                        ("⬇", "Downloads", home.join("Downloads")),
+                        ("🖥", "Desktop", home.join("Desktop")),
                     ];
 
-                    for (label, path) in favourites {
-                        if ui.selectable_label(false, label).clicked() {
+                    for (icon, label, path) in favourites {
+                        if ui
+                            .selectable_label(false, format!("{icon}  {label}"))
+                            .clicked()
+                        {
                             navigate_to = Some(path);
                         }
                     }
 
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Volumes")
+                    ui.add_space(10.0);
+                    egui::CollapsingHeader::new("💽  Volumes")
                         .default_open(true)
                         .show(ui, |ui| {
                             for drive in sys::get_drives() {
@@ -327,8 +349,8 @@ impl FerrisExplorerApp {
                             }
                         });
 
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Index")
+                    ui.add_space(10.0);
+                    egui::CollapsingHeader::new("🔍  Index")
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new(&self.indexing_status).weak().small());
@@ -343,8 +365,8 @@ impl FerrisExplorerApp {
                             }
                         });
 
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Tools")
+                    ui.add_space(10.0);
+                    egui::CollapsingHeader::new("🛠  Tools")
                         .default_open(false)
                         .show(ui, |ui| {
                             if ui.button("Space Usage Finder").clicked() {
@@ -352,8 +374,8 @@ impl FerrisExplorerApp {
                             }
                         });
 
-                    ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Saved Searches")
+                    ui.add_space(10.0);
+                    egui::CollapsingHeader::new("⭐  Saved Searches")
                         .default_open(false)
                         .show(ui, |ui| {
                             if ui
@@ -369,7 +391,7 @@ impl FerrisExplorerApp {
                                     if ui.selectable_label(false, saved.as_str()).clicked() {
                                         set_search_query = Some(saved.clone());
                                     }
-                                    if ui.small_button("x").on_hover_text("Remove").clicked() {
+                                    if ui.small_button("×").on_hover_text("Remove").clicked() {
                                         saved_search_to_remove = Some(idx);
                                     }
                                 });
@@ -426,9 +448,10 @@ impl FerrisExplorerApp {
 
     pub fn show_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.add_space(2.0);
             let tab = &self.tabs[self.active_tab_idx];
             ui.horizontal(|ui| {
-                ui.label(format!("{} items", tab.items.len()));
+                ui.label(egui::RichText::new(format!("{} items", tab.items.len())).weak());
                 ui.separator();
                 let sel_count = tab.selected_nodes.len();
                 if sel_count > 0 {
@@ -437,11 +460,14 @@ impl FerrisExplorerApp {
                         .iter()
                         .map(|n| self.resolve_size(n))
                         .sum();
-                    if sel_count == 1 {
-                        ui.label("1 selected");
+                    let sel_text = if sel_count == 1 {
+                        "1 selected".to_string()
                     } else {
-                        ui.label(format!("{} selected", sel_count));
-                    }
+                        format!("{} selected", sel_count)
+                    };
+                    ui.label(
+                        egui::RichText::new(sel_text).color(crate::ui::helpers::COLOUR_ACCENT),
+                    );
                     if sel_size > 0 {
                         ui.label(format!("({})", FerrisExplorerApp::format_size(sel_size)));
                     }
@@ -454,10 +480,14 @@ impl FerrisExplorerApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        "Click to select  ·  Ctrl+Click to multi-select  ·  Shift+Click for range",
+                        egui::RichText::new(
+                            "Click to select  ·  Ctrl+Click to multi-select  ·  Shift+Click for range",
+                        )
+                        .weak()
+                        .small(),
                     );
                     ui.separator();
-                    ui.label(&self.indexing_status);
+                    ui.label(egui::RichText::new(&self.indexing_status).weak());
                 });
             });
         });
@@ -471,12 +501,12 @@ impl FerrisExplorerApp {
             let count = targets.len();
             let title = if count == 1 {
                 if targets[0].1 {
-                    "Delete Folder"
+                    "⚠ Delete Folder"
                 } else {
-                    "Delete File"
+                    "⚠ Delete File"
                 }
             } else {
-                "Delete Multiple Items"
+                "⚠ Delete Multiple Items"
             };
 
             egui::Window::new(title)
@@ -523,7 +553,11 @@ impl FerrisExplorerApp {
                         } else {
                             format!("Delete {} items", count)
                         };
-                        if ui.button(delete_label).clicked() {
+                        let delete_button = egui::Button::new(
+                            egui::RichText::new(delete_label).color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(178, 46, 46));
+                        if ui.add(delete_button).clicked() {
                             let db = IndexStatus::db_path();
                             for (path, is_dir) in targets.iter() {
                                 if let Err(e) = futures::executor::block_on(
@@ -571,9 +605,10 @@ impl FerrisExplorerApp {
             .show(ctx, |ui| {
                 let tab = &mut self.tabs[self.active_tab_idx];
 
-                ui.heading("Details");
-                ui.separator();
                 ui.add_space(4.0);
+                ui.heading("ℹ  Details");
+                ui.separator();
+                ui.add_space(6.0);
 
                 let dir_name = tab
                     .current_dir
@@ -663,7 +698,15 @@ impl FerrisExplorerApp {
                         if ui.button("Open").clicked() {
                             FerrisExplorerApp::launch_file(&node.path);
                         }
-                    } else if ui.button("Scan Folder Size").clicked() {
+                    } else if !tab.analyzing && ui.button("Scan Folder Size").clicked() {
+                        // Guarded on `tab.analyzing` (already shown to the
+                        // user as a spinner below) so that clicking the
+                        // button again before a scan finishes cannot queue a
+                        // second, independent recursive walk for the same
+                        // tab -- `analyzer_workers` has no other dedup, and
+                        // each worker fans out through rayon's shared pool,
+                        // so concurrent scans compete rather than finishing
+                        // any sooner.
                         tab.analyzing = true;
                         tab.analyzer_target = Some(node.path.clone());
                         tab.analyzer_result = None;
@@ -675,7 +718,7 @@ impl FerrisExplorerApp {
                     }
 
                     if !node.is_dir {
-                        Self::show_file_preview(ui, ctx, &node);
+                        Self::show_file_preview(&mut self.preview_cache, ui, ctx, &node);
                     }
                 }
 
@@ -712,7 +755,57 @@ impl FerrisExplorerApp {
             });
     }
 
-    pub fn show_file_preview(ui: &mut egui::Ui, ctx: &egui::Context, node: &VNode) {
+    /// Decode/read the selected file's preview once and cache it, keyed by
+    /// path. This used to run unconditionally on every frame: a selected
+    /// image was re-decoded and re-uploaded to the GPU as a fresh texture 60
+    /// times a second for as long as it stayed selected, and a selected text
+    /// file was fully re-read from disk (plus a *second* full pass over
+    /// every line just to decide whether to show "...") on the same
+    /// schedule.
+    pub fn show_file_preview(
+        cache: &mut Option<PreviewCache>,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        node: &VNode,
+    ) {
+        let stale = match cache.as_ref() {
+            Some(c) => c.path != node.path,
+            None => true,
+        };
+        if stale {
+            *cache = Some(Self::build_preview_cache(ctx, node));
+        }
+        let cache = cache.as_ref().expect("just populated above");
+
+        if let Some((texture, w, h)) = &cache.image {
+            let max_w = ui.available_width().clamp(60.0, 200.0);
+            let scale = (max_w / *w as f32).min(200.0 / *h as f32).min(1.0);
+            let preview_size = egui::Vec2::new(*w as f32 * scale, *h as f32 * scale);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(egui::RichText::new("Preview").strong());
+            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(preview_size));
+            ui.label(format!("{} x {}", w, h));
+        }
+
+        if let Some(lines) = &cache.text_lines {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for line in lines {
+                        ui.label(egui::RichText::new(line.as_str()).monospace().size(11.0));
+                    }
+                    if cache.text_truncated {
+                        ui.label(egui::RichText::new("...").italics());
+                    }
+                });
+        }
+    }
+
+    fn build_preview_cache(ctx: &egui::Context, node: &VNode) -> PreviewCache {
         let ext = node
             .path
             .extension()
@@ -720,51 +813,63 @@ impl FerrisExplorerApp {
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
 
-        if matches!(
+        let image = if matches!(
             ext.as_str(),
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
         ) {
-            if let Ok(img) = image::open(&node.path) {
+            image::open(&node.path).ok().map(|img| {
                 let (w, h) = (img.width(), img.height());
                 let rgba = img.to_rgba8();
-                let pixels = rgba.into_raw();
-                let color_img =
-                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
-                let max_w = ui.available_width().clamp(60.0, 200.0);
-                let scale = (max_w / w as f32).min(200.0 / h as f32).min(1.0);
-                let preview_size = egui::Vec2::new(w as f32 * scale, h as f32 * scale);
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(egui::RichText::new("Preview").strong());
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &rgba.into_raw(),
+                );
                 let texture = ctx.load_texture("preview_img", color_img, Default::default());
-                ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(preview_size));
-                ui.label(format!("{} x {}", w, h));
-            }
-        }
+                (texture, w, h)
+            })
+        } else {
+            None
+        };
 
         let text_extensions = [
             "txt", "rs", "py", "js", "ts", "toml", "json", "md", "css", "html", "xml", "yaml",
             "yml", "sh", "bat", "ini", "cfg", "log", "csv",
         ];
-        if text_extensions.contains(&ext.as_str()) {
-            if let Ok(content) = std::fs::read_to_string(&node.path) {
-                let lines: Vec<&str> = content.lines().take(30).collect();
-                if !lines.is_empty() {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
-                    egui::ScrollArea::vertical()
-                        .max_height(150.0)
-                        .show(ui, |ui| {
-                            for line in &lines {
-                                ui.label(egui::RichText::new(*line).monospace().size(11.0));
-                            }
-                            if content.lines().count() > 30 {
-                                ui.label(egui::RichText::new("...").italics());
-                            }
-                        });
+        let (text_lines, text_truncated) = if text_extensions.contains(&ext.as_str()) {
+            match std::fs::read_to_string(&node.path) {
+                // `by_ref` + one extra `next()` after the first 30 answers
+                // "is there more?" without walking the rest of the file, so
+                // this stays O(30) instead of O(total lines) even for a huge
+                // log file.
+                Ok(content) => {
+                    let mut lines = content.lines();
+                    let taken: Vec<String> = lines.by_ref().take(30).map(String::from).collect();
+                    let truncated = lines.next().is_some();
+                    if taken.is_empty() {
+                        (None, false)
+                    } else {
+                        (Some(taken), truncated)
+                    }
                 }
+                Err(_) => (None, false),
             }
+        } else {
+            (None, false)
+        };
+
+        PreviewCache {
+            path: node.path.clone(),
+            image,
+            text_lines,
+            text_truncated,
         }
     }
+}
+
+/// See [`FerrisExplorerApp::show_file_preview`].
+pub struct PreviewCache {
+    path: PathBuf,
+    image: Option<(egui::TextureHandle, u32, u32)>,
+    text_lines: Option<Vec<String>>,
+    text_truncated: bool,
 }

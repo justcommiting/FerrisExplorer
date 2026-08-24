@@ -13,13 +13,8 @@ impl FerrisExplorerApp {
             match msg {
                 ViewportMessage::Remerge(mut tab) => {
                     tab.refresh(&LocalFileProvider);
-                    self.tabs.push(tab);
+                    self.tabs.push(*tab);
                     self.active_tab_idx = self.tabs.len() - 1;
-                }
-                ViewportMessage::UpdateTab(vp_id, updated_tab) => {
-                    if let Some(pos) = self.detached_tabs.iter().position(|(id, _)| *id == vp_id) {
-                        self.detached_tabs[pos].1 = updated_tab;
-                    }
                 }
                 ViewportMessage::Close(vp_id) => {
                     self.detached_tabs.retain(|(id, _)| *id != vp_id);
