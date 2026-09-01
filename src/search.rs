@@ -8,6 +8,7 @@ pub struct SearchUpdate {
     pub tab: TabId,
     pub query: String,
     pub results: Vec<VNode>,
+    pub error: Option<String>,
 }
 
 /// A parsed search query with optional filters and a text component.
@@ -122,6 +123,15 @@ impl ParsedQuery {
             }
         }
         true
+    }
+
+    /// Drop tokens whose lowercased form matches `drop_if`. Used by filter chips
+    /// so `TYPE:PDF` is removed the same way `type:pdf` is.
+    pub fn strip_filter_tokens(raw: &str, drop_if: impl Fn(&str) -> bool) -> String {
+        raw.split_whitespace()
+            .filter(|t| !drop_if(&t.to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Returns true if there are any active filters beyond plain text.
@@ -363,6 +373,7 @@ pub fn walk_dir_search(
         tab,
         query: query_str,
         results: ranked_snapshot(results, &query),
+        error: None,
     };
     let mut stack = vec![path];
     let mut results: Vec<VNode> = Vec::new();
@@ -572,6 +583,23 @@ mod tests {
         assert!(!q.has_filters());
         // The malformed tokens must not leak into the fuzzy-match text either.
         assert_eq!(q.text, "");
+    }
+
+    #[test]
+    fn strip_filter_tokens_is_case_insensitive() {
+        let raw = "report TYPE:PDF SIZE:>1mb here: leftover";
+        assert_eq!(
+            ParsedQuery::strip_filter_tokens(raw, |t| t.starts_with("type:")),
+            "report SIZE:>1mb here: leftover"
+        );
+        assert_eq!(
+            ParsedQuery::strip_filter_tokens(raw, |t| t.starts_with("size:>")),
+            "report TYPE:PDF here: leftover"
+        );
+        assert_eq!(
+            ParsedQuery::strip_filter_tokens(raw, |t| t.starts_with("here:")),
+            "report TYPE:PDF SIZE:>1mb leftover"
+        );
     }
 
     #[test]

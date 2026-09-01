@@ -30,10 +30,13 @@ fn queue_dir_sizes<'a>(
 }
 
 impl FerrisExplorerApp {
-    pub fn show_file_list(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
+    pub fn show_file_list(&mut self, ctx: &egui::Context, _provider: &LocalFileProvider) {
         let active_idx = self.active_tab_idx;
 
         let is_searching = self.tabs[active_idx].is_searching();
+        let listing_in_progress = self.tabs[active_idx].listing_in_progress;
+        let listing_error = self.tabs[active_idx].listing_error.clone();
+        let search_error = self.tabs[active_idx].search_error.clone();
         let header_text = if is_searching {
             format!(
                 "Search: '{}' -- {} results",
@@ -50,11 +53,6 @@ impl FerrisExplorerApp {
         let sort_col = self.tabs[active_idx].sort_column.clone();
         let sort_dir = self.tabs[active_idx].sort_direction.clone();
 
-        // Borrow the listing rather than deep-cloning every `VNode` (two
-        // `String`s and a `PathBuf` each) on every single frame -- this ran
-        // unconditionally regardless of whether anything actually changed,
-        // so a large directory paid a full clone-and-resort 60 times a
-        // second just to keep the same handful of rows on screen.
         let mut sorted_items: Vec<&VNode> = self.tabs[active_idx].display_items().iter().collect();
         Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
@@ -98,23 +96,40 @@ impl FerrisExplorerApp {
             ui.add_space(4.0);
 
             if sorted_items.is_empty() {
-                if is_searching {
-                    ui.label(egui::RichText::new("No matching files found.").weak());
+                if listing_in_progress {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading...");
+                    });
+                } else if let Some(err) = &listing_error {
+                    ui.colored_label(egui::Color32::RED, format!("Cannot read folder: {err}"));
+                } else if is_searching {
+                    if let Some(err) = &search_error {
+                        ui.colored_label(egui::Color32::RED, format!("Search failed: {err}"));
+                    } else {
+                        ui.label(egui::RichText::new("No matching files found.").weak());
+                    }
                 } else {
                     ui.label(egui::RichText::new("This folder is empty.").weak());
                 }
                 return;
             }
 
+            let show_location = is_searching;
             let total_width = ui.available_width().max(400.0);
-            let raw_name = (total_width * 0.45).max(120.0);
-            let raw_size = (total_width * 0.15).max(60.0);
-            let raw_mod = (total_width * 0.22).max(80.0);
-            let raw_kind = (total_width * 0.18).max(60.0);
+            let raw_name = if show_location {
+                (total_width * 0.32).max(100.0)
+            } else {
+                (total_width * 0.45).max(120.0)
+            };
+            let raw_size = (total_width * 0.12).max(60.0);
+            let raw_mod = (total_width * 0.18).max(80.0);
+            let raw_kind = (total_width * 0.14).max(60.0);
+            let raw_loc = (total_width * 0.24).max(80.0);
 
             let current_modifiers = ui.ctx().input(|i| i.modifiers);
 
-            egui_extras::TableBuilder::new(ui)
+            let mut table = egui_extras::TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -137,7 +152,15 @@ impl FerrisExplorerApp {
                     egui_extras::Column::initial(raw_kind)
                         .at_least(60.0)
                         .clip(true),
-                )
+                );
+            if show_location {
+                table = table.column(
+                    egui_extras::Column::initial(raw_loc)
+                        .at_least(80.0)
+                        .clip(true),
+                );
+            }
+            table
                 .sense(egui::Sense::click())
                 .header(26.0, |mut header| {
                     header.col(|ui| {
@@ -179,10 +202,12 @@ impl FerrisExplorerApp {
                     header.col(|ui| {
                         ui.label(egui::RichText::new("Kind").strong());
                     });
+                    if show_location {
+                        header.col(|ui| {
+                            ui.label(egui::RichText::new("Location").strong());
+                        });
+                    }
                 })
-                // Virtualized: only the rows actually on screen are built.
-                // Laying out every row meant a 10,000-entry directory ran
-                // 10,000 row closures per frame.
                 .body(|body| {
                     body.rows(ROW_HEIGHT, sorted_items.len(), |mut row| {
                         let node = sorted_items[row.index()];
@@ -234,6 +259,17 @@ impl FerrisExplorerApp {
                                 );
                             });
 
+                            if show_location {
+                                row.col(|ui| {
+                                    let loc = node
+                                        .path
+                                        .parent()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    ui.add(egui::Label::new(loc).truncate());
+                                });
+                            }
+
                             let response = row.response();
                             if response.clicked() {
                                 let modifiers = current_modifiers;
@@ -246,7 +282,7 @@ impl FerrisExplorerApp {
                                 }
                             }
                             if response.double_clicked() {
-                                if node.is_dir {
+                                if crate::core::is_navigable_directory(node) {
                                     navigate_to = Some(node.path.clone());
                                 } else {
                                     launch_path = Some(node.path.clone());
@@ -255,11 +291,12 @@ impl FerrisExplorerApp {
 
                             let node_path = node.path.clone();
                             let node_is_dir = node.is_dir;
+                            let node_navigable = crate::core::is_navigable_directory(node);
                             let node_is_also_selected = is_selected;
                             let selected_count_snapshot = selected_paths.len();
                             response.context_menu(|ui| {
                                 if ui.button("Open").clicked() {
-                                    if node_is_dir {
+                                    if node_navigable {
                                         navigate_to = Some(node_path.clone());
                                     } else {
                                         launch_path = Some(node_path.clone());
@@ -354,7 +391,8 @@ impl FerrisExplorerApp {
             }
         }
         if let Some(path) = navigate_to {
-            self.tabs[active_idx].navigate_to(path, provider);
+            let id = self.tabs[active_idx].id;
+            self.navigate_tab(id, path);
         }
         if let Some(path) = launch_path {
             FerrisExplorerApp::launch_file(&path);

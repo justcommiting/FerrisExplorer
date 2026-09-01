@@ -1,4 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use crate::analyzer::TreemapNode;
 use crate::core::{LocalFileProvider, VNode};
@@ -40,12 +44,18 @@ pub struct Tab {
 
     // Search state
     pub search_results: Vec<VNode>,
-    pub search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub search_cancel: Option<Arc<AtomicBool>>,
+    pub search_error: Option<String>,
 
     // Storage analysis state
     pub analyzing: bool,
     pub analyzer_result: Option<TreemapNode>,
     pub analyzer_target: Option<PathBuf>,
+    pub analyzer_cancel: Option<Arc<AtomicBool>>,
+
+    /// Set when `list_dir` fails so an unreadable folder is not painted as empty.
+    pub listing_error: Option<String>,
+    pub listing_in_progress: bool,
 }
 
 impl Tab {
@@ -62,9 +72,13 @@ impl Tab {
             sort_direction: SortDirection::Ascending,
             search_results: Vec::new(),
             search_cancel: None,
+            search_error: None,
             analyzing: false,
             analyzer_result: None,
             analyzer_target: None,
+            analyzer_cancel: None,
+            listing_error: None,
+            listing_in_progress: false,
         }
     }
 
@@ -76,6 +90,12 @@ impl Tab {
     /// Returns true if a search query is active for this tab.
     pub fn is_searching(&self) -> bool {
         !self.search_query.is_empty()
+    }
+
+    /// Select every row currently shown in the file list (search hits, not
+    /// the whole folder, when a query is active).
+    pub fn select_all_visible(&mut self) {
+        self.selected_nodes = self.display_items().to_vec();
     }
 
     /// The rows the file list should render: the search results when a query
@@ -102,39 +122,85 @@ impl Tab {
         }
     }
 
-    /// Re-read the current directory from disk, clear selection and analysis.
-    ///
-    /// `provider` is accepted so call sites keep reading as provider-driven,
-    /// but the local listing runs synchronously: this is called from the UI
-    /// thread, so spinning up an executor to await it bought nothing.
-    pub fn refresh(&mut self, _provider: &LocalFileProvider) {
-        self.items = crate::core::list_dir(&self.current_dir).unwrap_or_default();
+    /// Clear selection, in-flight analysis, and search when the directory changes.
+    fn reset_transient_state(&mut self) {
         self.selected_nodes.clear();
         self.last_selected_path = None;
         self.analyzer_result = None;
         self.analyzing = false;
-
-        // Cancel any in-flight search when the directory changes.
+        self.analyzer_target = None;
         self.cancel_search();
+        self.cancel_scan();
+        self.listing_error = None;
+        self.listing_in_progress = true;
+        self.items.clear();
     }
 
-    /// Accept a batch of background search results if they still answer the
-    /// query this tab is showing. Returns whether they were applied.
-    ///
-    /// A crawl keeps running after the user edits the query, so late batches
-    /// for a superseded query must be discarded rather than displayed.
-    pub fn apply_search_results(&mut self, query: &str, results: Vec<VNode>) -> bool {
+    /// Start an asynchronous listing: clear the current rows and wait for
+    /// [`Self::apply_listing`]. Used by the UI so a slow mount does not stall
+    /// the frame thread.
+    pub fn begin_async_listing(&mut self) {
+        self.reset_transient_state();
+    }
+
+    /// Re-read the current directory from disk, clear selection and analysis.
+    pub fn refresh(&mut self, _provider: &LocalFileProvider) {
+        self.reset_transient_state();
+        self.load_listing_sync();
+    }
+
+    pub fn load_listing_sync(&mut self) {
+        match crate::core::list_dir(&self.current_dir) {
+            Ok(items) => {
+                self.items = items;
+                self.listing_error = None;
+            }
+            Err(e) => {
+                self.items.clear();
+                self.listing_error = Some(e.to_string());
+            }
+        }
+        self.listing_in_progress = false;
+    }
+
+    /// Accept a background directory listing if this tab still shows `path`.
+    pub fn apply_listing(&mut self, path: &Path, result: Result<Vec<VNode>, String>) -> bool {
+        if self.current_dir != path {
+            return false;
+        }
+        match result {
+            Ok(items) => {
+                self.items = items;
+                self.listing_error = None;
+            }
+            Err(e) => {
+                self.items.clear();
+                self.listing_error = Some(e);
+            }
+        }
+        self.listing_in_progress = false;
+        true
+    }
+
+    pub fn apply_search_update(
+        &mut self,
+        query: &str,
+        results: Vec<VNode>,
+        error: Option<String>,
+    ) -> bool {
         if self.search_query != query {
             return false;
         }
         self.search_results = results;
+        self.search_error = error;
         true
     }
 
-    /// Accept a completed folder scan if this tab is still pointed at the
-    /// directory that was scanned. Returns whether it was applied.
+    /// Accept a completed folder scan only if this tab is still waiting on
+    /// that target. `refresh` / `navigate_to` clear `analyzer_target` so a
+    /// late result cannot paint onto a different directory.
     pub fn apply_scan_result(&mut self, target: &Path, result: TreemapNode) -> bool {
-        if self.analyzer_target.as_deref() != Some(target) {
+        if !self.analyzing || self.analyzer_target.as_deref() != Some(target) {
             return false;
         }
         self.analyzer_result = Some(result);
@@ -145,24 +211,38 @@ impl Tab {
     /// Cancel any running background search and clear results.
     pub fn cancel_search(&mut self) {
         self.search_results.clear();
+        self.search_error = None;
         if let Some(cancel) = &self.search_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
         }
         self.search_cancel = None;
     }
 
-    /// Navigate to a new directory: update path, clear search, and refresh.
-    pub fn navigate_to(&mut self, path: PathBuf, provider: &LocalFileProvider) {
-        self.search_query.clear();
-        self.search_results.clear();
-        self.current_dir = path;
-        self.refresh(provider);
+    /// Signal the in-flight folder scan (if any) to stop. Does not wait.
+    pub fn cancel_scan(&mut self) {
+        if let Some(cancel) = &self.analyzer_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.analyzer_cancel = None;
+    }
+
+    /// Cancel background work owned by this tab. Called when the tab is closed.
+    /// Not implemented as `Drop`: `Tab` is cloned when a detached window merges
+    /// back, and dropping the clone must not cancel the surviving tab's work.
+    pub fn shutdown(&mut self) {
+        self.cancel_search();
+        self.cancel_scan();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::LocalFileProvider;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     fn node(name: &str) -> VNode {
         VNode {
@@ -205,6 +285,16 @@ mod tests {
     }
 
     #[test]
+    fn select_all_visible_uses_search_results_not_the_full_listing() {
+        let mut tab = tab_with(3);
+        tab.search_query = "f1".to_string();
+        tab.search_results = vec![node("f1")];
+        tab.select_all_visible();
+        assert_eq!(tab.selected_nodes.len(), 1);
+        assert_eq!(tab.selected_nodes[0].name, "f1");
+    }
+
+    #[test]
     fn display_items_shows_no_results_for_a_query_that_matched_nothing() {
         let mut tab = tab_with(3);
         tab.search_query = "nothing".to_string();
@@ -244,7 +334,7 @@ mod tests {
         let mut tab = tab_with(0);
         tab.search_query = "main".to_string();
 
-        assert!(tab.apply_search_results("main", vec![node("main.rs")]));
+        assert!(tab.apply_search_update("main", vec![node("main.rs")], None));
         assert_eq!(tab.search_results.len(), 1);
     }
 
@@ -255,15 +345,15 @@ mod tests {
         tab.search_results = vec![node("kept.rs")];
 
         // A crawl for the previous query finishes after the user retyped.
-        assert!(!tab.apply_search_results("older", vec![node("stale.rs")]));
+        assert!(!tab.apply_search_update("older", vec![node("stale.rs")], None));
         assert_eq!(tab.search_results.len(), 1);
         assert_eq!(tab.search_results[0].name, "kept.rs");
     }
 
     #[test]
     fn scan_result_is_applied_for_the_directory_still_being_shown() {
-        let mut tab = tab_with(0);
         let target = PathBuf::from("/tmp/scanned");
+        let mut tab = Tab::new(target.clone());
         tab.analyzing = true;
         tab.analyzer_target = Some(target.clone());
 
@@ -283,6 +373,74 @@ mod tests {
         assert!(tab.analyzer_result.is_none());
         // Still waiting on the scan it actually cares about.
         assert!(tab.analyzing);
+    }
+
+    #[test]
+    fn scan_result_is_discarded_after_navigate_to() {
+        let tmp = crate::testutil::TempDir::new("scan_nav");
+        let from = tmp.dir("from");
+        let to = tmp.dir("to");
+        let mut tab = Tab::new(from.clone());
+        tab.refresh(&LocalFileProvider);
+        tab.analyzing = true;
+        tab.analyzer_target = Some(from.clone());
+
+        tab.search_query.clear();
+        tab.search_results.clear();
+        tab.search_error = None;
+        tab.current_dir = to;
+        tab.begin_async_listing();
+
+        assert!(
+            !tab.apply_scan_result(&from, treemap("from", 42)),
+            "a scan for the previous directory must not land after navigating away"
+        );
+        assert!(tab.analyzer_result.is_none());
+        assert!(!tab.analyzing);
+        assert!(tab.analyzer_target.is_none());
+    }
+
+    #[test]
+    fn refresh_on_a_missing_directory_records_an_error() {
+        let tmp = crate::testutil::TempDir::new("missing_list");
+        let mut tab = Tab::new(tmp.path().join("nope"));
+        tab.refresh(&LocalFileProvider);
+        assert!(tab.items.is_empty());
+        assert!(tab.listing_error.is_some());
+        assert!(!tab.listing_in_progress);
+    }
+
+    #[test]
+    fn apply_listing_for_a_stale_path_is_discarded() {
+        let mut tab = Tab::new(PathBuf::from("/tmp/now"));
+        tab.listing_in_progress = true;
+        assert!(!tab.apply_listing(Path::new("/tmp/old"), Ok(vec![node("stale")])));
+        assert!(tab.items.is_empty());
+        assert!(tab.listing_in_progress);
+    }
+
+    #[test]
+    fn apply_listing_records_an_error_instead_of_an_empty_folder() {
+        let mut tab = Tab::new(PathBuf::from("/tmp/now"));
+        tab.listing_in_progress = true;
+        assert!(tab.apply_listing(Path::new("/tmp/now"), Err("permission denied".into())));
+        assert!(tab.items.is_empty());
+        assert_eq!(tab.listing_error.as_deref(), Some("permission denied"));
+        assert!(!tab.listing_in_progress);
+    }
+
+    #[test]
+    fn shutdown_signals_search_and_scan_workers() {
+        let search = Arc::new(AtomicBool::new(false));
+        let scan = Arc::new(AtomicBool::new(false));
+        let mut tab = tab_with(0);
+        tab.search_cancel = Some(search.clone());
+        tab.analyzer_cancel = Some(scan.clone());
+        tab.shutdown();
+        assert!(search.load(Ordering::Relaxed));
+        assert!(scan.load(Ordering::Relaxed));
+        assert!(tab.search_cancel.is_none());
+        assert!(tab.analyzer_cancel.is_none());
     }
 
     #[test]

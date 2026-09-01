@@ -189,11 +189,23 @@ impl FerrisExplorerApp {
         }
     }
 
+    /// Arguments for `cmd /C start` so a path with spaces is not treated as a
+    /// window title, and the path is a separate argv token rather than
+    /// interpolated into a shell line.
+    pub fn windows_start_args(path: &Path) -> Vec<std::ffi::OsString> {
+        vec![
+            "/C".into(),
+            "start".into(),
+            "".into(),
+            path.as_os_str().to_os_string(),
+        ]
+    }
+
     pub fn launch_file(path: &Path) {
         let result = match std::env::consts::OS {
             "macos" => std::process::Command::new("open").arg(path).spawn(),
             "windows" => std::process::Command::new("cmd")
-                .args(["/C", "start", &path.to_string_lossy()])
+                .args(Self::windows_start_args(path))
                 .spawn(),
             _ => std::process::Command::new("xdg-open").arg(path).spawn(),
         };
@@ -310,6 +322,16 @@ mod tests {
         assert_eq!(format_timestamp_at(0, now), "--");
         // A clock-skewed future mtime must not underflow into a huge age.
         assert_eq!(format_timestamp_at(now + 30 * SECS_PER_DAY, now), "Today");
+    }
+
+    #[test]
+    fn windows_start_uses_empty_title_and_a_separate_path_arg() {
+        let path = Path::new(r"C:\Program Files\app.exe");
+        let args = FerrisExplorerApp::windows_start_args(path);
+        assert_eq!(args[0], "/C");
+        assert_eq!(args[1], "start");
+        assert_eq!(args[2], "");
+        assert_eq!(args[3], path);
     }
 
     #[test]

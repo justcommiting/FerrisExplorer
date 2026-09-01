@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::messages::ViewportMessage;
+use crate::app::messages::{DeleteUpdate, ListingUpdate, OverlaySearchUpdate, ViewportMessage};
 use crate::app::persistence::IndexStatus;
 use crate::app::workers::{
     AnalyzerWorker, DirSizeWorker, DirectorySizeState, IndexWorker, SpaceHoggerWorker,
@@ -17,6 +17,7 @@ use crate::core::{LocalFileProvider, VNode};
 use crate::db::DbManager;
 use crate::search::{filter_and_rank, ParsedQuery, SearchUpdate};
 use crate::tab::{Tab, TabId};
+use crate::ui::panels::PreviewJob;
 
 pub struct FerrisExplorerApp {
     pub(crate) tabs: Vec<Tab>,
@@ -27,6 +28,13 @@ pub struct FerrisExplorerApp {
     pub(crate) rx: std::sync::mpsc::Receiver<ViewportMessage>,
     pub(crate) search_tx: std::sync::mpsc::Sender<SearchUpdate>,
     pub(crate) search_rx: std::sync::mpsc::Receiver<SearchUpdate>,
+    pub(crate) listing_tx: std::sync::mpsc::Sender<ListingUpdate>,
+    pub(crate) listing_rx: std::sync::mpsc::Receiver<ListingUpdate>,
+    pub(crate) overlay_tx: std::sync::mpsc::Sender<OverlaySearchUpdate>,
+    pub(crate) overlay_rx: std::sync::mpsc::Receiver<OverlaySearchUpdate>,
+    pub(crate) overlay_gen: u64,
+    pub(crate) delete_rx: Option<std::sync::mpsc::Receiver<DeleteUpdate>>,
+    pub(crate) delete_in_progress: bool,
 
     pub(crate) indexing_status: String,
     pub(crate) indexing_in_progress: bool,
@@ -63,12 +71,10 @@ pub struct FerrisExplorerApp {
     pub(crate) overlay_last_query: String,
     pub(crate) overlay_results: Vec<VNode>,
     pub(crate) overlay_selected_idx: usize,
+    pub(crate) overlay_in_progress: bool,
 
-    /// Decoded texture / text lines for the currently selected file in the
-    /// details panel, keyed by path. `show_file_preview` used to decode the
-    /// image and re-read the text file from scratch on every frame the
-    /// selection was held.
     pub(crate) preview_cache: Option<crate::ui::panels::PreviewCache>,
+    pub(crate) preview_job: Option<PreviewJob>,
 }
 
 impl FerrisExplorerApp {
@@ -81,6 +87,8 @@ impl FerrisExplorerApp {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let (search_tx, search_rx) = std::sync::mpsc::channel();
+        let (listing_tx, listing_rx) = std::sync::mpsc::channel();
+        let (overlay_tx, overlay_rx) = std::sync::mpsc::channel();
 
         let indexing_status = IndexStatus::compute();
 
@@ -93,6 +101,13 @@ impl FerrisExplorerApp {
             rx,
             search_tx,
             search_rx,
+            listing_tx,
+            listing_rx,
+            overlay_tx,
+            overlay_rx,
+            overlay_gen: 0,
+            delete_rx: None,
+            delete_in_progress: false,
 
             indexing_status,
             indexing_in_progress: false,
@@ -120,7 +135,9 @@ impl FerrisExplorerApp {
             overlay_last_query: String::new(),
             overlay_results: Vec::new(),
             overlay_selected_idx: 0,
+            overlay_in_progress: false,
             preview_cache: None,
+            preview_job: None,
         }
     }
 }
@@ -170,7 +187,7 @@ impl FerrisExplorerApp {
     pub(crate) fn handle_keyboard_shortcuts(
         &mut self,
         ctx: &egui::Context,
-        provider: &LocalFileProvider,
+        _provider: &LocalFileProvider,
     ) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
             self.show_overlay = !self.show_overlay;
@@ -195,16 +212,17 @@ impl FerrisExplorerApp {
         if self.tabs.len() > 1
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W))
         {
-            self.tabs.remove(self.active_tab_idx);
-            if self.active_tab_idx >= self.tabs.len() {
-                self.active_tab_idx = self.tabs.len() - 1;
-            }
+            self.close_docked_tab(self.active_tab_idx);
         }
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
-            let tab = &mut self.tabs[self.active_tab_idx];
-            if let Some(parent) = tab.current_dir.parent() {
-                tab.navigate_to(parent.to_path_buf(), provider);
+            let parent = self.tabs[self.active_tab_idx]
+                .current_dir
+                .parent()
+                .map(|p| p.to_path_buf());
+            if let Some(parent) = parent {
+                let id = self.tabs[self.active_tab_idx].id;
+                self.navigate_tab(id, parent);
             }
         }
 
@@ -221,8 +239,7 @@ impl FerrisExplorerApp {
         }
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
-            let tab = &mut self.tabs[self.active_tab_idx];
-            tab.selected_nodes = tab.items.clone();
+            self.tabs[self.active_tab_idx].select_all_visible();
         }
     }
 }
@@ -238,47 +255,138 @@ impl FerrisExplorerApp {
 
         let db = IndexStatus::db_path();
         let mut parsed = ParsedQuery::parse(&tab.search_query);
-        if parsed.scope_current_dir {
-            parsed.scope_path = Some(tab.current_dir.clone());
-        }
+        // Main-bar search is always scoped to the current folder tree. The
+        // global overlay is the entry point for a whole-index query.
+        parsed.scope_path = Some(tab.current_dir.clone());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        if db.exists() {
-            // Run off the UI thread, same as the no-index walk below: this
-            // used to call `query_disk_index` inline here, blocking the
-            // render thread on a SQLite round trip on *every keystroke*
-            // (`show_navigation_bar` triggers a search on every `changed()`
-            // event). `SearchUpdate`/`apply_search_results` already discard
-            // a result that lands after the query has moved on, so a
-            // fast-typing user just gets the last keystroke's answer rather
-            // than stalling on every one of them.
-            let tab_id = tab.id;
-            let tx = self.search_tx.clone();
-            let query_id = tab.search_query.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tab.search_cancel = Some(cancel.clone());
+        let tab_id = tab.id;
+        let tx = self.search_tx.clone();
+        let query_id = tab.search_query.clone();
+
+        let index_ready = db.exists() && !self.indexing_in_progress;
+        if index_ready {
             std::thread::spawn(move || {
-                if let Ok(res) = DbManager::query_disk_index(&db, &parsed) {
-                    let results = filter_and_rank(res, &parsed, now);
-                    let _ = tx.send(SearchUpdate {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let outcome = DbManager::query_disk_index(&db, &parsed);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let update = match outcome {
+                    Ok(res) => SearchUpdate {
                         tab: tab_id,
                         query: query_id,
-                        results,
-                    });
-                }
+                        results: filter_and_rank(res, &parsed, now),
+                        error: None,
+                    },
+                    Err(e) => SearchUpdate {
+                        tab: tab_id,
+                        query: query_id,
+                        results: Vec::new(),
+                        error: Some(e.to_string()),
+                    },
+                };
+                let _ = tx.send(update);
             });
         } else {
-            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            tab.search_cancel = Some(cancel.clone());
             let root = tab.current_dir.clone();
-            let tab_id = tab.id;
-            let tx = self.search_tx.clone();
-            let query_id = tab.search_query.clone();
             std::thread::spawn(move || {
                 crate::search::walk_dir_search(root, parsed, cancel, tx, tab_id, query_id);
             });
         }
+    }
+
+    pub(crate) fn schedule_listing(&mut self, tab_id: TabId) {
+        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        let path = tab.current_dir.clone();
+        let tx = self.listing_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::core::list_dir(&path).map_err(|e| e.to_string());
+            let _ = tx.send(ListingUpdate {
+                tab: tab_id,
+                path,
+                result,
+            });
+        });
+    }
+
+    pub(crate) fn navigate_tab(&mut self, tab_id: TabId, path: std::path::PathBuf) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.search_query.clear();
+            tab.search_results.clear();
+            tab.search_error = None;
+            tab.current_dir = path;
+            tab.begin_async_listing();
+        }
+        self.schedule_listing(tab_id);
+    }
+
+    pub(crate) fn close_docked_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs[idx].shutdown();
+        self.tabs.remove(idx);
+        if self.active_tab_idx >= self.tabs.len() {
+            self.active_tab_idx = self.tabs.len().saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn evict_unused_dir_sizes(&mut self) {
+        let mut live = std::collections::HashSet::new();
+        for tab in self
+            .tabs
+            .iter()
+            .chain(self.detached_tabs.iter().map(|(_, t)| t))
+        {
+            for node in tab.items.iter().chain(tab.search_results.iter()) {
+                if node.is_dir {
+                    live.insert(node.path.clone());
+                }
+            }
+        }
+        self.dir_sizes.retain(|path, _| live.contains(path));
+    }
+
+    pub(crate) fn request_overlay_search(&mut self) {
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+        let gen = self.overlay_gen;
+        let query = self.overlay_query.clone();
+        self.overlay_in_progress = !query.is_empty();
+        if query.is_empty() {
+            self.overlay_results.clear();
+            return;
+        }
+        let db = IndexStatus::db_path();
+        let tx = self.overlay_tx.clone();
+        std::thread::spawn(move || {
+            let parsed = ParsedQuery::parse(&query);
+            let results = if db.exists() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                DbManager::query_disk_index(&db, &parsed)
+                    .map(|res| filter_and_rank(res, &parsed, now))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(OverlaySearchUpdate {
+                gen,
+                query,
+                results,
+            });
+        });
     }
 
     /// Look up a tab by id across both docked and detached tabs.

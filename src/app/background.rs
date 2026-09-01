@@ -17,16 +17,47 @@ impl FerrisExplorerApp {
                     self.active_tab_idx = self.tabs.len() - 1;
                 }
                 ViewportMessage::Close(vp_id) => {
-                    self.detached_tabs.retain(|(id, _)| *id != vp_id);
+                    if let Some(pos) = self.detached_tabs.iter().position(|(id, _)| *id == vp_id) {
+                        self.detached_tabs[pos].1.shutdown();
+                        self.detached_tabs.remove(pos);
+                    }
                 }
             }
         }
 
-        // Progressive search results, delivered to the tab that asked for them.
         while let Ok(update) = self.search_rx.try_recv() {
             if let Some(tab) = self.tab_by_id_mut(update.tab) {
-                tab.apply_search_results(&update.query, update.results);
+                tab.apply_search_update(&update.query, update.results, update.error);
             }
+        }
+
+        while let Ok(update) = self.listing_rx.try_recv() {
+            if let Some(tab) = self.tab_by_id_mut(update.tab) {
+                tab.apply_listing(&update.path, update.result);
+            }
+        }
+
+        while let Ok(update) = self.overlay_rx.try_recv() {
+            if update.gen == self.overlay_gen && update.query == self.overlay_query {
+                self.overlay_results = update.results;
+                self.overlay_in_progress = false;
+            }
+        }
+
+        let delete_done = self.delete_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(update) = delete_done {
+            self.delete_in_progress = false;
+            self.delete_rx = None;
+            self.confirm_delete = None;
+            if let Err(e) = update.result {
+                eprintln!("Delete failed: {e}");
+            }
+            if let Some(tab) = self.tab_by_id_mut(update.tab) {
+                tab.selected_nodes.clear();
+                tab.last_selected_path = None;
+                tab.begin_async_listing();
+            }
+            self.schedule_listing(update.tab);
         }
 
         // Space hogger completion
@@ -65,9 +96,11 @@ impl FerrisExplorerApp {
                     for tab in &mut self.tabs {
                         Self::update_node_size(&mut tab.items, &path, size);
                         Self::update_node_size(&mut tab.search_results, &path, size);
+                        Self::update_node_size(&mut tab.selected_nodes, &path, size);
                     }
                     for (_, tab) in &mut self.detached_tabs {
                         Self::update_node_size(&mut tab.items, &path, size);
+                        Self::update_node_size(&mut tab.selected_nodes, &path, size);
                     }
                 }
                 Err(_) => {
@@ -103,6 +136,19 @@ impl FerrisExplorerApp {
                 self.index_worker = None;
             }
         }
+
+        let preview_done = self.preview_job.as_ref().and_then(|job| {
+            job.rx
+                .try_recv()
+                .ok()
+                .map(|decoded| (job.path.clone(), decoded))
+        });
+        if let Some((path, decoded)) = preview_done {
+            self.preview_job = None;
+            self.preview_cache = Some(crate::ui::panels::PreviewCache::from_decoded(path, decoded));
+        }
+
+        self.evict_unused_dir_sizes();
     }
 
     fn update_node_size(nodes: &mut [VNode], path: &PathBuf, size: u64) {

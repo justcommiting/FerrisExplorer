@@ -138,8 +138,9 @@ impl IndexWorker {
 
         std::thread::spawn(move || {
             if db.exists() {
-                if let Err(e) = std::fs::remove_file(&db) {
-                    eprintln!("Failed to remove old index: {e}");
+                if let Err(e) = crate::db::remove_index_files(&db) {
+                    let _ = d_tx.send(Err(format!("Failed to remove old index: {e}")));
+                    return;
                 }
             }
             let res = DbManager::index_multiple_to_sqlite(&db, &roots, cancel_clone, p_tx)
@@ -230,11 +231,11 @@ pub struct AnalyzerWorker {
 }
 
 impl AnalyzerWorker {
-    pub fn start(tab: TabId, path: PathBuf) -> Self {
+    pub fn start(tab: TabId, path: PathBuf, cancel: Arc<AtomicBool>) -> Self {
         let (tx, rx) = mpsc::channel();
         let target = path.clone();
         std::thread::spawn(move || {
-            let res = StorageAnalyzer::scan_directory_parallel(&path);
+            let res = StorageAnalyzer::scan_directory(&path, &cancel);
             let _ = tx.send(res);
         });
         Self {

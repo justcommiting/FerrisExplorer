@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use crate::app::messages::DeleteUpdate;
 use crate::app::persistence::{IndexStatus, SavedSearchesStore, SearchHistoryStore};
 use crate::app::FerrisExplorerApp;
-use crate::core::{FileProvider, LocalFileProvider, VNode};
+use crate::core::{LocalFileProvider, VNode};
 use crate::db::DbManager;
 use crate::search::ParsedQuery;
 use crate::sys;
@@ -74,10 +75,7 @@ impl FerrisExplorerApp {
                 }
 
                 if let Some(idx) = tab_to_close {
-                    self.tabs.remove(idx);
-                    if self.active_tab_idx >= self.tabs.len() {
-                        self.active_tab_idx = self.tabs.len() - 1;
-                    }
+                    self.close_docked_tab(idx);
                 }
 
                 if let Some(idx) = tab_to_detach {
@@ -107,9 +105,13 @@ impl FerrisExplorerApp {
     pub fn show_navigation_bar(
         &mut self,
         ctx: &egui::Context,
-        provider: &LocalFileProvider,
+        _provider: &LocalFileProvider,
         triggered_search: &mut bool,
     ) {
+        let mut navigate_to: Option<PathBuf> = None;
+        let active_idx = self.active_tab_idx;
+        let tab_id = self.tabs[active_idx].id;
+
         egui::TopBottomPanel::top("navigation_bar").show(ctx, |ui| {
             let tab = &mut self.tabs[self.active_tab_idx];
 
@@ -125,7 +127,7 @@ impl FerrisExplorerApp {
                     .clicked()
                 {
                     if let Some(parent) = tab.current_dir.parent() {
-                        tab.navigate_to(parent.to_path_buf(), provider);
+                        navigate_to = Some(parent.to_path_buf());
                     }
                 }
 
@@ -147,7 +149,7 @@ impl FerrisExplorerApp {
                     let target = build_path.clone();
 
                     if ui.selectable_label(false, segment).clicked() {
-                        tab.navigate_to(target, provider);
+                        navigate_to = Some(target);
                         break;
                     }
                 }
@@ -160,10 +162,10 @@ impl FerrisExplorerApp {
                             .id(egui::Id::new("search_input")),
                     );
 
-                    if search_resp.changed()
-                        || (search_resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
+                    if search_resp.changed() {
+                        *triggered_search = true;
+                    }
+                    if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         SearchHistoryStore::push(
                             &mut self.search_history,
                             tab.search_query.clone(),
@@ -224,52 +226,42 @@ impl FerrisExplorerApp {
 
                         if let Some(ref ext) = parsed.ext {
                             if ui.selectable_label(false, format!("{} [x]", ext)).clicked() {
-                                query = query
-                                    .replace(&format!("type:{}", ext), "")
-                                    .trim()
-                                    .to_string();
+                                let needle = format!("type:{ext}");
+                                query = ParsedQuery::strip_filter_tokens(&query, |t| t == needle);
                             }
                         }
                         if let Some(min) = parsed.min_size {
                             let label = format!(">{} [x]", FerrisExplorerApp::format_size(min));
                             if ui.selectable_label(false, &label).clicked() {
-                                query = query
-                                    .split_whitespace()
-                                    .filter(|t| !t.starts_with("size:>"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
+                                query = ParsedQuery::strip_filter_tokens(&query, |t| {
+                                    t.starts_with("size:>")
+                                });
                             }
                         }
                         if let Some(max) = parsed.max_size {
                             let label = format!("<{} [x]", FerrisExplorerApp::format_size(max));
                             if ui.selectable_label(false, &label).clicked() {
-                                query = query
-                                    .split_whitespace()
-                                    .filter(|t| !t.starts_with("size:<"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
+                                query = ParsedQuery::strip_filter_tokens(&query, |t| {
+                                    t.starts_with("size:<")
+                                });
                             }
                         }
                         if let Some(max_age) = parsed.max_age_secs {
                             let days = max_age / 86400;
                             let label = format!("<{}d [x]", days);
                             if ui.selectable_label(false, &label).clicked() {
-                                query = query
-                                    .split_whitespace()
-                                    .filter(|t| !t.starts_with("modified:<"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
+                                query = ParsedQuery::strip_filter_tokens(&query, |t| {
+                                    t.starts_with("modified:<")
+                                });
                             }
                         }
                         if let Some(min_age) = parsed.min_age_secs {
                             let days = min_age / 86400;
                             let label = format!(">{}d [x]", days);
                             if ui.selectable_label(false, &label).clicked() {
-                                query = query
-                                    .split_whitespace()
-                                    .filter(|t| !t.starts_with("modified:>"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
+                                query = ParsedQuery::strip_filter_tokens(&query, |t| {
+                                    t.starts_with("modified:>")
+                                });
                             }
                         }
                         if parsed.scope_current_dir
@@ -278,11 +270,9 @@ impl FerrisExplorerApp {
                                 .on_hover_text("Searching current directory only")
                                 .clicked()
                         {
-                            query = query
-                                .split_whitespace()
-                                .filter(|t| !t.starts_with("here:"))
-                                .collect::<Vec<_>>()
-                                .join(" ");
+                            query = ParsedQuery::strip_filter_tokens(&query, |t| {
+                                t.starts_with("here:")
+                            });
                         }
 
                         if query != tab.search_query {
@@ -293,11 +283,15 @@ impl FerrisExplorerApp {
                 }
             }
         });
+
+        if let Some(path) = navigate_to {
+            self.navigate_tab(tab_id, path);
+        }
     }
 }
 
 impl FerrisExplorerApp {
-    pub fn show_sidebar(&mut self, ctx: &egui::Context, provider: &LocalFileProvider) {
+    pub fn show_sidebar(&mut self, ctx: &egui::Context, _provider: &LocalFileProvider) {
         let mut navigate_to: Option<PathBuf> = None;
         let mut set_search_query: Option<String> = None;
         let mut do_start_indexing = false;
@@ -404,10 +398,12 @@ impl FerrisExplorerApp {
             });
 
         if let Some(path) = navigate_to {
-            self.tabs[active_idx].navigate_to(path, provider);
+            let id = self.tabs[active_idx].id;
+            self.navigate_tab(id, path);
         }
         if let Some(query) = set_search_query {
             self.tabs[active_idx].search_query = query;
+            self.execute_search();
         }
         if do_cancel_indexing {
             if let Some(ref mut worker) = self.index_worker {
@@ -557,20 +553,9 @@ impl FerrisExplorerApp {
                             egui::RichText::new(delete_label).color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(178, 46, 46));
-                        if ui.add(delete_button).clicked() {
+                        if ui.add(delete_button).clicked() && !self.delete_in_progress {
                             let db = IndexStatus::db_path();
                             for (path, is_dir) in targets.iter() {
-                                if let Err(e) = futures::executor::block_on(
-                                    LocalFileProvider.remove(path, *is_dir),
-                                ) {
-                                    eprintln!("Failed to delete '{}': {e}", path.display());
-                                }
-                                if db.exists() {
-                                    if let Err(e) = DbManager::delete_from_index(&db, path) {
-                                        eprintln!("Failed to remove from index: {e}");
-                                    }
-                                }
-                                // Invalidate cached dir sizes for affected directories.
                                 if let Some(parent) = path.parent() {
                                     self.dir_sizes.remove(parent);
                                 }
@@ -578,11 +563,33 @@ impl FerrisExplorerApp {
                                     self.dir_sizes.remove(path);
                                 }
                             }
-                            let tab = &mut self.tabs[self.active_tab_idx];
-                            tab.selected_nodes.clear();
-                            tab.last_selected_path = None;
-                            tab.refresh(&LocalFileProvider);
-                            self.confirm_delete = None;
+                            let tab_id = self.tabs[self.active_tab_idx].id;
+                            let to_delete = targets.clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.delete_rx = Some(rx);
+                            self.delete_in_progress = true;
+                            std::thread::spawn(move || {
+                                let mut first_err = None;
+                                for (path, is_dir) in &to_delete {
+                                    if let Err(e) = delete_path(path, *is_dir) {
+                                        first_err = Some(format!("{}: {e}", path.display()));
+                                        break;
+                                    }
+                                    if db.exists() {
+                                        if let Err(e) = DbManager::delete_from_index(&db, path) {
+                                            eprintln!("Failed to remove from index: {e}");
+                                        }
+                                    }
+                                }
+                                let result = match first_err {
+                                    Some(e) => Err(e),
+                                    None => Ok(()),
+                                };
+                                let _ = tx.send(DeleteUpdate {
+                                    tab: tab_id,
+                                    result,
+                                });
+                            });
                         }
                         if ui.button("Cancel").clicked() {
                             self.confirm_delete = None;
@@ -604,6 +611,17 @@ impl FerrisExplorerApp {
             .default_width(220.0)
             .show(ctx, |ui| {
                 let tab = &mut self.tabs[self.active_tab_idx];
+                let dir_sizes = &self.dir_sizes;
+                let resolve = |node: &VNode| -> u64 {
+                    if node.is_dir {
+                        match dir_sizes.get(&node.path) {
+                            Some(crate::app::workers::DirectorySizeState::Done(s)) => *s,
+                            _ => node.size,
+                        }
+                    } else {
+                        node.size
+                    }
+                };
 
                 ui.add_space(4.0);
                 ui.heading("ℹ  Details");
@@ -638,7 +656,7 @@ impl FerrisExplorerApp {
                     );
                 } else if sel_count > 1 {
                     ui.label(egui::RichText::new(format!("{} items selected", sel_count)).strong());
-                    let total_size: u64 = tab.selected_nodes.iter().map(|n| n.size).sum();
+                    let total_size: u64 = tab.selected_nodes.iter().map(resolve).sum();
                     ui.label(format!(
                         "Total size: {}",
                         FerrisExplorerApp::format_size(total_size)
@@ -682,7 +700,7 @@ impl FerrisExplorerApp {
                     ui.add_space(2.0);
                     ui.label(format!(
                         "Size: {}",
-                        FerrisExplorerApp::format_size(node.size)
+                        FerrisExplorerApp::format_size(resolve(&node))
                     ));
                     ui.label(format!("Kind: {}", FerrisExplorerApp::kind_label(&node)));
                     ui.label(format!(
@@ -699,26 +717,27 @@ impl FerrisExplorerApp {
                             FerrisExplorerApp::launch_file(&node.path);
                         }
                     } else if !tab.analyzing && ui.button("Scan Folder Size").clicked() {
-                        // Guarded on `tab.analyzing` (already shown to the
-                        // user as a spinner below) so that clicking the
-                        // button again before a scan finishes cannot queue a
-                        // second, independent recursive walk for the same
-                        // tab -- `analyzer_workers` has no other dedup, and
-                        // each worker fans out through rayon's shared pool,
-                        // so concurrent scans compete rather than finishing
-                        // any sooner.
                         tab.analyzing = true;
                         tab.analyzer_target = Some(node.path.clone());
                         tab.analyzer_result = None;
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        tab.analyzer_cancel = Some(cancel.clone());
                         self.analyzer_workers
                             .push(crate::app::workers::AnalyzerWorker::start(
                                 tab.id,
                                 node.path.clone(),
+                                cancel,
                             ));
                     }
 
                     if !node.is_dir {
-                        Self::show_file_preview(&mut self.preview_cache, ui, ctx, &node);
+                        Self::show_file_preview(
+                            &mut self.preview_cache,
+                            &mut self.preview_job,
+                            ui,
+                            ctx,
+                            &node,
+                        );
                     }
                 }
 
@@ -755,121 +774,251 @@ impl FerrisExplorerApp {
             });
     }
 
-    /// Decode/read the selected file's preview once and cache it, keyed by
-    /// path. This used to run unconditionally on every frame: a selected
-    /// image was re-decoded and re-uploaded to the GPU as a fresh texture 60
-    /// times a second for as long as it stayed selected, and a selected text
-    /// file was fully re-read from disk (plus a *second* full pass over
-    /// every line just to decide whether to show "...") on the same
-    /// schedule.
     pub fn show_file_preview(
         cache: &mut Option<PreviewCache>,
+        job: &mut Option<PreviewJob>,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         node: &VNode,
     ) {
-        let stale = match cache.as_ref() {
-            Some(c) => c.path != node.path,
-            None => true,
-        };
-        if stale {
-            *cache = Some(Self::build_preview_cache(ctx, node));
-        }
-        let cache = cache.as_ref().expect("just populated above");
+        let path = node.path.clone();
+        let job_stale = job.as_ref().map(|j| j.path != path).unwrap_or(true);
+        let cache_hit = cache.as_ref().is_some_and(|c| c.path == path);
 
-        if let Some((texture, w, h)) = &cache.image {
-            let max_w = ui.available_width().clamp(60.0, 200.0);
-            let scale = (max_w / *w as f32).min(200.0 / *h as f32).min(1.0);
-            let preview_size = egui::Vec2::new(*w as f32 * scale, *h as f32 * scale);
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Preview").strong());
-            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(preview_size));
-            ui.label(format!("{} x {}", w, h));
+        if !cache_hit && job_stale {
+            *cache = None;
+            *job = Some(PreviewJob::start(path.clone()));
         }
 
-        if let Some(lines) = &cache.text_lines {
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
-            egui::ScrollArea::vertical()
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    for line in lines {
-                        ui.label(egui::RichText::new(line.as_str()).monospace().size(11.0));
-                    }
-                    if cache.text_truncated {
-                        ui.label(egui::RichText::new("...").italics());
-                    }
-                });
+        if let Some(cache) = cache.as_mut() {
+            cache.ensure_texture(ctx);
         }
-    }
 
-    fn build_preview_cache(ctx: &egui::Context, node: &VNode) -> PreviewCache {
-        let ext = node
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-
-        let image = if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
-        ) {
-            image::open(&node.path).ok().map(|img| {
-                let (w, h) = (img.width(), img.height());
-                let rgba = img.to_rgba8();
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [w as usize, h as usize],
-                    &rgba.into_raw(),
-                );
-                let texture = ctx.load_texture("preview_img", color_img, Default::default());
-                (texture, w, h)
-            })
-        } else {
-            None
-        };
-
-        let text_extensions = [
-            "txt", "rs", "py", "js", "ts", "toml", "json", "md", "css", "html", "xml", "yaml",
-            "yml", "sh", "bat", "ini", "cfg", "log", "csv",
-        ];
-        let (text_lines, text_truncated) = if text_extensions.contains(&ext.as_str()) {
-            match std::fs::read_to_string(&node.path) {
-                // `by_ref` + one extra `next()` after the first 30 answers
-                // "is there more?" without walking the rest of the file, so
-                // this stays O(30) instead of O(total lines) even for a huge
-                // log file.
-                Ok(content) => {
-                    let mut lines = content.lines();
-                    let taken: Vec<String> = lines.by_ref().take(30).map(String::from).collect();
-                    let truncated = lines.next().is_some();
-                    if taken.is_empty() {
-                        (None, false)
-                    } else {
-                        (Some(taken), truncated)
-                    }
-                }
-                Err(_) => (None, false),
+        if cache.as_ref().is_some_and(|c| c.path == path) {
+            let cache = cache.as_ref().unwrap();
+            if let Some((texture, w, h)) = &cache.texture {
+                let max_w = ui.available_width().clamp(60.0, 200.0);
+                let scale = (max_w / *w as f32).min(200.0 / *h as f32).min(1.0);
+                let preview_size = egui::Vec2::new(*w as f32 * scale, *h as f32 * scale);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Preview").strong());
+                ui.add(egui::Image::from_texture(texture).fit_to_exact_size(preview_size));
+                ui.label(format!("{} x {}", w, h));
             }
-        } else {
-            (None, false)
-        };
 
-        PreviewCache {
-            path: node.path.clone(),
-            image,
-            text_lines,
-            text_truncated,
+            if let PreviewDecoded::Text { lines, truncated } = &cache.decoded {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Preview (first 30 lines)").strong());
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for line in lines {
+                            ui.label(egui::RichText::new(line.as_str()).monospace().size(11.0));
+                        }
+                        if *truncated {
+                            ui.label(egui::RichText::new("...").italics());
+                        }
+                    });
+            }
+        } else if job.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading preview...");
+            });
         }
     }
 }
 
-/// See [`FerrisExplorerApp::show_file_preview`].
+fn delete_path(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        if is_dir {
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+        } else {
+            std::fs::remove_dir(path).map_err(|e| e.to_string())
+        }
+    } else {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PREVIEW_PIXELS: u64 = 12_000_000;
+const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
+
+pub enum PreviewDecoded {
+    None,
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+}
+
+pub struct PreviewJob {
+    pub path: PathBuf,
+    pub rx: std::sync::mpsc::Receiver<PreviewDecoded>,
+}
+
+impl PreviewJob {
+    pub fn start(path: PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_preview(&job_path));
+        });
+        Self { path, rx }
+    }
+}
+
+fn decode_preview(path: &std::path::Path) -> PreviewDecoded {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    ) {
+        let too_big = std::fs::metadata(path)
+            .map(|m| m.len() > MAX_PREVIEW_BYTES)
+            .unwrap_or(true);
+        if too_big {
+            return PreviewDecoded::None;
+        }
+        return image::open(path)
+            .ok()
+            .and_then(|img| {
+                let (w, h) = (img.width(), img.height());
+                if (w as u64).saturating_mul(h as u64) > MAX_PREVIEW_PIXELS {
+                    return None;
+                }
+                let rgba = img.to_rgba8();
+                Some(PreviewDecoded::Image {
+                    width: w,
+                    height: h,
+                    pixels: rgba.into_raw(),
+                })
+            })
+            .unwrap_or(PreviewDecoded::None);
+    }
+
+    let text_extensions = [
+        "txt", "rs", "py", "js", "ts", "toml", "json", "md", "css", "html", "xml", "yaml", "yml",
+        "sh", "bat", "ini", "cfg", "log", "csv",
+    ];
+    if !text_extensions.contains(&ext.as_str()) {
+        return PreviewDecoded::None;
+    }
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return PreviewDecoded::None;
+    };
+    let reader = std::io::BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for line in std::io::BufRead::lines(reader) {
+        let Ok(line) = line else {
+            break;
+        };
+        bytes = bytes.saturating_add(line.len() + 1);
+        if lines.len() >= 30 || bytes > MAX_PREVIEW_TEXT_BYTES {
+            truncated = true;
+            break;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        PreviewDecoded::None
+    } else {
+        PreviewDecoded::Text { lines, truncated }
+    }
+}
+
 pub struct PreviewCache {
-    path: PathBuf,
-    image: Option<(egui::TextureHandle, u32, u32)>,
-    text_lines: Option<Vec<String>>,
-    text_truncated: bool,
+    pub path: PathBuf,
+    pub decoded: PreviewDecoded,
+    texture: Option<(egui::TextureHandle, u32, u32)>,
+}
+
+impl PreviewCache {
+    pub fn from_decoded(path: PathBuf, decoded: PreviewDecoded) -> Self {
+        Self {
+            path,
+            decoded,
+            texture: None,
+        }
+    }
+
+    fn ensure_texture(&mut self, ctx: &egui::Context) {
+        if self.texture.is_some() {
+            return;
+        }
+        if let PreviewDecoded::Image {
+            width,
+            height,
+            pixels,
+        } = &self.decoded
+        {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [*width as usize, *height as usize],
+                pixels,
+            );
+            let texture = ctx.load_texture("preview_img", color_img, Default::default());
+            self.texture = Some((texture, *width, *height));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn decode_preview_caps_text_at_thirty_lines() {
+        let tmp = TempDir::new("preview_lines");
+        let mut body = String::new();
+        for i in 0..80 {
+            body.push_str(&format!("line {i}\n"));
+        }
+        let path = tmp.file("big.log", body.as_bytes());
+        match decode_preview(&path) {
+            PreviewDecoded::Text { lines, truncated } => {
+                assert_eq!(lines.len(), 30);
+                assert!(truncated);
+                assert_eq!(lines[0], "line 0");
+            }
+            _ => panic!("expected text preview"),
+        }
+    }
+
+    #[test]
+    fn decode_preview_caps_text_by_bytes() {
+        let tmp = TempDir::new("preview_bytes");
+        let line = "x".repeat(8000);
+        let mut body = String::new();
+        for _ in 0..20 {
+            body.push_str(&line);
+            body.push('\n');
+        }
+        let path = tmp.file("wide.log", body.as_bytes());
+        match decode_preview(&path) {
+            PreviewDecoded::Text { lines, truncated } => {
+                assert!(truncated);
+                assert!(lines.len() < 20);
+            }
+            _ => panic!("expected text preview"),
+        }
+    }
 }

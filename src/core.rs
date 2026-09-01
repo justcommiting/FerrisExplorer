@@ -88,6 +88,24 @@ pub fn node_from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> VNode {
     }
 }
 
+/// Whether activating this row should enter it as a folder.
+///
+/// Listing uses non-following metadata so a directory symlink is not walked
+/// (that would loop). Navigation still follows once, so folder shortcuts can
+/// be opened in-app.
+pub fn is_navigable_directory(node: &VNode) -> bool {
+    if node.is_dir {
+        return true;
+    }
+    if node.is_symlink {
+        std::fs::metadata(&node.path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
 /// List a directory in a single blocking pass.
 ///
 /// Each entry is described using the metadata the directory entry already
@@ -209,6 +227,10 @@ mod tests {
         // which is what stops the search walker following it into a loop.
         assert!(link.is_symlink);
         assert!(!link.is_dir);
+        assert!(
+            is_navigable_directory(link),
+            "activating a folder symlink must still enter it"
+        );
     }
 
     #[test]
