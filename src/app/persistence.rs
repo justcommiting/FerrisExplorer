@@ -4,6 +4,21 @@ use crate::sys;
 
 const MAX_SEARCH_HISTORY: usize = 30;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
+}
+
+impl SavedSearch {
+    pub fn new(name: impl Into<String>, query: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            query: query.into(),
+        }
+    }
+}
+
 pub struct SavedSearchesStore;
 
 impl SavedSearchesStore {
@@ -11,18 +26,64 @@ impl SavedSearchesStore {
         sys::get_home_dir().join(".ferris_explorer_saved_searches.json")
     }
 
-    pub fn load() -> Vec<String> {
+    pub fn defaults() -> Vec<SavedSearch> {
+        vec![
+            SavedSearch::new("Large files", "size:>1gb"),
+            SavedSearch::new("Recently modified", "modified:<24h"),
+            SavedSearch::new("Rust files", "ext:rs"),
+            SavedSearch::new("TODOs", "content:\"TODO\""),
+            SavedSearch::new("Git changes", "git:modified"),
+        ]
+    }
+
+    pub fn load() -> Vec<SavedSearch> {
+        let Some(raw) = std::fs::read_to_string(Self::path()).ok() else {
+            return Self::defaults();
+        };
+        if let Ok(v) = serde_json::from_str::<Vec<SavedSearch>>(&raw) {
+            if v.is_empty() {
+                return Self::defaults();
+            }
+            return v;
+        }
+        if let Ok(v) = serde_json::from_str::<Vec<String>>(&raw) {
+            return v
+                .into_iter()
+                .map(|q| SavedSearch {
+                    name: q.clone(),
+                    query: q,
+                })
+                .collect();
+        }
+        Self::defaults()
+    }
+
+    pub fn save(searches: &[SavedSearch]) {
+        if let Ok(json) = serde_json::to_string_pretty(searches) {
+            if let Err(e) = std::fs::write(Self::path(), &json) {
+                eprintln!("Failed to save searches: {e}");
+            }
+        }
+    }
+}
+
+pub struct FavoritesStore;
+
+impl FavoritesStore {
+    fn path() -> PathBuf {
+        sys::get_home_dir().join(".ferris_explorer_favorites.json")
+    }
+
+    pub fn load() -> Vec<PathBuf> {
         std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|c| serde_json::from_str(&c).ok())
             .unwrap_or_default()
     }
 
-    pub fn save(searches: &[String]) {
-        if let Ok(json) = serde_json::to_string(searches) {
-            if let Err(e) = std::fs::write(Self::path(), &json) {
-                eprintln!("Failed to save searches: {e}");
-            }
+    pub fn save(paths: &[PathBuf]) {
+        if let Ok(json) = serde_json::to_string_pretty(paths) {
+            let _ = std::fs::write(Self::path(), json);
         }
     }
 }
@@ -62,6 +123,20 @@ impl SearchHistoryStore {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_search_defaults_cover_the_headline_queries() {
+        let d = SavedSearchesStore::defaults();
+        assert!(d.iter().any(|s| s.query == "size:>1gb"));
+        assert!(d.iter().any(|s| s.query == "ext:rs"));
+        assert!(d.iter().any(|s| s.query.contains("TODO")));
+        assert!(d.iter().any(|s| s.query == "git:modified"));
+    }
+}
+
 pub struct IndexStatus;
 
 impl IndexStatus {
@@ -73,9 +148,14 @@ impl IndexStatus {
         let db = Self::db_path();
         if db.exists() {
             if let Ok(meta) = std::fs::metadata(&db) {
-                format!("Index ready ({} KB)", meta.len() / 1024)
+                let kb = meta.len() / 1024;
+                if kb == 0 {
+                    "Index ✓".to_string()
+                } else {
+                    format!("Index ✓ ({} KB)", kb)
+                }
             } else {
-                "Index ready".to_string()
+                "Index ✓".to_string()
             }
         } else {
             "Not indexed".to_string()

@@ -53,7 +53,12 @@ impl FerrisExplorerApp {
         let sort_col = self.tabs[active_idx].sort_column.clone();
         let sort_dir = self.tabs[active_idx].sort_direction.clone();
 
-        let mut sorted_items: Vec<&VNode> = self.tabs[active_idx].display_items().iter().collect();
+        let show_hidden = self.show_hidden;
+        let mut sorted_items: Vec<&VNode> = self.tabs[active_idx]
+            .display_items()
+            .iter()
+            .filter(|n| show_hidden || !n.name.starts_with('.'))
+            .collect();
         Self::sort_items(&self.tabs[active_idx], &mut sorted_items, &self.dir_sizes);
 
         {
@@ -68,6 +73,16 @@ impl FerrisExplorerApp {
         // Borrowed for the duration of the panel closure only; `self.dir_sizes`
         // is mutated again once the closure has returned.
         let dir_size_snapshot: &HashMap<PathBuf, DirectorySizeState> = &self.dir_sizes;
+        let git_badges: HashMap<PathBuf, &'static str> = self
+            .git_info
+            .as_ref()
+            .map(|g| {
+                g.marks
+                    .iter()
+                    .map(|(p, m)| (p.clone(), m.badge()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let selected_paths: std::collections::HashSet<PathBuf> = self.tabs[active_idx]
             .selected_nodes
@@ -87,6 +102,16 @@ impl FerrisExplorerApp {
         let mut new_sort_col: Option<SortColumn> = None;
 
         let mut confirm_delete: Option<Vec<(PathBuf, bool)>> = None;
+        let mut ctx_copy: Option<(bool, PathBuf)> = None;
+        let mut ctx_paste = false;
+        let mut ctx_rename: Option<PathBuf> = None;
+        let mut ctx_move = false;
+        let mut ctx_duplicate: Option<PathBuf> = None;
+        let mut ctx_compress: Option<PathBuf> = None;
+        let mut ctx_scan: Option<PathBuf> = None;
+        let mut ctx_favorite: Option<PathBuf> = None;
+        let current_dir_snapshot = self.tabs[active_idx].current_dir.clone();
+        let git_has_repo = self.git_info.is_some();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(2.0);
@@ -200,7 +225,16 @@ impl FerrisExplorerApp {
                         }
                     });
                     header.col(|ui| {
-                        ui.label(egui::RichText::new("Kind").strong());
+                        if let Some(col) = FerrisExplorerApp::column_header(
+                            ui,
+                            "Kind",
+                            ui.available_width(),
+                            &sort_col,
+                            &sort_dir,
+                            SortColumn::Kind,
+                        ) {
+                            new_sort_col = Some(col);
+                        }
                     });
                     if show_location {
                         header.col(|ui| {
@@ -220,6 +254,14 @@ impl FerrisExplorerApp {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(FerrisExplorerApp::kind_icon(node));
                                     ui.add(egui::Label::new(&node.name).truncate());
+                                    if let Some(badge) = git_badges.get(&node.path) {
+                                        ui.label(
+                                            egui::RichText::new(*badge)
+                                                .small()
+                                                .color(crate::ui::helpers::COLOUR_ACCENT)
+                                                .strong(),
+                                        );
+                                    }
                                 });
                             });
 
@@ -303,15 +345,102 @@ impl FerrisExplorerApp {
                                     }
                                     ui.close_menu();
                                 }
+                                if ui.button("Open in Editor").clicked() {
+                                    crate::ops::open_in_editor(&node_path);
+                                    ui.close_menu();
+                                }
                                 if ui.button(FerrisExplorerApp::reveal_label()).clicked() {
                                     let _ = crate::sys::reveal_in_finder(&node_path);
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                if ui.button("Copy").clicked() {
+                                    ctx_copy = Some((false, node_path.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Cut").clicked() {
+                                    ctx_copy = Some((true, node_path.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Paste").clicked() {
+                                    ctx_paste = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Rename").clicked() {
+                                    ctx_rename = Some(node_path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Move To…").clicked() {
+                                    ctx_move = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button("Copy Path").clicked() {
                                     ui.output_mut(|o| {
                                         o.copied_text = node_path.to_string_lossy().to_string();
                                     });
                                     ui.close_menu();
+                                }
+                                if ui.button("Copy Relative Path").clicked() {
+                                    let rel = node_path
+                                        .strip_prefix(&current_dir_snapshot)
+                                        .unwrap_or(&node_path);
+                                    ui.output_mut(|o| {
+                                        o.copied_text = rel.to_string_lossy().to_string();
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Copy Filename").clicked() {
+                                    ui.output_mut(|o| {
+                                        o.copied_text = node_path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                    });
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Open in Terminal").clicked() {
+                                    let dir = if node_is_dir {
+                                        node_path.clone()
+                                    } else {
+                                        node_path
+                                            .parent()
+                                            .map(|p| p.to_path_buf())
+                                            .unwrap_or_else(|| node_path.clone())
+                                    };
+                                    crate::ops::open_terminal(&dir);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Duplicate").clicked() {
+                                    ctx_duplicate = Some(node_path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Compress").clicked() {
+                                    ctx_compress = Some(node_path.clone());
+                                    ui.close_menu();
+                                }
+                                if node_is_dir && ui.button("Calculate Size").clicked() {
+                                    ctx_scan = Some(node_path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Add to Favorites").clicked() {
+                                    ctx_favorite = Some(node_path.clone());
+                                    ui.close_menu();
+                                }
+                                if git_has_repo {
+                                    ui.separator();
+                                    if ui.button("Git Diff").clicked() {
+                                        let _ = crate::git::open_diff(&node_path);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Open Repository").clicked() {
+                                        if let Some(root) = crate::git::discover_root(&node_path) {
+                                            navigate_to = Some(root);
+                                        }
+                                        ui.close_menu();
+                                    }
                                 }
                                 ui.separator();
                                 let del_label =
@@ -421,6 +550,211 @@ impl FerrisExplorerApp {
             }
             self.confirm_delete = Some(del_targets.clone());
         }
+        if let Some((cut, path)) = ctx_copy {
+            let paths = if selected_paths.contains(&path) && selected_paths.len() > 1 {
+                self.tabs[active_idx]
+                    .selected_nodes
+                    .iter()
+                    .map(|n| n.path.clone())
+                    .collect()
+            } else {
+                vec![path]
+            };
+            self.clipboard = Some(crate::app::actions::FileClipboard { cut, paths });
+        }
+        if ctx_paste {
+            self.dispatch(crate::commands::CommandId::Paste, ctx);
+        }
+        if let Some(path) = ctx_rename {
+            let draft = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.prompt = Some(crate::app::actions::PromptKind::Rename { path, draft });
+        }
+        if ctx_move {
+            self.prompt = Some(crate::app::actions::PromptKind::MoveTo {
+                draft: String::new(),
+            });
+        }
+        if let Some(path) = ctx_duplicate {
+            self.tabs[active_idx]
+                .selected_nodes
+                .retain(|n| n.path == path);
+            if self.tabs[active_idx].selected_nodes.is_empty() {
+                if let Some(node) = self.tabs[active_idx]
+                    .items
+                    .iter()
+                    .find(|n| n.path == path)
+                    .cloned()
+                {
+                    self.tabs[active_idx].selected_nodes = vec![node];
+                }
+            }
+            self.dispatch(crate::commands::CommandId::Duplicate, ctx);
+        }
+        if let Some(_path) = ctx_compress {
+            self.dispatch(crate::commands::CommandId::Compress, ctx);
+        }
+        if let Some(path) = ctx_scan {
+            let tab = &mut self.tabs[active_idx];
+            if !tab.analyzing {
+                tab.analyzing = true;
+                tab.analyzer_target = Some(path.clone());
+                tab.analyzer_result = None;
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                tab.analyzer_cancel = Some(cancel.clone());
+                let id = tab.id;
+                self.analyzer_workers
+                    .push(crate::app::workers::AnalyzerWorker::start(id, path, cancel));
+            }
+        }
+        if let Some(path) = ctx_favorite {
+            self.add_favorite(path);
+        }
+    }
+
+    pub fn show_split_pane(&mut self, ctx: &egui::Context) {
+        if self.split_tab.is_none() {
+            return;
+        }
+
+        let show_hidden = self.show_hidden;
+        let (title, listing_in_progress, items_owned, selected_paths, sort_tab) = {
+            let tab = self.split_tab.as_ref().unwrap();
+            let title = tab
+                .current_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.current_dir.to_string_lossy().into_owned());
+            let items_owned: Vec<VNode> = tab
+                .display_items()
+                .iter()
+                .filter(|n| show_hidden || !n.name.starts_with('.'))
+                .cloned()
+                .collect();
+            let selected_paths: std::collections::HashSet<PathBuf> =
+                tab.selected_nodes.iter().map(|n| n.path.clone()).collect();
+            (
+                title,
+                tab.listing_in_progress,
+                items_owned,
+                selected_paths,
+                tab.clone(),
+            )
+        };
+        let mut sorted: Vec<&VNode> = items_owned.iter().collect();
+        Self::sort_items(&sort_tab, &mut sorted, &self.dir_sizes);
+
+        let mut navigate_to: Option<PathBuf> = None;
+        let mut launch_path: Option<PathBuf> = None;
+        let mut close_split = false;
+        let mut focus_split = false;
+        let mut select: Option<VNode> = None;
+        let dir_sizes = &self.dir_sizes;
+
+        egui::SidePanel::right("split_pane")
+            .resizable(true)
+            .default_width(320.0)
+            .min_width(180.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&title).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close split").clicked() {
+                            close_split = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                if ui.ui_contains_pointer() && ui.input(|i| i.pointer.any_click()) {
+                    focus_split = true;
+                }
+
+                if sorted.is_empty() {
+                    if listing_in_progress {
+                        ui.spinner();
+                    } else {
+                        ui.label(egui::RichText::new("Empty").weak());
+                    }
+                    return;
+                }
+
+                egui_extras::TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(egui_extras::Column::remainder().clip(true))
+                    .column(egui_extras::Column::initial(70.0).clip(true))
+                    .header(22.0, |mut header| {
+                        header.col(|ui| {
+                            ui.strong("Name");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Size");
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(ROW_HEIGHT, sorted.len(), |mut row| {
+                            let node = sorted[row.index()];
+                            row.set_selected(selected_paths.contains(&node.path));
+                            row.col(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(FerrisExplorerApp::kind_icon(node));
+                                    ui.add(egui::Label::new(&node.name).truncate());
+                                });
+                            });
+                            row.col(|ui| {
+                                let text = if node.is_dir {
+                                    match dir_sizes.get(&node.path) {
+                                        Some(DirectorySizeState::Done(s)) => {
+                                            FerrisExplorerApp::format_size(*s)
+                                        }
+                                        _ => "…".into(),
+                                    }
+                                } else {
+                                    FerrisExplorerApp::format_size(node.size)
+                                };
+                                ui.add(egui::Label::new(text).truncate());
+                            });
+                            let response = row.response();
+                            if response.clicked() {
+                                select = Some(node.clone());
+                                focus_split = true;
+                            }
+                            if response.double_clicked() {
+                                if crate::core::is_navigable_directory(node) {
+                                    navigate_to = Some(node.path.clone());
+                                } else {
+                                    launch_path = Some(node.path.clone());
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if close_split {
+            self.toggle_split();
+            return;
+        }
+        if focus_split {
+            self.focused_pane = crate::app::actions::PaneFocus::Split;
+        }
+        if let Some(node) = select {
+            if let Some(tab) = self.split_tab.as_mut() {
+                tab.selected_nodes = vec![node.clone()];
+                tab.last_selected_path = Some(node.path);
+            }
+        }
+        if let Some(path) = navigate_to {
+            if let Some(id) = self.split_tab.as_ref().map(|t| t.id) {
+                self.navigate_tab(id, path);
+            }
+        }
+        if let Some(path) = launch_path {
+            FerrisExplorerApp::launch_file(&path);
+        }
     }
 
     pub fn sort_items(
@@ -455,6 +789,12 @@ impl FerrisExplorerApp {
             (SortColumn::Size, true) => items.sort_by_key(|n| Reverse(resolve_size(n))),
             (SortColumn::Modified, false) => items.sort_by_key(|n| n.modified_at),
             (SortColumn::Modified, true) => items.sort_by_key(|n| Reverse(n.modified_at)),
+            (SortColumn::Kind, false) => {
+                items.sort_by_cached_key(|n| FerrisExplorerApp::kind_label(n).to_string())
+            }
+            (SortColumn::Kind, true) => {
+                items.sort_by_cached_key(|n| Reverse(FerrisExplorerApp::kind_label(n).to_string()))
+            }
         }
     }
 
@@ -637,5 +977,24 @@ mod tests {
             vec!["a", "b", "c"],
             "equal sizes must keep their original order regardless of direction"
         );
+    }
+
+    #[test]
+    fn sort_items_by_kind_groups_types() {
+        let items = [
+            node("a.rs", false),
+            node("b.txt", false),
+            node("c.rs", false),
+        ];
+        let refs: Vec<&VNode> = items.iter().collect();
+        let dir_sizes = HashMap::new();
+        let mut sorted = refs;
+        let tab = tab_sorted(SortColumn::Kind, SortDirection::Ascending);
+        FerrisExplorerApp::sort_items(&tab, &mut sorted, &dir_sizes);
+        let kinds: Vec<_> = sorted
+            .iter()
+            .map(|n| FerrisExplorerApp::kind_label(n))
+            .collect();
+        assert_eq!(kinds, vec!["Rust Source", "Rust Source", "Text"]);
     }
 }

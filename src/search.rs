@@ -1,6 +1,7 @@
 use crate::core::VNode;
+use crate::git::GitFilter;
 use crate::tab::TabId;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A batch of results from a background crawl, tagged with the tab that
 /// requested them and the query they answer.
@@ -9,7 +10,23 @@ pub struct SearchUpdate {
     pub query: String,
     pub results: Vec<VNode>,
     pub error: Option<String>,
+    /// False for progressive walk batches so the UI keeps polling.
+    pub complete: bool,
 }
+
+/// Known filter keys. Anything else of the form `key:value` is reported as
+/// an error rather than silently becoming search text.
+const KNOWN_FILTERS: &[&str] = &[
+    "type",
+    "ext",
+    "size",
+    "modified",
+    "name",
+    "content",
+    "git",
+    "duplicate",
+    "here",
+];
 
 /// A parsed search query with optional filters and a text component.
 #[derive(Debug, Clone, Default)]
@@ -18,6 +35,10 @@ pub struct ParsedQuery {
     pub text: String,
     /// Optional extension filter: e.g. "pdf", "rs", "jpg"
     pub ext: Option<String>,
+    /// Additional filename constraint from `name:"Cargo"`.
+    pub name: Option<String>,
+    /// Substring to find inside file contents (`content:"TODO"`).
+    pub content: Option<String>,
     /// Minimum file size in bytes.
     pub min_size: Option<u64>,
     /// Maximum file size in bytes.
@@ -26,45 +47,137 @@ pub struct ParsedQuery {
     pub max_age_secs: Option<u64>,
     /// Minimum age in seconds (files modified longer ago than this).
     pub min_age_secs: Option<u64>,
+    pub git: Option<GitFilter>,
+    pub duplicates: bool,
     /// If true, search only the current directory without recursing into subdirs.
     pub scope_current_dir: bool,
     /// Resolved path to scope to — set by the caller when scope_current_dir is true.
     pub scope_path: Option<PathBuf>,
+    /// Human-readable problems with the query (invalid sizes, unknown keys).
+    pub errors: Vec<String>,
+    /// Structured form if the input was rewritten from natural language.
+    pub interpreted_as: Option<String>,
 }
 
 impl ParsedQuery {
     /// Parse a raw search string into structured filters + text.
-    /// Supports:  type:pdf  size:>1mb  size:<500kb  modified:<30d  modified:>7d  here:
+    ///
+    /// Supports: `type:pdf` `ext:rs` `size:>1mb` `size:<500kb`
+    /// `modified:<30d` `modified:today` `name:"Cargo"` `content:"TODO"`
+    /// `git:modified` `duplicate:true` `here:`
     ///
     /// Size units are binary (1 KB = 1024 B) and accept fractions ("1.5gb").
     /// Duration units are w/d/h/m/s, defaulting to seconds. A filter whose
     /// value does not parse is dropped rather than applied as `0`.
     pub fn parse(raw: &str) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Self::parse_at(raw, now)
+    }
+
+    pub fn parse_at(raw: &str, now_secs: u64) -> Self {
+        let (source, interpreted_as) = match crate::nl::rewrite_if_natural_language(raw) {
+            Some(rewritten) => (rewritten.clone(), Some(rewritten)),
+            None => (raw.to_string(), None),
+        };
+
         let mut text_parts = Vec::new();
         let mut ext: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut content: Option<String> = None;
         let mut min_size: Option<u64> = None;
         let mut max_size: Option<u64> = None;
         let mut max_age_secs: Option<u64> = None;
         let mut min_age_secs: Option<u64> = None;
+        let mut git: Option<GitFilter> = None;
+        let mut duplicates = false;
         let mut scope_current_dir = false;
+        let mut errors = Vec::new();
 
-        for token in raw.split_whitespace() {
-            // Filter keywords are recognised case-insensitively; every filter
-            // value is itself case-insensitive, so the lowered token can be
-            // used directly. Free text keeps its original casing.
+        for token in tokenize(&source) {
             let lower = token.to_lowercase();
             if let Some(val) = lower.strip_prefix("type:") {
-                ext = Some(val.to_string());
+                if val.is_empty() {
+                    errors.push("type: needs an extension, e.g. type:pdf".into());
+                } else {
+                    ext = Some(canonicalize_ext(val));
+                }
+            } else if let Some(val) = lower.strip_prefix("ext:") {
+                if val.is_empty() {
+                    errors.push("ext: needs an extension, e.g. ext:rs".into());
+                } else {
+                    ext = Some(canonicalize_ext(val));
+                }
+            } else if let Some(val) = lower.strip_prefix("*.") {
+                if val.is_empty() {
+                    errors.push("*. needs an extension, e.g. *.rs".into());
+                } else {
+                    ext = Some(canonicalize_ext(val));
+                }
             } else if let Some(val) = lower.strip_prefix("size:>") {
-                min_size = parse_size(val);
+                match parse_size(val) {
+                    Some(n) => min_size = Some(n),
+                    None => errors.push(format!("Invalid size: {val}")),
+                }
             } else if let Some(val) = lower.strip_prefix("size:<") {
-                max_size = parse_size(val);
-            } else if let Some(val) = lower.strip_prefix("modified:<") {
-                max_age_secs = parse_duration(val);
-            } else if let Some(val) = lower.strip_prefix("modified:>") {
-                min_age_secs = parse_duration(val);
-            } else if lower.strip_prefix("here:").is_some_and(|v| v.is_empty()) {
+                match parse_size(val) {
+                    Some(n) => max_size = Some(n),
+                    None => errors.push(format!("Invalid size: {val}")),
+                }
+            } else if let Some(val) = lower.strip_prefix("modified:") {
+                match parse_modified(val, now_secs) {
+                    Ok((min_age, max_age)) => {
+                        if let Some(v) = min_age {
+                            min_age_secs = Some(v);
+                        }
+                        if let Some(v) = max_age {
+                            max_age_secs = Some(v);
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                }
+            } else if let Some(val) = strip_prefix_ci(&token, "name:") {
+                if val.is_empty() {
+                    errors.push("name: needs a filename, e.g. name:\"Cargo\"".into());
+                } else {
+                    name = Some(val.to_string());
+                }
+            } else if let Some(val) = strip_prefix_ci(&token, "content:") {
+                if val.is_empty() {
+                    errors.push("content: needs a string, e.g. content:\"TODO\"".into());
+                } else {
+                    content = Some(val.to_string());
+                }
+            } else if let Some(val) = lower.strip_prefix("git:") {
+                match GitFilter::parse(val) {
+                    Some(g) => git = Some(g),
+                    None => errors.push(format!(
+                        "Unknown git: filter '{val}' (use modified, untracked, ignored)"
+                    )),
+                }
+            } else if let Some(val) = lower.strip_prefix("duplicate:") {
+                duplicates = val == "true" || val == "yes" || val == "1";
+                if !duplicates && val != "false" && val != "no" && val != "0" {
+                    errors.push(format!("duplicate: expected true or false, got '{val}'"));
+                }
+            } else if lower == "here:" {
                 scope_current_dir = true;
+            } else if let Some((key, rest)) = split_filter(&lower) {
+                if rest.starts_with("//") {
+                    // URL-like (https://...), keep as filename text.
+                    text_parts.push(token);
+                } else if key == "here" {
+                    // `here:foo` is not the scope marker; treat as text.
+                    text_parts.push(token);
+                } else if KNOWN_FILTERS.contains(&key) {
+                    errors.push(format!("Could not parse filter '{token}'"));
+                } else {
+                    errors.push(format!(
+                        "Unknown filter '{key}:'. Try type, ext, size, modified, name, content, git, duplicate, here"
+                    ));
+                }
             } else {
                 text_parts.push(token);
             }
@@ -73,22 +186,33 @@ impl ParsedQuery {
         ParsedQuery {
             text: text_parts.join(" "),
             ext,
+            name,
+            content,
             min_size,
             max_size,
             max_age_secs,
             min_age_secs,
+            git,
+            duplicates,
             scope_current_dir,
             scope_path: None,
+            errors,
+            interpreted_as,
         }
     }
 
-    /// Check if a VNode matches all filter criteria (name, extension, size, age).
+    /// Check if a VNode matches all cheap filter criteria (name, extension,
+    /// size, age). Content / git / duplicate filters are applied by the
+    /// search pipeline, not here — they need I/O.
     pub fn matches(&self, node: &VNode, now_secs: u64) -> bool {
-        // Text fuzzy match
         if !self.text.is_empty() && !fuzzy_match(&node.name, &self.text) {
             return false;
         }
-        // Extension filter
+        if let Some(ref name) = self.name {
+            if !fuzzy_match(&node.name, name) {
+                return false;
+            }
+        }
         if let Some(ref ext_filter) = self.ext {
             let node_ext = node
                 .path
@@ -100,7 +224,6 @@ impl ParsedQuery {
                 return false;
             }
         }
-        // Size filters
         if let Some(min) = self.min_size {
             if node.size < min {
                 return false;
@@ -111,7 +234,6 @@ impl ParsedQuery {
                 return false;
             }
         }
-        // Age filters
         if let Some(max_age) = self.max_age_secs {
             if node.modified_at == 0 || now_secs.saturating_sub(node.modified_at) > max_age {
                 return false;
@@ -128,22 +250,129 @@ impl ParsedQuery {
     /// Drop tokens whose lowercased form matches `drop_if`. Used by filter chips
     /// so `TYPE:PDF` is removed the same way `type:pdf` is.
     pub fn strip_filter_tokens(raw: &str, drop_if: impl Fn(&str) -> bool) -> String {
-        raw.split_whitespace()
+        tokenize(raw)
+            .into_iter()
             .filter(|t| !drop_if(&t.to_lowercase()))
+            .map(|t| {
+                if t.contains(char::is_whitespace) {
+                    format!("\"{t}\"")
+                } else {
+                    t
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
 
     /// Returns true if there are any active filters beyond plain text.
-    #[allow(dead_code)]
     pub fn has_filters(&self) -> bool {
         self.ext.is_some()
+            || self.name.is_some()
+            || self.content.is_some()
             || self.min_size.is_some()
             || self.max_size.is_some()
             || self.max_age_secs.is_some()
             || self.min_age_secs.is_some()
+            || self.git.is_some()
+            || self.duplicates
             || self.scope_current_dir
     }
+
+    pub fn needs_walk(&self) -> bool {
+        self.content.is_some() || self.duplicates
+    }
+
+    /// Filter-only queries (`ext:rs`, `size:>1gb`, …) search the whole index.
+    /// Free-text and `here:` stay scoped to the current folder tree.
+    pub fn is_index_wide(&self) -> bool {
+        self.text.is_empty()
+            && !self.scope_current_dir
+            && (self.has_filters() || self.git.is_some() || self.duplicates)
+    }
+}
+
+/// Map language names and globs onto the stored file extension.
+pub fn canonicalize_ext(raw: &str) -> String {
+    let e = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    match e.as_str() {
+        "rust" | "rust-source" | "rustsource" => "rs".into(),
+        "python" => "py".into(),
+        "javascript" => "js".into(),
+        "typescript" => "ts".into(),
+        "markdown" => "md".into(),
+        "text" => "txt".into(),
+        "jpeg" => "jpg".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Split on whitespace, keeping `"quoted phrases"` as a single token.
+/// Quotes around a value (`name:"Cargo.toml"`) are stripped.
+fn tokenize(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in raw.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn strip_prefix_ci<'a>(token: &'a str, prefix: &str) -> Option<&'a str> {
+    if token.len() >= prefix.len() && token[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&token[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn split_filter(lower: &str) -> Option<(&str, &str)> {
+    let (key, rest) = lower.split_once(':')?;
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((key, rest))
+}
+
+fn parse_modified(val: &str, now_secs: u64) -> Result<(Option<u64>, Option<u64>), String> {
+    let val = val.trim();
+    if val.is_empty() {
+        return Err("modified: needs a value, e.g. modified:<7d or modified:today".into());
+    }
+    let secs_today = now_secs % 86_400;
+    if val == "today" {
+        return Ok((None, Some(secs_today)));
+    }
+    if val == "yesterday" {
+        return Ok((
+            Some(secs_today.max(1)),
+            Some(secs_today.saturating_add(86_400)),
+        ));
+    }
+    if let Some(v) = val.strip_prefix('<') {
+        return parse_duration(v)
+            .map(|d| (None, Some(d)))
+            .ok_or_else(|| format!("Invalid duration: {v}"));
+    }
+    if let Some(v) = val.strip_prefix('>') {
+        return parse_duration(v)
+            .map(|d| (Some(d), None))
+            .ok_or_else(|| format!("Invalid duration: {v}"));
+    }
+    parse_duration(val)
+        .map(|d| (None, Some(d)))
+        .ok_or_else(|| format!("Invalid modified: value '{val}'"))
 }
 
 /// Characters that count as a word boundary in a file name, so that "main"
@@ -335,6 +564,92 @@ pub fn fuzzy_match(name: &str, query: &str) -> bool {
     name_lower.contains(&query_lower)
 }
 
+const MAX_CONTENT_BYTES: u64 = 1_048_576;
+
+/// Case-insensitive substring search inside a text file. Skips missing,
+/// oversized, and binary files rather than failing the whole query.
+pub fn file_contains_text(path: &Path, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > MAX_CONTENT_BYTES {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Keep files whose contents (cheap fingerprint) appear more than once.
+/// Directories are dropped. Empty files are treated as duplicates of each other.
+pub fn filter_duplicates(nodes: Vec<VNode>) -> Vec<VNode> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+
+    let mut by_size: HashMap<u64, Vec<VNode>> = HashMap::new();
+    for n in nodes {
+        if n.is_dir {
+            continue;
+        }
+        by_size.entry(n.size).or_default().push(n);
+    }
+    let mut out = Vec::new();
+    for (size, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        if size == 0 {
+            out.extend(group);
+            continue;
+        }
+        let mut by_hash: HashMap<u64, Vec<VNode>> = HashMap::new();
+        for n in group {
+            let fp = file_fingerprint(&n.path).unwrap_or_else(|| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                n.path.hash(&mut h);
+                h.finish()
+            });
+            by_hash.entry(fp).or_default().push(n);
+        }
+        for g in by_hash.into_values() {
+            if g.len() >= 2 {
+                out.extend(g);
+            }
+        }
+    }
+    out
+}
+
+fn file_fingerprint(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut hasher);
+    let mut buf = [0u8; 8192];
+    let n = file.read(&mut buf).ok()?;
+    buf[..n].hash(&mut hasher);
+    if len > 8192 {
+        let back = 8192u64.min(len);
+        file.seek(SeekFrom::End(-(back as i64))).ok()?;
+        let n = file.read(&mut buf).ok()?;
+        buf[..n].hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
 /// Directories that are never descended into during a search or an index
 /// build: dotfiles plus the usual high-volume, low-value build/cache trees.
 pub fn is_skipped_dir(name: &str) -> bool {
@@ -369,11 +684,12 @@ pub fn walk_dir_search(
     tab: TabId,
     query_id: String,
 ) {
-    let update = |results: &[VNode], query_str: String| SearchUpdate {
+    let update = |results: &[VNode], query_str: String, complete: bool| SearchUpdate {
         tab,
         query: query_str,
         results: ranked_snapshot(results, &query),
         error: None,
+        complete,
     };
     let mut stack = vec![path];
     let mut results: Vec<VNode> = Vec::new();
@@ -406,15 +722,21 @@ pub fn walk_dir_search(
             let node = crate::core::node_from_metadata(path.clone(), &meta);
 
             if query.matches(&node, now_secs) {
-                results.push(node);
+                let content_ok = match query.content.as_deref() {
+                    Some(needle) => !is_dir && file_contains_text(&path, needle),
+                    None => true,
+                };
+                if content_ok {
+                    results.push(node);
 
-                if results.len() >= MAX_WALK_RESULTS {
-                    let _ = tx.send(update(&results, query_id));
-                    return;
-                }
-                if last_sent.elapsed() >= PROGRESS_INTERVAL {
-                    let _ = tx.send(update(&results, query_id.clone()));
-                    last_sent = std::time::Instant::now();
+                    if results.len() >= MAX_WALK_RESULTS {
+                        let _ = tx.send(update(&results, query_id, true));
+                        return;
+                    }
+                    if last_sent.elapsed() >= PROGRESS_INTERVAL {
+                        let _ = tx.send(update(&results, query_id.clone(), false));
+                        last_sent = std::time::Instant::now();
+                    }
                 }
             }
 
@@ -431,7 +753,132 @@ pub fn walk_dir_search(
         }
     }
 
-    let _ = tx.send(update(&results, query_id));
+    if query.duplicates {
+        results = filter_duplicates(results);
+    }
+    let _ = tx.send(update(&results, query_id, true));
+}
+
+/// Orchestrate index / git / walk so the UI only has to spawn a thread.
+pub fn run_search(
+    parsed: ParsedQuery,
+    db: Option<PathBuf>,
+    index_ready: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<SearchUpdate>,
+    tab: TabId,
+    query_id: String,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+
+    if let Some(filter) = parsed.git {
+        let scope = parsed
+            .scope_path
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let results = git_candidates(&scope, filter, &parsed, now);
+        let _ = tx.send(SearchUpdate {
+            tab,
+            query: query_id,
+            results,
+            error: None,
+            complete: true,
+        });
+        return;
+    }
+
+    if index_ready && !parsed.needs_walk() {
+        if let Some(ref db_path) = db {
+            match crate::db::DbManager::query_disk_index(db_path, &parsed) {
+                Ok(res) => {
+                    let mut results = filter_and_rank(res, &parsed, now);
+                    if parsed.duplicates {
+                        results = filter_duplicates(results);
+                    }
+                    let empty = results.is_empty();
+                    let _ = tx.send(SearchUpdate {
+                        tab,
+                        query: query_id.clone(),
+                        results,
+                        error: None,
+                        complete: !empty || parsed.scope_path.is_none(),
+                    });
+                    // Indexed miss for a scoped query: walk the folder so
+                    // local .rs files still show when the index is stale.
+                    if empty && parsed.scope_path.is_some() {
+                        // fall through
+                    } else {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(SearchUpdate {
+                        tab,
+                        query: query_id.clone(),
+                        results: Vec::new(),
+                        error: Some(e.to_string()),
+                        complete: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let root = parsed
+        .scope_path
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+    walk_dir_search(root, parsed, cancel, tx, tab, query_id);
+}
+
+fn git_candidates(
+    scope: &Path,
+    filter: crate::git::GitFilter,
+    parsed: &ParsedQuery,
+    now: u64,
+) -> Vec<VNode> {
+    let Some(info) = crate::git::query(scope) else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for (path, mark) in info.marks {
+        if !mark.matches_filter(filter) {
+            continue;
+        }
+        if let Some(ref root) = parsed.scope_path {
+            if parsed.scope_current_dir {
+                if path.parent() != Some(root.as_path()) {
+                    continue;
+                }
+            } else if !path.starts_with(root) {
+                continue;
+            }
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let node = crate::core::node_from_metadata(path, &meta);
+        if !parsed.matches(&node, now) {
+            continue;
+        }
+        if let Some(ref needle) = parsed.content {
+            if node.is_dir || !file_contains_text(&node.path, needle) {
+                continue;
+            }
+        }
+        nodes.push(node);
+    }
+    if parsed.duplicates {
+        nodes = filter_duplicates(nodes);
+    }
+    filter_and_rank(nodes, parsed, now)
 }
 
 #[cfg(test)]
@@ -583,6 +1030,163 @@ mod tests {
         assert!(!q.has_filters());
         // The malformed tokens must not leak into the fuzzy-match text either.
         assert_eq!(q.text, "");
+        assert!(q.errors.iter().any(|e| e.contains("Invalid size")));
+        assert!(q.errors.iter().any(|e| e.contains("Invalid duration")));
+    }
+
+    #[test]
+    fn parse_ext_is_an_alias_for_type() {
+        let q = ParsedQuery::parse("ext:rs size:>100kb modified:<7d");
+        assert_eq!(q.ext.as_deref(), Some("rs"));
+        assert_eq!(q.min_size, Some(100 * 1024));
+        assert_eq!(q.max_age_secs, Some(7 * DAY));
+    }
+
+    #[test]
+    fn parse_type_rust_and_glob_map_to_rs() {
+        assert_eq!(ParsedQuery::parse("type:rust").ext.as_deref(), Some("rs"));
+        assert_eq!(ParsedQuery::parse("ext:RUST").ext.as_deref(), Some("rs"));
+        assert_eq!(ParsedQuery::parse("*.rs").ext.as_deref(), Some("rs"));
+        assert_eq!(ParsedQuery::parse("type:.rs").ext.as_deref(), Some("rs"));
+        let q = ParsedQuery::parse("type:rust");
+        assert!(q.matches(&node("main.rs", 1, NOW), NOW));
+        assert!(!q.matches(&node("main.py", 1, NOW), NOW));
+        assert!(q.is_index_wide());
+    }
+
+    #[test]
+    fn rust_files_query_is_index_wide_unlike_filename_text() {
+        assert!(ParsedQuery::parse("ext:rs").is_index_wide());
+        assert!(ParsedQuery::parse("type:rust").is_index_wide());
+        assert!(!ParsedQuery::parse("main ext:rs").is_index_wide());
+        assert!(!ParsedQuery::parse("ext:rs here:").is_index_wide());
+        assert!(!ParsedQuery::parse("main.rs").is_index_wide());
+    }
+
+    #[test]
+    fn parse_quoted_name_and_content() {
+        let q = ParsedQuery::parse(r#"name:"Cargo.toml" content:"TODO""#);
+        assert_eq!(q.name.as_deref(), Some("Cargo.toml"));
+        assert_eq!(q.content.as_deref(), Some("TODO"));
+        assert_eq!(q.text, "");
+    }
+
+    #[test]
+    fn parse_git_and_duplicate_predicates() {
+        let q = ParsedQuery::parse("git:modified duplicate:true");
+        assert_eq!(q.git, Some(crate::git::GitFilter::Modified));
+        assert!(q.duplicates);
+        let q = ParsedQuery::parse("git:untracked");
+        assert_eq!(q.git, Some(crate::git::GitFilter::Untracked));
+        let q = ParsedQuery::parse("git:ignored");
+        assert_eq!(q.git, Some(crate::git::GitFilter::Ignored));
+    }
+
+    #[test]
+    fn parse_modified_today_and_yesterday_at_a_fixed_now() {
+        // NOW is 1_700_000_000; seconds since UTC midnight:
+        let secs_today = NOW % DAY;
+        let q = ParsedQuery::parse_at("modified:today", NOW);
+        assert_eq!(q.max_age_secs, Some(secs_today));
+        assert_eq!(q.min_age_secs, None);
+
+        let q = ParsedQuery::parse_at("modified:yesterday", NOW);
+        assert_eq!(q.min_age_secs, Some(secs_today.max(1)));
+        assert_eq!(q.max_age_secs, Some(secs_today + DAY));
+    }
+
+    #[test]
+    fn parse_unknown_filter_is_an_error_not_text() {
+        let q = ParsedQuery::parse("foo:bar report");
+        assert_eq!(q.text, "report");
+        assert!(q.errors.iter().any(|e| e.contains("Unknown filter")));
+    }
+
+    #[test]
+    fn parse_keeps_urls_as_text() {
+        let q = ParsedQuery::parse("https://example.com/a.rs");
+        assert_eq!(q.text, "https://example.com/a.rs");
+        assert!(q.errors.is_empty());
+    }
+
+    #[test]
+    fn parse_natural_language_rewrite() {
+        let q = ParsedQuery::parse("find PDFs larger than 100MB");
+        assert_eq!(q.ext.as_deref(), Some("pdf"));
+        assert_eq!(q.min_size, Some(100 * 1024 * 1024));
+        assert_eq!(q.interpreted_as.as_deref(), Some("type:pdf size:>100mb"));
+    }
+
+    #[test]
+    fn matches_name_filter() {
+        let q = ParsedQuery::parse(r#"name:"Cargo""#);
+        assert!(q.matches(&node("Cargo.toml", 1, NOW), NOW));
+        assert!(!q.matches(&node("main.rs", 1, NOW), NOW));
+    }
+
+    #[test]
+    fn tokenize_preserves_quoted_phrases() {
+        assert_eq!(
+            tokenize(r#"name:"Cargo File" leftover"#),
+            vec!["name:Cargo File", "leftover"]
+        );
+    }
+
+    #[test]
+    fn file_contains_text_is_case_insensitive_and_skips_binary() {
+        let tmp = crate::testutil::TempDir::new("content");
+        let text = tmp.file("a.rs", b"fn main() { let TODO = 1; }");
+        let bin = tmp.file("a.bin", b"hello\0world");
+        assert!(file_contains_text(&text, "todo"));
+        assert!(!file_contains_text(&text, "missing"));
+        assert!(!file_contains_text(&bin, "hello"));
+    }
+
+    #[test]
+    fn filter_duplicates_keeps_identical_files() {
+        let tmp = crate::testutil::TempDir::new("dups");
+        let a = tmp.file("a.txt", b"same");
+        let b = tmp.file("b.txt", b"same");
+        let c = tmp.file("c.txt", b"other");
+        let nodes = vec![
+            VNode {
+                name: "a.txt".into(),
+                path: a,
+                size: 4,
+                is_dir: false,
+                is_symlink: false,
+                modified_at: NOW,
+                created_at: NOW,
+                readonly: false,
+                mime_type: String::new(),
+            },
+            VNode {
+                name: "b.txt".into(),
+                path: b,
+                size: 4,
+                is_dir: false,
+                is_symlink: false,
+                modified_at: NOW,
+                created_at: NOW,
+                readonly: false,
+                mime_type: String::new(),
+            },
+            VNode {
+                name: "c.txt".into(),
+                path: c,
+                size: 5,
+                is_dir: false,
+                is_symlink: false,
+                modified_at: NOW,
+                created_at: NOW,
+                readonly: false,
+                mime_type: String::new(),
+            },
+        ];
+        let out = filter_duplicates(nodes);
+        let mut names: Vec<_> = out.iter().map(|n| n.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "b.txt"]);
     }
 
     #[test]
@@ -769,6 +1373,30 @@ mod tests {
         let actual: Vec<&str> = actual.iter().map(|n| n.name.as_str()).collect();
         let expected: Vec<&str> = expected.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn parse_and_match_thousands_of_nodes_quickly() {
+        let items: Vec<VNode> = (0..5_000)
+            .map(|i| {
+                let name = if i % 7 == 0 {
+                    format!("f{i}.rs")
+                } else {
+                    format!("f{i}.txt")
+                };
+                node(&name, (i * 10) as u64, NOW)
+            })
+            .collect();
+        let q = ParsedQuery::parse("ext:rs size:>100");
+        let started = std::time::Instant::now();
+        let out = filter_and_rank(items, &q, NOW);
+        let elapsed = started.elapsed();
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|n| n.name.ends_with(".rs")));
+        assert!(
+            elapsed.as_millis() < 250,
+            "filter/rank of 5000 nodes took {elapsed:?}"
+        );
     }
 
     #[test]

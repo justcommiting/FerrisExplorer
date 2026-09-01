@@ -1,7 +1,11 @@
 mod analyzer;
 mod app;
+mod commands;
 mod core;
 mod db;
+mod git;
+mod nl;
+mod ops;
 mod search;
 mod search_service;
 mod sort;
@@ -10,6 +14,7 @@ mod tab;
 #[cfg(test)]
 mod testutil;
 mod ui;
+mod watch;
 
 use app::FerrisExplorerApp;
 use eframe::egui;

@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod background;
 pub mod messages;
 pub mod persistence;
@@ -8,16 +9,20 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use crate::app::actions::{FileClipboard, PaneFocus, PromptKind};
 use crate::app::messages::{DeleteUpdate, ListingUpdate, OverlaySearchUpdate, ViewportMessage};
-use crate::app::persistence::IndexStatus;
+use crate::app::persistence::{FavoritesStore, IndexStatus, SavedSearch};
 use crate::app::workers::{
-    AnalyzerWorker, DirSizeWorker, DirectorySizeState, IndexWorker, SpaceHoggerWorker,
+    AnalyzerWorker, DirSizeWorker, DirectorySizeState, IndexMaintainer, IndexWorker,
+    SpaceHoggerWorker,
 };
 use crate::core::{LocalFileProvider, VNode};
-use crate::db::DbManager;
-use crate::search::{filter_and_rank, ParsedQuery, SearchUpdate};
+use crate::git::GitInfo;
+use crate::ops::OpProgress;
+use crate::search::{ParsedQuery, SearchUpdate};
 use crate::tab::{Tab, TabId};
 use crate::ui::panels::PreviewJob;
+use crate::watch::DirWatcher;
 
 pub struct FerrisExplorerApp {
     pub(crate) tabs: Vec<Tab>,
@@ -38,7 +43,9 @@ pub struct FerrisExplorerApp {
 
     pub(crate) indexing_status: String,
     pub(crate) indexing_in_progress: bool,
+    pub(crate) index_syncing: bool,
     pub(crate) index_worker: Option<IndexWorker>,
+    pub(crate) index_maintainer: Option<IndexMaintainer>,
 
     pub(crate) show_space_hoggers: bool,
     pub(crate) space_hoggers_results: Vec<(PathBuf, u64)>,
@@ -55,11 +62,38 @@ pub struct FerrisExplorerApp {
 
     pub(crate) visuals_initialized: bool,
 
-    pub(crate) saved_searches: Vec<String>,
+    pub(crate) saved_searches: Vec<SavedSearch>,
     pub(crate) search_history: Vec<String>,
     pub(crate) show_history: bool,
+    pub(crate) favorites: Vec<PathBuf>,
 
     pub(crate) confirm_delete: Option<Vec<(PathBuf, bool)>>,
+
+    pub(crate) show_details: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) show_preview_overlay: bool,
+    pub(crate) show_command_palette: bool,
+    pub(crate) palette_query: String,
+    pub(crate) palette_selected: usize,
+
+    pub(crate) split_tab: Option<Tab>,
+    pub(crate) focused_pane: PaneFocus,
+
+    pub(crate) editing_location: bool,
+    pub(crate) location_text: String,
+    pub(crate) prompt: Option<PromptKind>,
+    pub(crate) clipboard: Option<FileClipboard>,
+
+    pub(crate) operations: Vec<OpProgress>,
+    pub(crate) op_tx: std::sync::mpsc::Sender<OpProgress>,
+    pub(crate) op_rx: std::sync::mpsc::Receiver<OpProgress>,
+
+    pub(crate) git_info: Option<GitInfo>,
+    pub(crate) git_tx: std::sync::mpsc::Sender<Option<GitInfo>>,
+    pub(crate) git_rx: std::sync::mpsc::Receiver<Option<GitInfo>>,
+
+    pub(crate) watcher: DirWatcher,
+    pub(crate) watches_dirty: bool,
 
     pub(crate) show_overlay: bool,
     pub(crate) overlay_query: String,
@@ -89,10 +123,12 @@ impl FerrisExplorerApp {
         let (search_tx, search_rx) = std::sync::mpsc::channel();
         let (listing_tx, listing_rx) = std::sync::mpsc::channel();
         let (overlay_tx, overlay_rx) = std::sync::mpsc::channel();
+        let (op_tx, op_rx) = std::sync::mpsc::channel();
+        let (git_tx, git_rx) = std::sync::mpsc::channel();
 
         let indexing_status = IndexStatus::compute();
 
-        Self {
+        let mut app = Self {
             tabs: vec![first_tab],
             active_tab_idx: 0,
             detached_tabs: Vec::new(),
@@ -111,7 +147,9 @@ impl FerrisExplorerApp {
 
             indexing_status,
             indexing_in_progress: false,
+            index_syncing: false,
             index_worker: None,
+            index_maintainer: None,
 
             show_space_hoggers: false,
             space_hoggers_results: Vec::new(),
@@ -128,8 +166,35 @@ impl FerrisExplorerApp {
             saved_searches: crate::app::persistence::SavedSearchesStore::load(),
             search_history: crate::app::persistence::SearchHistoryStore::load(),
             show_history: false,
+            favorites: FavoritesStore::load(),
 
             confirm_delete: None,
+            show_details: true,
+            show_hidden: false,
+            show_preview_overlay: false,
+            show_command_palette: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+
+            split_tab: None,
+            focused_pane: PaneFocus::Primary,
+
+            editing_location: false,
+            location_text: String::new(),
+            prompt: None,
+            clipboard: None,
+
+            operations: Vec::new(),
+            op_tx,
+            op_rx,
+
+            git_info: None,
+            git_tx,
+            git_rx,
+
+            watcher: DirWatcher::new(),
+            watches_dirty: true,
+
             show_overlay: false,
             overlay_query: String::new(),
             overlay_last_query: String::new(),
@@ -138,13 +203,22 @@ impl FerrisExplorerApp {
             overlay_in_progress: false,
             preview_cache: None,
             preview_job: None,
-        }
+        };
+        app.request_git_status();
+        app
     }
 }
 
 impl eframe::App for FerrisExplorerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_background_messages();
+
+        if self.index_maintainer.is_none()
+            && !self.indexing_in_progress
+            && crate::app::persistence::IndexStatus::db_path().exists()
+        {
+            self.start_index_live();
+        }
 
         if !self.visuals_initialized {
             crate::ui::helpers::apply_theme(ctx);
@@ -154,6 +228,19 @@ impl eframe::App for FerrisExplorerApp {
         let provider = &LocalFileProvider;
 
         self.show_delete_confirmation(ctx);
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            if path.is_dir() {
+                self.add_favorite(path);
+            }
+        }
 
         self.handle_keyboard_shortcuts(ctx, provider);
 
@@ -171,7 +258,11 @@ impl eframe::App for FerrisExplorerApp {
 
         self.show_sidebar(ctx, provider);
 
-        self.show_details_panel(ctx);
+        self.show_split_pane(ctx);
+
+        if self.show_details {
+            self.show_details_panel(ctx);
+        }
 
         self.show_file_list(ctx, provider);
 
@@ -180,71 +271,40 @@ impl eframe::App for FerrisExplorerApp {
         self.show_space_hoggers_window(ctx);
 
         self.show_global_search_overlay(ctx);
-    }
-}
+        self.show_command_palette(ctx);
+        self.show_preview_overlay(ctx);
+        self.show_prompt(ctx);
 
-impl FerrisExplorerApp {
-    pub(crate) fn handle_keyboard_shortcuts(
-        &mut self,
-        ctx: &egui::Context,
-        _provider: &LocalFileProvider,
-    ) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P)) {
-            self.show_overlay = !self.show_overlay;
-            if self.show_overlay {
-                self.overlay_query.clear();
-                self.overlay_last_query.clear();
-                self.overlay_results.clear();
-                self.overlay_selected_idx = 0;
-            }
+        if self.watches_dirty {
+            self.sync_watches();
+            self.watches_dirty = false;
         }
 
-        if self.show_overlay
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.show_overlay = false;
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
-            ctx.memory_mut(|mem| mem.request_focus(egui::Id::new("search_input")));
-        }
-
-        if self.tabs.len() > 1
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::W))
-        {
-            self.close_docked_tab(self.active_tab_idx);
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
-            let parent = self.tabs[self.active_tab_idx]
-                .current_dir
-                .parent()
-                .map(|p| p.to_path_buf());
-            if let Some(parent) = parent {
-                let id = self.tabs[self.active_tab_idx].id;
-                self.navigate_tab(id, parent);
-            }
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-            let tab = &self.tabs[self.active_tab_idx];
-            if !tab.selected_nodes.is_empty() {
-                let targets: Vec<(PathBuf, bool)> = tab
-                    .selected_nodes
-                    .iter()
-                    .map(|n| (n.path.clone(), n.is_dir))
-                    .collect();
-                self.confirm_delete = Some(targets);
-            }
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
-            self.tabs[self.active_tab_idx].select_all_visible();
+        if self.needs_repaint() {
+            ctx.request_repaint();
         }
     }
 }
 
 impl FerrisExplorerApp {
+    fn needs_repaint(&self) -> bool {
+        self.indexing_in_progress
+            || self.index_syncing
+            || self.space_hoggers_in_progress
+            || self.delete_in_progress
+            || self.overlay_in_progress
+            || self.preview_job.is_some()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.listing_in_progress || t.analyzing || t.search_in_flight)
+            || self
+                .split_tab
+                .as_ref()
+                .is_some_and(|t| t.listing_in_progress || t.analyzing || t.search_in_flight)
+            || self.operations.iter().any(|o| !o.done)
+    }
+
     pub(crate) fn execute_search(&mut self) {
         let tab = &mut self.tabs[self.active_tab_idx];
         tab.cancel_search();
@@ -255,52 +315,24 @@ impl FerrisExplorerApp {
 
         let db = IndexStatus::db_path();
         let mut parsed = ParsedQuery::parse(&tab.search_query);
-        // Main-bar search is always scoped to the current folder tree. The
-        // global overlay is the entry point for a whole-index query.
-        parsed.scope_path = Some(tab.current_dir.clone());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        // Filter-only queries (`ext:rs`, `size:>1gb`, saved searches) run
+        // against the whole index. Free text and `here:` stay in this tree.
+        if !parsed.is_index_wide() {
+            parsed.scope_path = Some(tab.current_dir.clone());
+        }
 
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         tab.search_cancel = Some(cancel.clone());
+        tab.search_in_flight = true;
         let tab_id = tab.id;
         let tx = self.search_tx.clone();
         let query_id = tab.search_query.clone();
 
         let index_ready = db.exists() && !self.indexing_in_progress;
-        if index_ready {
-            std::thread::spawn(move || {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let outcome = DbManager::query_disk_index(&db, &parsed);
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let update = match outcome {
-                    Ok(res) => SearchUpdate {
-                        tab: tab_id,
-                        query: query_id,
-                        results: filter_and_rank(res, &parsed, now),
-                        error: None,
-                    },
-                    Err(e) => SearchUpdate {
-                        tab: tab_id,
-                        query: query_id,
-                        results: Vec::new(),
-                        error: Some(e.to_string()),
-                    },
-                };
-                let _ = tx.send(update);
-            });
-        } else {
-            let root = tab.current_dir.clone();
-            std::thread::spawn(move || {
-                crate::search::walk_dir_search(root, parsed, cancel, tx, tab_id, query_id);
-            });
-        }
+        let db_opt = if db.exists() { Some(db) } else { None };
+        std::thread::spawn(move || {
+            crate::search::run_search(parsed, db_opt, index_ready, cancel, tx, tab_id, query_id);
+        });
     }
 
     pub(crate) fn schedule_listing(&mut self, tab_id: TabId) {
@@ -320,14 +352,28 @@ impl FerrisExplorerApp {
     }
 
     pub(crate) fn navigate_tab(&mut self, tab_id: TabId, path: std::path::PathBuf) {
+        self.navigate_tab_inner(tab_id, path, true);
+    }
+
+    pub(crate) fn navigate_tab_inner(
+        &mut self,
+        tab_id: TabId,
+        path: std::path::PathBuf,
+        record_history: bool,
+    ) {
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.search_query.clear();
             tab.search_results.clear();
             tab.search_error = None;
-            tab.current_dir = path;
+            tab.current_dir = path.clone();
+            if record_history {
+                tab.record_nav(path);
+            }
             tab.begin_async_listing();
         }
         self.schedule_listing(tab_id);
+        self.watches_dirty = true;
+        self.request_git_status();
     }
 
     pub(crate) fn close_docked_tab(&mut self, idx: usize) {
@@ -346,6 +392,7 @@ impl FerrisExplorerApp {
         for tab in self
             .tabs
             .iter()
+            .chain(self.split_tab.iter())
             .chain(self.detached_tabs.iter().map(|(_, t)| t))
         {
             for node in tab.items.iter().chain(tab.search_results.iter()) {
@@ -375,8 +422,8 @@ impl FerrisExplorerApp {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                DbManager::query_disk_index(&db, &parsed)
-                    .map(|res| filter_and_rank(res, &parsed, now))
+                crate::db::DbManager::query_disk_index(&db, &parsed)
+                    .map(|res| crate::search::filter_and_rank(res, &parsed, now))
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -389,8 +436,13 @@ impl FerrisExplorerApp {
         });
     }
 
-    /// Look up a tab by id across both docked and detached tabs.
+    /// Look up a tab by id across docked, split, and detached tabs.
     pub(crate) fn tab_by_id_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        if let Some(tab) = self.split_tab.as_mut() {
+            if tab.id == id {
+                return Some(tab);
+            }
+        }
         self.tabs
             .iter_mut()
             .chain(self.detached_tabs.iter_mut().map(|(_, tab)| tab))
@@ -400,11 +452,35 @@ impl FerrisExplorerApp {
 
 impl FerrisExplorerApp {
     pub(crate) fn start_indexing(&mut self) {
+        self.stop_index_live();
         self.indexing_in_progress = true;
+        self.index_syncing = false;
         self.indexing_status = "Starting indexer...".to_string();
 
         let db = IndexStatus::db_path();
         self.index_worker = Some(IndexWorker::start(&db));
+    }
+
+    pub(crate) fn start_index_live(&mut self) {
+        if self.indexing_in_progress {
+            return;
+        }
+        let db = IndexStatus::db_path();
+        if !db.exists() {
+            return;
+        }
+        self.stop_index_live();
+        self.index_syncing = true;
+        self.indexing_status = "Syncing index…".to_string();
+        self.index_maintainer = Some(IndexMaintainer::start_live(&db));
+    }
+
+    pub(crate) fn stop_index_live(&mut self) {
+        if let Some(ref worker) = self.index_maintainer {
+            worker.cancel();
+        }
+        self.index_maintainer = None;
+        self.index_syncing = false;
     }
 
     pub(crate) fn start_space_hogger_scan(&mut self) {

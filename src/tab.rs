@@ -46,6 +46,7 @@ pub struct Tab {
     pub search_results: Vec<VNode>,
     pub search_cancel: Option<Arc<AtomicBool>>,
     pub search_error: Option<String>,
+    pub search_in_flight: bool,
 
     // Storage analysis state
     pub analyzing: bool,
@@ -56,6 +57,11 @@ pub struct Tab {
     /// Set when `list_dir` fails so an unreadable folder is not painted as empty.
     pub listing_error: Option<String>,
     pub listing_in_progress: bool,
+
+    /// Navigation history for Back / Forward. `nav_index` points at the
+    /// currently displayed path inside `nav_stack`.
+    pub nav_stack: Vec<PathBuf>,
+    pub nav_index: usize,
 }
 
 impl Tab {
@@ -63,7 +69,7 @@ impl Tab {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             id: TabId::next(),
-            current_dir: dir,
+            current_dir: dir.clone(),
             items: Vec::new(),
             selected_nodes: Vec::new(),
             last_selected_path: None,
@@ -73,13 +79,52 @@ impl Tab {
             search_results: Vec::new(),
             search_cancel: None,
             search_error: None,
+            search_in_flight: false,
             analyzing: false,
             analyzer_result: None,
             analyzer_target: None,
             analyzer_cancel: None,
             listing_error: None,
             listing_in_progress: false,
+            nav_stack: vec![dir.clone()],
+            nav_index: 0,
         }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.nav_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_stack.len()
+    }
+
+    /// Record `path` as the current location, dropping any forward entries.
+    pub fn record_nav(&mut self, path: PathBuf) {
+        if self.nav_stack.get(self.nav_index) == Some(&path) {
+            return;
+        }
+        if !self.nav_stack.is_empty() {
+            self.nav_stack.truncate(self.nav_index + 1);
+        }
+        self.nav_stack.push(path);
+        self.nav_index = self.nav_stack.len().saturating_sub(1);
+    }
+
+    pub fn history_back(&mut self) -> Option<PathBuf> {
+        if !self.can_go_back() {
+            return None;
+        }
+        self.nav_index -= 1;
+        self.nav_stack.get(self.nav_index).cloned()
+    }
+
+    pub fn history_forward(&mut self) -> Option<PathBuf> {
+        if !self.can_go_forward() {
+            return None;
+        }
+        self.nav_index += 1;
+        self.nav_stack.get(self.nav_index).cloned()
     }
 
     /// Returns true if the given path is in the selection.
@@ -187,12 +232,16 @@ impl Tab {
         query: &str,
         results: Vec<VNode>,
         error: Option<String>,
+        complete: bool,
     ) -> bool {
         if self.search_query != query {
             return false;
         }
         self.search_results = results;
         self.search_error = error;
+        if complete {
+            self.search_in_flight = false;
+        }
         true
     }
 
@@ -212,6 +261,7 @@ impl Tab {
     pub fn cancel_search(&mut self) {
         self.search_results.clear();
         self.search_error = None;
+        self.search_in_flight = false;
         if let Some(cancel) = &self.search_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -334,7 +384,7 @@ mod tests {
         let mut tab = tab_with(0);
         tab.search_query = "main".to_string();
 
-        assert!(tab.apply_search_update("main", vec![node("main.rs")], None));
+        assert!(tab.apply_search_update("main", vec![node("main.rs")], None, true));
         assert_eq!(tab.search_results.len(), 1);
     }
 
@@ -345,7 +395,7 @@ mod tests {
         tab.search_results = vec![node("kept.rs")];
 
         // A crawl for the previous query finishes after the user retyped.
-        assert!(!tab.apply_search_update("older", vec![node("stale.rs")], None));
+        assert!(!tab.apply_search_update("older", vec![node("stale.rs")], None, true));
         assert_eq!(tab.search_results.len(), 1);
         assert_eq!(tab.search_results[0].name, "kept.rs");
     }
@@ -441,6 +491,33 @@ mod tests {
         assert!(scan.load(Ordering::Relaxed));
         assert!(tab.search_cancel.is_none());
         assert!(tab.analyzer_cancel.is_none());
+    }
+
+    #[test]
+    fn navigation_history_back_and_forward() {
+        let mut tab = Tab::new(PathBuf::from("/a"));
+        tab.record_nav(PathBuf::from("/a/b"));
+        tab.record_nav(PathBuf::from("/a/b/c"));
+        assert!(tab.can_go_back());
+        assert!(!tab.can_go_forward());
+        assert_eq!(tab.history_back(), Some(PathBuf::from("/a/b")));
+        assert_eq!(tab.history_back(), Some(PathBuf::from("/a")));
+        assert!(!tab.can_go_back());
+        assert_eq!(tab.history_forward(), Some(PathBuf::from("/a/b")));
+        // Recording a new path drops the forward stack.
+        tab.record_nav(PathBuf::from("/other"));
+        assert!(!tab.can_go_forward());
+        assert_eq!(
+            tab.nav_stack.last().map(|p| p.as_path()),
+            Some(Path::new("/other"))
+        );
+    }
+
+    #[test]
+    fn record_nav_ignores_the_path_already_showing() {
+        let mut tab = Tab::new(PathBuf::from("/a"));
+        tab.record_nav(PathBuf::from("/a"));
+        assert_eq!(tab.nav_stack.len(), 1);
     }
 
     #[test]

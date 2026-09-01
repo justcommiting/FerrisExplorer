@@ -42,7 +42,10 @@ fn scope_conditions(
     params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
 ) -> Option<String> {
     let scope = parsed.scope_path.as_ref()?;
-    let scope_str = scope.to_string_lossy().into_owned();
+    let mut scope_str = scope.to_string_lossy().into_owned();
+    while scope_str.len() > 1 && scope_str.ends_with('/') {
+        scope_str.pop();
+    }
     if parsed.scope_current_dir {
         params.push(Box::new(scope_str));
         Some(format!("{path_expr} = ?"))
@@ -67,12 +70,19 @@ CREATE TABLE IF NOT EXISTS directories (
     parent_id INTEGER REFERENCES directories(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     path TEXT NOT NULL,
-    direct_size INTEGER NOT NULL DEFAULT 0
+    direct_size INTEGER NOT NULL DEFAULT 0,
+    mtime INTEGER NOT NULL DEFAULT 0,
+    indexed_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dir_parent_name ON directories(parent_id, name);
 CREATE INDEX IF NOT EXISTS idx_dir_parent ON directories(parent_id);
 CREATE INDEX IF NOT EXISTS idx_dir_path ON directories(path);
 CREATE INDEX IF NOT EXISTS idx_dir_size ON directories(direct_size);
+
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,6 +110,7 @@ enum WalkItem {
         path: PathBuf,
         parent_path: Option<PathBuf>,
         name: String,
+        mtime: i64,
     },
     File {
         dir_path: PathBuf,
@@ -109,6 +120,74 @@ enum WalkItem {
         created: i64,
         extension: Option<String>,
     },
+}
+
+fn path_mtime(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .map(meta_mtime)
+        .unwrap_or(0)
+}
+
+/// Directory-mtime used to skip unchanged folders. Microseconds so two
+/// creates in the same second still invalidate the cached listing.
+fn meta_mtime(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+fn meta_created(meta: &std::fs::Metadata) -> i64 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn meta_mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// APFS firmlink: `/System/Volumes/Data/Users/...` is the same tree as
+/// `/Users/...`. Prefer the short path so search hits and open/reveal work.
+fn user_facing_path(path: PathBuf) -> PathBuf {
+    const PREFIX: &str = "/System/Volumes/Data";
+    match path.strip_prefix(PREFIX) {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => path,
+    }
+}
+
+fn dedupe_index_nodes(nodes: Vec<crate::core::VNode>) -> Vec<crate::core::VNode> {
+    let mut seen = std::collections::HashSet::new();
+    nodes
+        .into_iter()
+        .filter(|n| seen.insert(n.path.clone()))
+        .collect()
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Paths we never index or watch, matching the walker skip list.
+pub fn ignored_index_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s != "/" && skip_dir(s))
+    })
 }
 
 fn walk_root(
@@ -126,6 +205,7 @@ fn walk_root(
             path: root.to_path_buf(),
             parent_path: None,
             name: root_name,
+            mtime: path_mtime(root),
         })
         .is_err()
     {
@@ -164,11 +244,13 @@ fn walk_root(
                 if skip_dir(&name) {
                     continue;
                 }
+                let mtime = entry.metadata().as_ref().map(meta_mtime).unwrap_or(0);
                 if tx
                     .send(WalkItem::Dir {
                         path: path.clone(),
                         parent_path: Some(current_dir.clone()),
                         name,
+                        mtime,
                     })
                     .is_err()
                 {
@@ -183,25 +265,15 @@ fn walk_root(
                 let ext = path
                     .extension()
                     .map(|e| e.to_string_lossy().to_ascii_lowercase());
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let created = meta
-                    .created()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+                let modified = meta_mtime_secs(&meta);
+                let created = meta_created(&meta);
                 if tx
                     .send(WalkItem::File {
                         dir_path: current_dir.clone(),
                         name,
                         size: meta.len() as i64,
-                        modified: modified as i64,
-                        created: created as i64,
+                        modified,
+                        created,
                         extension: ext,
                     })
                     .is_err()
@@ -213,12 +285,56 @@ fn walk_root(
     }
 }
 
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    for sql in [
+        "ALTER TABLE directories ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE directories ADD COLUMN indexed_at INTEGER NOT NULL DEFAULT 0",
+    ] {
+        if let Err(e) = conn.execute(sql, []) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct SyncStats {
+    pub dirs_checked: usize,
+    pub dirs_listed: usize,
+    pub files_upserted: usize,
+    pub files_removed: usize,
+}
+
+struct ListedDir {
+    upserted: usize,
+    removed: usize,
+    child_dirs: Vec<PathBuf>,
+}
+
 pub struct DbManager;
 
 impl DbManager {
     pub fn init_db(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(conn)?;
+        Ok(())
+    }
+
+    fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO index_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )?;
         Ok(())
     }
 
@@ -242,7 +358,7 @@ impl DbManager {
         if want_dirs {
             results.extend(Self::query_indexed_dirs(&conn, parsed)?);
         }
-        Ok(results)
+        Ok(dedupe_index_nodes(results))
     }
 
     fn query_indexed_files(
@@ -257,10 +373,20 @@ impl DbManager {
             conditions.push("f.name LIKE ? ESCAPE '\\'".to_string());
             param_values.push(Box::new(like_val));
         }
+        if let Some(ref name) = parsed.name {
+            let like_val = format!("%{}%", escape_like(name));
+            conditions.push("f.name LIKE ? ESCAPE '\\'".to_string());
+            param_values.push(Box::new(like_val));
+        }
 
         if let Some(ref ext) = parsed.ext {
-            conditions.push("LOWER(f.extension) = ?".to_string());
-            param_values.push(Box::new(ext.to_ascii_lowercase()));
+            // Match the stored extension, and also names that end in `.ext`
+            // in case an older row has a NULL extension column.
+            let ext = ext.to_ascii_lowercase();
+            conditions
+                .push("(LOWER(IFNULL(f.extension, '')) = ? OR LOWER(f.name) LIKE ?)".to_string());
+            param_values.push(Box::new(ext.clone()));
+            param_values.push(Box::new(format!("%.{ext}")));
         }
 
         if let Some(min) = parsed.min_size {
@@ -316,7 +442,7 @@ impl DbManager {
             let modified: i64 = row.get(2)?;
             let created: i64 = row.get(3)?;
             let parent_path: String = row.get(4)?;
-            let full_path = PathBuf::from(parent_path).join(&name);
+            let full_path = user_facing_path(PathBuf::from(parent_path).join(&name));
             Ok(crate::core::VNode {
                 name,
                 path: full_path,
@@ -342,6 +468,11 @@ impl DbManager {
 
         if !parsed.text.is_empty() {
             let like_val = format!("%{}%", escape_like(&parsed.text));
+            conditions.push("d.name LIKE ? ESCAPE '\\'".to_string());
+            param_values.push(Box::new(like_val));
+        }
+        if let Some(ref name) = parsed.name {
+            let like_val = format!("%{}%", escape_like(name));
             conditions.push("d.name LIKE ? ESCAPE '\\'".to_string());
             param_values.push(Box::new(like_val));
         }
@@ -389,7 +520,7 @@ impl DbManager {
             let path: String = row.get(2)?;
             Ok(crate::core::VNode {
                 name,
-                path: PathBuf::from(path),
+                path: user_facing_path(PathBuf::from(path)),
                 size: size as u64,
                 is_dir: true,
                 is_symlink: false,
@@ -433,9 +564,12 @@ impl DbManager {
         let db_tx = conn.transaction()?;
         // Overlapping roots (e.g. `/` and `/Volumes/Macintosh HD`) can insert
         // the same (parent, name); upsert instead of failing the unique index.
+        let indexed_at = now_secs();
         let mut dir_stmt = db_tx.prepare(
-            "INSERT INTO directories (parent_id, name, path) VALUES (?, ?, ?) \
-             ON CONFLICT(parent_id, name) DO UPDATE SET path = excluded.path \
+            "INSERT INTO directories (parent_id, name, path, mtime, indexed_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(parent_id, name) DO UPDATE SET \
+                path = excluded.path, mtime = excluded.mtime, indexed_at = excluded.indexed_at \
              RETURNING id",
         )?;
         // Same overlap one level down: `OR IGNORE` plus UNIQUE(directory_id, name)
@@ -455,14 +589,15 @@ impl DbManager {
                     path,
                     parent_path,
                     name,
+                    mtime,
                 } => {
                     let parent_id: Option<i64> =
                         parent_path.as_ref().and_then(|p| dir_map.get(p)).copied();
                     let path_str = path.to_string_lossy().into_owned();
-                    let id: i64 = dir_stmt
-                        .query_row(rusqlite::params![parent_id, name, path_str], |row| {
-                            row.get(0)
-                        })?;
+                    let id: i64 = dir_stmt.query_row(
+                        rusqlite::params![parent_id, name, path_str, mtime, indexed_at],
+                        |row| row.get(0),
+                    )?;
                     // First write wins: overlapping root walks can emit the
                     // same path twice (NULL parent_id is not unique).
                     dir_map.entry(path).or_insert(id);
@@ -516,6 +651,16 @@ impl DbManager {
         size_stmt.finalize()?;
 
         db_tx.commit()?;
+        let _ = Self::meta_set(&conn, "last_sync", &now_secs().to_string());
+        let _ = Self::meta_set(
+            &conn,
+            "roots",
+            &roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let _ = progress_tx.send(total_indexed);
         Ok(total_indexed)
     }
@@ -541,22 +686,406 @@ impl DbManager {
         Ok(results)
     }
 
-    /// Remove a path (file or directory) from the SQLite index.
-    /// Nested directory rows and their files are deleted too; file deletes
-    /// decrement the parent directory's `direct_size`.
-    pub fn delete_from_index(
+    /// Re-read one directory's immediate files into the index. Used by the
+    /// filesystem watcher so a single create/delete does not rebuild the world.
+    pub fn refresh_directory(
         db_path: &Path,
-        target_path: &Path,
+        dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !db_path.exists() {
+            return Ok(());
+        }
         let conn = open_db(db_path)?;
-        let path_str = target_path.to_string_lossy();
-
-        let dir_result: Result<i64> = conn.query_row(
+        let dir_str = dir.to_string_lossy();
+        let dir_id: i64 = match conn.query_row(
             "SELECT id FROM directories WHERE path = ?1",
-            [&path_str.as_ref()],
+            [dir_str.as_ref()],
+            |row| row.get(0),
+        ) {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    continue;
+                }
+                live.insert(name.to_string());
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0) as i64;
+                let created = meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0) as i64;
+                conn.execute(
+                    "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                     ON CONFLICT(directory_id, name) DO UPDATE SET
+                        size = excluded.size,
+                        modified_at = excluded.modified_at,
+                        created_at = excluded.created_at,
+                        extension = excluded.extension",
+                    rusqlite::params![dir_id, name, meta.len() as i64, modified, created, ext],
+                )?;
+            }
+        }
+
+        let mut stmt = conn.prepare("SELECT name FROM files WHERE directory_id = ?1")?;
+        let existing: Vec<String> = stmt
+            .query_map([dir_id], |row| row.get(0))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for name in existing {
+            if !live.contains(&name) {
+                conn.execute(
+                    "DELETE FROM files WHERE directory_id = ?1 AND name = ?2",
+                    rusqlite::params![dir_id, name],
+                )?;
+            }
+        }
+
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM files WHERE directory_id = ?1",
+            [dir_id],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE directories SET direct_size = ?1, mtime = ?2, indexed_at = ?3 WHERE id = ?4",
+            rusqlite::params![sum, path_mtime(dir), now_secs(), dir_id],
+        )?;
+        Ok(())
+    }
+
+    /// Incremental catch-up: reuse the existing database, only re-list
+    /// directories whose mtime changed (creates/deletes/renames). Used on
+    /// startup so an index built once stays current after the app was closed.
+    pub fn sync_roots(
+        db_path: &Path,
+        roots: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+        progress_tx: &std::sync::mpsc::Sender<usize>,
+    ) -> Result<SyncStats, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let conn = open_db(db_path)?;
+        DbManager::init_db(&conn)?;
+
+        let mut stats = SyncStats {
+            dirs_checked: 0,
+            dirs_listed: 0,
+            files_upserted: 0,
+            files_removed: 0,
+        };
+        let mut stack: Vec<PathBuf> = roots.to_vec();
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+        while let Some(dir) = stack.pop() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Indexing cancelled".into());
+            }
+            if ignored_index_path(&dir) {
+                continue;
+            }
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            stats.dirs_checked += 1;
+            if stats.dirs_checked.is_multiple_of(200) {
+                let _ = progress_tx.send(stats.dirs_checked);
+            }
+
+            let live_meta = match std::fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() => m,
+                Ok(_) => {
+                    Self::delete_from_index_conn(&conn, &dir)?;
+                    continue;
+                }
+                Err(_) => {
+                    Self::delete_from_index_conn(&conn, &dir)?;
+                    continue;
+                }
+            };
+            let live_mtime = meta_mtime(&live_meta);
+            let dir_id = Self::ensure_directory_conn(&conn, &dir)?;
+
+            let indexed_mtime: i64 = conn
+                .query_row(
+                    "SELECT mtime FROM directories WHERE id = ?1",
+                    [dir_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+
+            if indexed_mtime == live_mtime && indexed_mtime > 0 {
+                let mut stmt = conn.prepare("SELECT path FROM directories WHERE parent_id = ?1")?;
+                let children: Vec<PathBuf> = stmt
+                    .query_map([dir_id], |row| {
+                        let p: String = row.get(0)?;
+                        Ok(PathBuf::from(p))
+                    })?
+                    .flatten()
+                    .collect();
+                drop(stmt);
+                stack.extend(children);
+                continue;
+            }
+
+            stats.dirs_listed += 1;
+            let listed = Self::list_and_diff_dir(&conn, dir_id, &dir)?;
+            stats.files_upserted += listed.upserted;
+            stats.files_removed += listed.removed;
+            stack.extend(listed.child_dirs);
+        }
+
+        let _ = Self::meta_set(&conn, "last_sync", &now_secs().to_string());
+        let _ = Self::meta_set(
+            &conn,
+            "roots",
+            &roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let _ = progress_tx.send(stats.dirs_checked);
+        Ok(stats)
+    }
+
+    /// Apply a single filesystem change (create/modify/delete) to the index.
+    pub fn apply_fs_change(
+        db_path: &Path,
+        path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !db_path.exists() || ignored_index_path(path) {
+            return Ok(());
+        }
+        let conn = open_db(db_path)?;
+        DbManager::init_db(&conn)?;
+
+        match std::fs::symlink_metadata(path) {
+            Err(_) => {
+                Self::delete_from_index_conn(&conn, path)?;
+            }
+            Ok(meta) if meta.is_dir() => {
+                drop(conn);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let _ = Self::sync_roots(db_path, &[path.to_path_buf()], &cancel, &tx)?;
+            }
+            Ok(meta) => {
+                let Some(parent) = path.parent() else {
+                    return Ok(());
+                };
+                let dir_id = Self::ensure_directory_conn(&conn, parent)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| "invalid name".to_string())?;
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                conn.execute(
+                    "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                     ON CONFLICT(directory_id, name) DO UPDATE SET
+                        size = excluded.size,
+                        modified_at = excluded.modified_at,
+                        created_at = excluded.created_at,
+                        extension = excluded.extension",
+                    rusqlite::params![
+                        dir_id,
+                        name,
+                        meta.len() as i64,
+                        meta_mtime_secs(&meta),
+                        meta_created(&meta),
+                        ext
+                    ],
+                )?;
+                let sum: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(size), 0) FROM files WHERE directory_id = ?1",
+                    [dir_id],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "UPDATE directories SET direct_size = ?1 WHERE id = ?2",
+                    rusqlite::params![sum, dir_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_directory_conn(conn: &Connection, path: &Path) -> rusqlite::Result<i64> {
+        let path_str = path.to_string_lossy();
+        if let Ok(id) = conn.query_row(
+            "SELECT id FROM directories WHERE path = ?1",
+            [path_str.as_ref()],
+            |row| row.get(0),
+        ) {
+            return Ok(id);
+        }
+        let parent_id = match path.parent() {
+            Some(parent) if parent != path => Some(Self::ensure_directory_conn(conn, parent)?),
+            _ => None,
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.into_owned());
+        let path_owned = path.to_string_lossy().into_owned();
+        conn.query_row(
+            "INSERT INTO directories (parent_id, name, path, mtime, indexed_at)
+             VALUES (?1, ?2, ?3, 0, 0)
+             ON CONFLICT(parent_id, name) DO UPDATE SET path = excluded.path
+             RETURNING id",
+            rusqlite::params![parent_id, name, path_owned],
+            |row| row.get(0),
+        )
+    }
+
+    fn list_and_diff_dir(
+        conn: &Connection,
+        dir_id: i64,
+        dir: &Path,
+    ) -> Result<ListedDir, Box<dyn std::error::Error + Send + Sync>> {
+        let mut live_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut live_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut child_dirs = Vec::new();
+        let mut upserted = 0usize;
+
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if skip_dir(name) {
+                        continue;
+                    }
+                    live_dirs.insert(name.to_string());
+                    let _ = Self::ensure_directory_conn(conn, &path);
+                    child_dirs.push(path);
+                } else if ft.is_file() {
+                    live_files.insert(name.to_string());
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                    let changed = conn.execute(
+                        "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                         ON CONFLICT(directory_id, name) DO UPDATE SET
+                            size = excluded.size,
+                            modified_at = excluded.modified_at,
+                            created_at = excluded.created_at,
+                            extension = excluded.extension
+                         WHERE files.size != excluded.size
+                            OR files.modified_at != excluded.modified_at",
+                        rusqlite::params![
+                            dir_id,
+                            name,
+                            meta.len() as i64,
+                            meta_mtime_secs(&meta),
+                            meta_created(&meta),
+                            ext
+                        ],
+                    )?;
+                    if changed > 0 {
+                        upserted += 1;
+                    }
+                }
+            }
+        }
+
+        let mut stmt = conn.prepare("SELECT name FROM files WHERE directory_id = ?1")?;
+        let existing_files: Vec<String> = stmt
+            .query_map([dir_id], |row| row.get(0))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        let mut removed = 0usize;
+        for name in existing_files {
+            if !live_files.contains(&name) {
+                conn.execute(
+                    "DELETE FROM files WHERE directory_id = ?1 AND name = ?2",
+                    rusqlite::params![dir_id, name],
+                )?;
+                removed += 1;
+            }
+        }
+
+        let mut stmt =
+            conn.prepare("SELECT id, name, path FROM directories WHERE parent_id = ?1")?;
+        let existing_dirs: Vec<(i64, String, PathBuf)> = stmt
+            .query_map([dir_id], |row| {
+                let id: i64 = row.get(0)?;
+                let name: String = row.get(1)?;
+                let path: String = row.get(2)?;
+                Ok((id, name, PathBuf::from(path)))
+            })?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for (_id, name, path) in existing_dirs {
+            if !live_dirs.contains(&name) {
+                Self::delete_from_index_conn(conn, &path)?;
+            }
+        }
+
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM files WHERE directory_id = ?1",
+            [dir_id],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE directories SET direct_size = ?1, mtime = ?2, indexed_at = ?3 WHERE id = ?4",
+            rusqlite::params![sum, path_mtime(dir), now_secs(), dir_id],
+        )?;
+
+        Ok(ListedDir {
+            upserted,
+            removed,
+            child_dirs,
+        })
+    }
+
+    fn delete_from_index_conn(conn: &Connection, target_path: &Path) -> rusqlite::Result<()> {
+        let path_str = target_path.to_string_lossy();
+        let dir_result: rusqlite::Result<i64> = conn.query_row(
+            "SELECT id FROM directories WHERE path = ?1",
+            [path_str.as_ref()],
             |row| row.get(0),
         );
-
         if dir_result.is_ok() {
             let like = format!("{}/%", escape_like(&path_str));
             conn.execute(
@@ -573,7 +1102,7 @@ impl DbManager {
             let parent_str = parent.to_string_lossy();
             if let Ok(parent_id) = conn.query_row::<i64, _, _>(
                 "SELECT id FROM directories WHERE path = ?1",
-                [&parent_str.as_ref()],
+                [parent_str.as_ref()],
                 |row| row.get(0),
             ) {
                 let file_name = target_path
@@ -599,6 +1128,18 @@ impl DbManager {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Remove a path (file or directory) from the SQLite index.
+    /// Nested directory rows and their files are deleted too; file deletes
+    /// decrement the parent directory's `direct_size`.
+    pub fn delete_from_index(
+        db_path: &Path,
+        target_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let conn = open_db(db_path)?;
+        Self::delete_from_index_conn(&conn, target_path)?;
         Ok(())
     }
 }
@@ -730,6 +1271,59 @@ mod tests {
     }
 
     #[test]
+    fn query_disk_index_matches_name_filter() {
+        let tmp = TempDir::new("db_query_name");
+        tmp.file("Cargo.toml", b"[package]");
+        tmp.file("main.rs", b"fn main() {}");
+        let db_dir = TempDir::new("db_query_name_db");
+        let db_path = index_into(&tmp, &db_dir);
+        let hits = DbManager::query_disk_index(
+            &db_path,
+            &crate::search::ParsedQuery::parse(r#"name:"Cargo""#),
+        )
+        .expect("query");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Cargo.toml");
+    }
+
+    #[test]
+    fn refresh_directory_picks_up_new_and_deleted_files() {
+        let tmp = TempDir::new("db_refresh");
+        tmp.file("keep.txt", b"k");
+        tmp.file("gone.txt", b"g");
+        let db_dir = TempDir::new("db_refresh_db");
+        let db_path = index_into(&tmp, &db_dir);
+
+        std::fs::remove_file(tmp.path().join("gone.txt")).unwrap();
+        tmp.file("new.txt", b"n");
+        DbManager::refresh_directory(&db_path, tmp.path()).expect("refresh");
+
+        let hits = DbManager::query_disk_index(&db_path, &crate::search::ParsedQuery::parse("txt"))
+            .expect("query");
+        let mut names: Vec<_> = hits.iter().map(|n| n.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["keep.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn query_disk_index_type_rust_finds_rs_files() {
+        let tmp = TempDir::new("db_query_rust");
+        tmp.file("src/main.rs", b"fn main() {}");
+        tmp.file("src/lib.rs", b"pub fn x() {}");
+        tmp.file("readme.md", b"# hi");
+        let db_dir = TempDir::new("db_query_rust_db");
+        let db_path = index_into(&tmp, &db_dir);
+
+        let hits =
+            DbManager::query_disk_index(&db_path, &crate::search::ParsedQuery::parse("type:rust"))
+                .expect("query");
+        let mut names: Vec<_> = hits.iter().map(|n| n.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["lib.rs", "main.rs"]);
+        assert!(hits.iter().all(|n| !n.is_dir));
+    }
+
+    #[test]
     fn query_disk_index_matches_mixed_case_extensions() {
         let tmp = TempDir::new("db_query_ext");
         tmp.file("Report.PDF", b"%PDF");
@@ -843,5 +1437,85 @@ mod tests {
         assert!(!db.exists());
         assert!(!tmp.path().join("index.db-wal").exists());
         assert!(!tmp.path().join("index.db-shm").exists());
+    }
+
+    fn names_in_index(db: &Path, query: &str) -> Vec<String> {
+        let mut names: Vec<String> =
+            DbManager::query_disk_index(db, &crate::search::ParsedQuery::parse(query))
+                .expect("query")
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+        names.sort();
+        names
+    }
+
+    fn sync(db: &Path, root: &Path) {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        DbManager::sync_roots(db, &[root.to_path_buf()], &cancel, &tx).expect("sync");
+    }
+
+    #[test]
+    fn sync_roots_picks_up_files_added_while_offline() {
+        let tmp = TempDir::new("sync_add");
+        tmp.file("old.txt", b"old");
+        let db_dir = TempDir::new("sync_add_db");
+        let db = index_into(&tmp, &db_dir);
+
+        tmp.file("new.txt", b"new");
+        tmp.file("nested/deep.rs", b"fn x() {}");
+        sync(&db, tmp.path());
+
+        let names = names_in_index(&db, "txt");
+        assert!(names.contains(&"old.txt".into()), "{names:?}");
+        assert!(names.contains(&"new.txt".into()), "{names:?}");
+        let rs = names_in_index(&db, "ext:rs");
+        assert_eq!(rs, vec!["deep.rs"]);
+    }
+
+    #[test]
+    fn sync_roots_drops_files_deleted_while_offline() {
+        let tmp = TempDir::new("sync_del");
+        tmp.file("keep.txt", b"k");
+        tmp.file("gone.txt", b"g");
+        tmp.file("dir/a.txt", b"a");
+        let db_dir = TempDir::new("sync_del_db");
+        let db = index_into(&tmp, &db_dir);
+
+        std::fs::remove_file(tmp.path().join("gone.txt")).unwrap();
+        std::fs::remove_dir_all(tmp.path().join("dir")).unwrap();
+        sync(&db, tmp.path());
+
+        let names = names_in_index(&db, "txt");
+        assert_eq!(names, vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn apply_fs_change_inserts_and_deletes_a_file() {
+        let tmp = TempDir::new("apply_fs");
+        tmp.file("seed.txt", b"s");
+        let db_dir = TempDir::new("apply_fs_db");
+        let db = index_into(&tmp, &db_dir);
+
+        let created = tmp.file("live.txt", b"hello");
+        DbManager::apply_fs_change(&db, &created).expect("apply create");
+        assert!(names_in_index(&db, "live").contains(&"live.txt".into()));
+
+        std::fs::remove_file(&created).unwrap();
+        DbManager::apply_fs_change(&db, &created).expect("apply delete");
+        assert!(!names_in_index(&db, "live").contains(&"live.txt".into()));
+    }
+
+    #[test]
+    fn sync_roots_does_not_wipe_unrelated_files() {
+        let tmp = TempDir::new("sync_keep");
+        tmp.file("a.txt", b"a");
+        tmp.file("b.rs", b"b");
+        let db_dir = TempDir::new("sync_keep_db");
+        let db = index_into(&tmp, &db_dir);
+        sync(&db, tmp.path());
+        assert_eq!(names_in_index(&db, "ext:rs"), vec!["b.rs"]);
+        assert_eq!(names_in_index(&db, "a.txt").len(), 1);
     }
 }

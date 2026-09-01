@@ -432,4 +432,240 @@ impl FerrisExplorerApp {
                     });
             });
     }
+
+    pub fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if !self.show_command_palette {
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let overlay_w = (screen.width() * 0.45).clamp(360.0, 560.0);
+        let overlay_h = (screen.height() * 0.5).clamp(240.0, 420.0);
+
+        egui::Area::new(egui::Id::new("palette_backdrop"))
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    screen,
+                    egui::Rounding::ZERO,
+                    egui::Color32::from_black_alpha(160),
+                );
+            });
+
+        let overlay_rect =
+            egui::Rect::from_center_size(screen.center(), egui::Vec2::new(overlay_w, overlay_h));
+
+        let hits = crate::commands::search_commands(&self.palette_query);
+        if self.palette_selected >= hits.len() {
+            self.palette_selected = hits.len().saturating_sub(1);
+        }
+
+        let mut run: Option<crate::commands::CommandId> = None;
+
+        egui::Area::new(egui::Id::new("command_palette"))
+            .fixed_pos(overlay_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(COLOUR_OVERLAY_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, COLOUR_OVERLAY_BORDER))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::Vec2::new(overlay_w, overlay_h));
+                        ui.add_space(10.0);
+                        let resp = ui.add_sized(
+                            [overlay_w - 24.0, 28.0],
+                            egui::TextEdit::singleline(&mut self.palette_query)
+                                .hint_text("Run a command…")
+                                .id(egui::Id::new("palette_input")),
+                        );
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("palette_input")));
+                        if resp.changed() {
+                            self.palette_selected = 0;
+                        }
+
+                        if ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        }) && !hits.is_empty()
+                        {
+                            self.palette_selected = (self.palette_selected + 1).min(hits.len() - 1);
+                        }
+                        if ctx
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                        {
+                            self.palette_selected = self.palette_selected.saturating_sub(1);
+                        }
+                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                        {
+                            if let Some(cmd) = hits.get(self.palette_selected) {
+                                run = Some(cmd.id);
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(overlay_h - 80.0)
+                            .show(ui, |ui| {
+                                for (idx, cmd) in hits.iter().enumerate() {
+                                    let selected = idx == self.palette_selected;
+                                    let shortcut = crate::commands::shortcut_display(cmd.id);
+                                    ui.horizontal(|ui| {
+                                        let label = if selected {
+                                            egui::RichText::new(cmd.label)
+                                                .color(crate::ui::helpers::COLOUR_ACCENT)
+                                        } else {
+                                            egui::RichText::new(cmd.label)
+                                        };
+                                        if ui.selectable_label(selected, label).clicked() {
+                                            run = Some(cmd.id);
+                                        }
+                                        if !shortcut.is_empty() {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(shortcut)
+                                                            .weak()
+                                                            .small()
+                                                            .monospace(),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                                if hits.is_empty() {
+                                    ui.label(egui::RichText::new("No matching commands").weak());
+                                }
+                            });
+                    });
+            });
+
+        if let Some(id) = run {
+            self.show_command_palette = false;
+            self.palette_query.clear();
+            self.dispatch(id, ctx);
+        }
+    }
+
+    pub fn show_preview_overlay(&mut self, ctx: &egui::Context) {
+        if !self.show_preview_overlay {
+            return;
+        }
+        let Some(node) = self.focused_tab().selected_nodes.first().cloned() else {
+            self.show_preview_overlay = false;
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        let w = (screen.width() * 0.7).clamp(480.0, 900.0);
+        let h = (screen.height() * 0.75).clamp(360.0, 700.0);
+        let rect = egui::Rect::from_center_size(screen.center(), egui::Vec2::new(w, h));
+
+        egui::Area::new(egui::Id::new("preview_backdrop"))
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    screen,
+                    egui::Rounding::ZERO,
+                    egui::Color32::from_black_alpha(180),
+                );
+            });
+
+        egui::Area::new(egui::Id::new("preview_overlay"))
+            .fixed_pos(rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(COLOUR_OVERLAY_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, COLOUR_OVERLAY_BORDER))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::Vec2::new(w, h));
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&node.name).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.show_preview_overlay = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(node.path.to_string_lossy().to_string())
+                                .weak()
+                                .small(),
+                        );
+                        ui.separator();
+                        if node.is_dir {
+                            ui.label("Folder — no file preview. Use Calculate Directory Size.");
+                        } else {
+                            FerrisExplorerApp::show_file_preview(
+                                &mut self.preview_cache,
+                                &mut self.preview_job,
+                                ui,
+                                ctx,
+                                &node,
+                            );
+                        }
+                    });
+            });
+    }
+
+    pub fn show_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.prompt.clone() else {
+            return;
+        };
+        let (title, hint) = match &prompt {
+            crate::app::actions::PromptKind::Rename { .. } => ("Rename", "New name"),
+            crate::app::actions::PromptKind::NewFolder { .. } => ("New Folder", "Folder name"),
+            crate::app::actions::PromptKind::MoveTo { .. } => ("Move To…", "Destination path"),
+            crate::app::actions::PromptKind::SaveSearch { .. } => ("Save Search", "Name"),
+        };
+
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let draft = match self.prompt.as_mut() {
+                    Some(crate::app::actions::PromptKind::Rename { draft, .. }) => draft,
+                    Some(crate::app::actions::PromptKind::NewFolder { draft }) => draft,
+                    Some(crate::app::actions::PromptKind::MoveTo { draft }) => draft,
+                    Some(crate::app::actions::PromptKind::SaveSearch { draft }) => draft,
+                    None => return,
+                };
+                let resp = ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .desired_width(320.0)
+                        .hint_text(hint)
+                        .id(egui::Id::new("prompt_input")),
+                );
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("prompt_input")));
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.prompt = None;
+        } else if submit {
+            self.submit_prompt();
+        }
+    }
 }

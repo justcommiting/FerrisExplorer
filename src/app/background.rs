@@ -27,7 +27,12 @@ impl FerrisExplorerApp {
 
         while let Ok(update) = self.search_rx.try_recv() {
             if let Some(tab) = self.tab_by_id_mut(update.tab) {
-                tab.apply_search_update(&update.query, update.results, update.error);
+                tab.apply_search_update(
+                    &update.query,
+                    update.results,
+                    update.error,
+                    update.complete,
+                );
             }
         }
 
@@ -98,6 +103,11 @@ impl FerrisExplorerApp {
                         Self::update_node_size(&mut tab.search_results, &path, size);
                         Self::update_node_size(&mut tab.selected_nodes, &path, size);
                     }
+                    if let Some(tab) = &mut self.split_tab {
+                        Self::update_node_size(&mut tab.items, &path, size);
+                        Self::update_node_size(&mut tab.search_results, &path, size);
+                        Self::update_node_size(&mut tab.selected_nodes, &path, size);
+                    }
                     for (_, tab) in &mut self.detached_tabs {
                         Self::update_node_size(&mut tab.items, &path, size);
                         Self::update_node_size(&mut tab.selected_nodes, &path, size);
@@ -117,23 +127,32 @@ impl FerrisExplorerApp {
         }
 
         // Indexer completion
-        if let Some(ref mut worker) = self.index_worker {
-            if let Some(res) = worker.poll_done() {
-                match res {
-                    Ok(count) => {
-                        let db = IndexStatus::db_path();
-                        let size_str = std::fs::metadata(&db)
-                            .map(|m| format!("{} KB", m.len() / 1024))
-                            .unwrap_or_default();
-                        self.indexing_status =
-                            format!("Index ready ({} files, {})", count, size_str);
-                    }
-                    Err(err) => {
-                        self.indexing_status = format!("Index failed: {}", err);
-                    }
+        let index_done = self.index_worker.as_mut().and_then(|w| w.poll_done());
+        if let Some(res) = index_done {
+            let ok = res.is_ok();
+            match res {
+                Ok(count) => {
+                    let db = IndexStatus::db_path();
+                    let size_str = std::fs::metadata(&db)
+                        .map(|m| format!("{} KB", m.len() / 1024))
+                        .unwrap_or_default();
+                    self.indexing_status = format!("Index ✓ ({} files, {})", count, size_str);
                 }
-                self.indexing_in_progress = false;
-                self.index_worker = None;
+                Err(err) => {
+                    self.indexing_status = format!("Index failed: {}", err);
+                }
+            }
+            self.indexing_in_progress = false;
+            self.index_worker = None;
+            if ok {
+                self.start_index_live();
+            }
+        }
+
+        if let Some(ref mut maintainer) = self.index_maintainer {
+            if let Some(ev) = maintainer.poll_status() {
+                self.indexing_status = ev.message;
+                self.index_syncing = ev.syncing;
             }
         }
 
@@ -146,6 +165,69 @@ impl FerrisExplorerApp {
         if let Some((path, decoded)) = preview_done {
             self.preview_job = None;
             self.preview_cache = Some(crate::ui::panels::PreviewCache::from_decoded(path, decoded));
+        }
+
+        while let Ok(info) = self.git_rx.try_recv() {
+            self.git_info = info;
+        }
+
+        while let Ok(progress) = self.op_rx.try_recv() {
+            if let Some(existing) = self.operations.iter_mut().find(|o| o.id == progress.id) {
+                *existing = progress.clone();
+            } else {
+                self.operations.push(progress.clone());
+            }
+            if progress.done {
+                if progress.error.is_none() {
+                    let id = self.focused_tab_id();
+                    if let Some(tab) = self.tab_by_id_mut(id) {
+                        tab.begin_async_listing();
+                    }
+                    self.schedule_listing(id);
+                    if let Some(split) = self.split_tab.as_ref().map(|t| t.id) {
+                        if split != id {
+                            if let Some(tab) = self.tab_by_id_mut(split) {
+                                tab.begin_async_listing();
+                            }
+                            self.schedule_listing(split);
+                        }
+                    }
+                }
+                self.operations.retain(|o| !o.done || o.id == progress.id);
+                self.operations.retain(|o| !o.done || o.error.is_some());
+            }
+        }
+
+        let mut watched = Vec::new();
+        while let Ok(dir) = self.watcher.rx.try_recv() {
+            watched.push(dir);
+        }
+        if !watched.is_empty() {
+            watched.sort();
+            watched.dedup();
+            let db = crate::app::persistence::IndexStatus::db_path();
+            for dir in &watched {
+                self.dir_sizes.remove(dir);
+                if db.exists() {
+                    let db = db.clone();
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        let _ = crate::db::DbManager::refresh_directory(&db, &dir);
+                    });
+                }
+                let mut ids = Vec::new();
+                for tab in self.tabs.iter().chain(self.split_tab.iter()) {
+                    if tab.current_dir == *dir {
+                        ids.push(tab.id);
+                    }
+                }
+                for id in ids {
+                    if let Some(tab) = self.tab_by_id_mut(id) {
+                        tab.begin_async_listing();
+                    }
+                    self.schedule_listing(id);
+                }
+            }
         }
 
         self.evict_unused_dir_sizes();

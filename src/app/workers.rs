@@ -8,6 +8,7 @@ use crate::analyzer::{StorageAnalyzer, TreemapNode};
 use crate::db::DbManager;
 use crate::sys;
 use crate::tab::TabId;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 // ── Directory-size state ──────────────────────────────────────────────────
 
@@ -176,6 +177,187 @@ impl IndexWorker {
         }
         None
     }
+}
+
+// ── Live index maintainer ─────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct IndexLiveStatus {
+    pub message: String,
+    pub syncing: bool,
+}
+
+/// Catch-up + recursive watch so a one-time index stays current.
+pub struct IndexMaintainer {
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub status_rx: Option<mpsc::Receiver<IndexLiveStatus>>,
+}
+
+impl IndexMaintainer {
+    pub fn start_live(db_path: &Path) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (status_tx, status_rx) = mpsc::channel();
+        let db = db_path.to_path_buf();
+        let cancel_thread = cancel.clone();
+        std::thread::spawn(move || {
+            run_index_maintainer(db, cancel_thread, status_tx);
+        });
+        Self {
+            cancel: Some(cancel),
+            status_rx: Some(status_rx),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(ref flag) = self.cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn poll_status(&mut self) -> Option<IndexLiveStatus> {
+        self.status_rx.as_ref().and_then(|rx| {
+            let mut last = None;
+            while let Ok(ev) = rx.try_recv() {
+                last = Some(ev);
+            }
+            last
+        })
+    }
+}
+
+impl Drop for IndexMaintainer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn index_watch_roots() -> Vec<PathBuf> {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        sys::get_drives()
+    } else {
+        let mut roots = vec![sys::get_home_dir()];
+        for drive in sys::get_drives() {
+            if drive != Path::new("/") {
+                roots.push(drive);
+            }
+        }
+        roots
+    }
+}
+
+fn run_index_maintainer(
+    db: PathBuf,
+    cancel: Arc<AtomicBool>,
+    status_tx: mpsc::Sender<IndexLiveStatus>,
+) {
+    let send = |message: String, syncing: bool| {
+        let _ = status_tx.send(IndexLiveStatus { message, syncing });
+    };
+
+    if !db.exists() {
+        send("Not indexed".into(), false);
+        return;
+    }
+
+    send("Syncing index…".into(), true);
+    let roots = index_watch_roots();
+    let (p_tx, p_rx) = mpsc::channel();
+    let cancel_sync = cancel.clone();
+    let db_sync = db.clone();
+    let roots_sync = roots.clone();
+    let handle = std::thread::spawn(move || {
+        DbManager::sync_roots(&db_sync, &roots_sync, &cancel_sync, &p_tx)
+    });
+    while !handle.is_finished() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        while let Ok(n) = p_rx.try_recv() {
+            send(format!("Syncing index… {n} folders"), true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = handle.join();
+    while let Ok(n) = p_rx.try_recv() {
+        send(format!("Syncing index… {n} folders"), true);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    send("Index ✓ live".into(), false);
+
+    let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = match RecommendedWatcher::new(raw_tx, notify::Config::default()) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("index watcher unavailable: {e}");
+            return;
+        }
+    };
+    for root in &roots {
+        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+            eprintln!("index watch {}: {e}", root.display());
+        }
+    }
+
+    let mut pending: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut last = std::time::Instant::now();
+    const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+    const PERIODIC: std::time::Duration = std::time::Duration::from_secs(300);
+    let mut last_periodic = std::time::Instant::now();
+
+    while !cancel.load(Ordering::Relaxed) {
+        let timeout = if pending.is_empty() {
+            std::time::Duration::from_millis(500)
+        } else {
+            DEBOUNCE.saturating_sub(last.elapsed())
+        };
+        match raw_rx.recv_timeout(timeout) {
+            Ok(Ok(event)) => {
+                for path in event.paths {
+                    if crate::db::ignored_index_path(&path) {
+                        continue;
+                    }
+                    pending.insert(path);
+                    last = std::time::Instant::now();
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if !pending.is_empty() && last.elapsed() >= DEBOUNCE {
+            let batch: Vec<PathBuf> = pending.drain().collect();
+            let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            for path in batch {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !path.exists() || path.is_dir() {
+                    let _ = DbManager::apply_fs_change(&db, &path);
+                } else if let Some(parent) = path.parent() {
+                    dirs.insert(parent.to_path_buf());
+                }
+            }
+            for dir in dirs {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = DbManager::apply_fs_change(&db, &dir);
+            }
+        }
+
+        if last_periodic.elapsed() >= PERIODIC {
+            last_periodic = std::time::Instant::now();
+            let cancel_flag = cancel.clone();
+            let (tx, _rx) = mpsc::channel();
+            let _ = DbManager::sync_roots(&db, &roots, &cancel_flag, &tx);
+        }
+    }
+
+    drop(watcher);
 }
 
 // ── Space Hogger worker ───────────────────────────────────────────────────
