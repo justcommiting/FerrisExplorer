@@ -490,8 +490,8 @@ impl FerrisExplorerApp {
                         if positions.len() < 2 {
                             return None;
                         }
-                        let start = *positions.iter().min().unwrap();
-                        let end = *positions.iter().max().unwrap();
+                        let start = positions.iter().copied().min()?;
+                        let end = positions.iter().copied().max()?;
                         Some(
                             sorted_items[start..=end]
                                 .iter()
@@ -615,13 +615,12 @@ impl FerrisExplorerApp {
     }
 
     pub fn show_split_pane(&mut self, ctx: &egui::Context) {
-        if self.split_tab.is_none() {
+        let Some(tab) = self.split_tab.as_ref() else {
             return;
-        }
+        };
 
         let show_hidden = self.show_hidden;
         let (title, listing_in_progress, items_owned, selected_paths, sort_tab) = {
-            let tab = self.split_tab.as_ref().unwrap();
             let title = tab
                 .current_dir
                 .file_name()

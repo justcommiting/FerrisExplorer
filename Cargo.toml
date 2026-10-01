@@ -2,19 +2,25 @@
 name = "ferris-explorer"
 version = "0.1.0"
 edition = "2021"
+description = "A fast, keyboard-first file explorer with a live search index"
+license = "MIT"
+authors = ["dragonfly"]
+readme = "README.md"
 
 [dependencies]
 eframe = { version = "0.29", features = ["default"] }
-tokio = { version = "1.38", features = ["full"] }
+tokio = { version = "1.38", features = ["rt-multi-thread", "fs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rusqlite = { version = "0.31", features = ["bundled", "modern_sqlite"] }
-r2d2 = "0.8"
 thiserror = "1.0"
 async-trait = "0.1"
 notify = "6.1"
-tracing = "0.1"
 image = "0.25"
-flate2 = "1.0"
 egui_extras = "0.29.0"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

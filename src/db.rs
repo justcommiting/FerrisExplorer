@@ -30,6 +30,37 @@ pub fn remove_index_files(db_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// True when an error means the database file itself is unusable (not a
+/// database, malformed pages), as opposed to a transient failure like a locked
+/// file. Only the former justifies throwing the index away.
+pub fn is_corruption(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+        matches!(
+            e,
+            rusqlite::Error::SqliteFailure(f, _)
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                )
+        )
+    })
+}
+
+/// Move a damaged index (and WAL/SHM) aside as `<name>.corrupt` so it can be
+/// rebuilt, keeping the evidence instead of deleting it.
+pub fn quarantine_index(db_path: &Path) -> std::io::Result<()> {
+    let mut quarantined = db_path.as_os_str().to_os_string();
+    quarantined.push(".corrupt");
+    let _ = std::fs::remove_file(&quarantined);
+    std::fs::rename(db_path, &quarantined)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+    Ok(())
+}
+
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -1517,5 +1548,111 @@ mod tests {
         sync(&db, tmp.path());
         assert_eq!(names_in_index(&db, "ext:rs"), vec!["b.rs"]);
         assert_eq!(names_in_index(&db, "a.txt").len(), 1);
+    }
+
+    #[test]
+    fn corrupt_file_is_detected_and_quarantined() {
+        let tmp = TempDir::new("db_corrupt");
+        let db_path = tmp.path().join("index.db");
+        std::fs::write(&db_path, vec![0xABu8; 8192]).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let err = DbManager::sync_roots(&db_path, &[tmp.path().to_path_buf()], &cancel, &tx)
+            .err()
+            .expect("garbage is not a database");
+        assert!(is_corruption(err.as_ref()), "got: {err}");
+
+        quarantine_index(&db_path).unwrap();
+        assert!(!db_path.exists());
+        assert!(tmp.path().join("index.db.corrupt").exists());
+        // A rebuild into the vacated path now succeeds.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        DbManager::index_multiple_to_sqlite(&db_path, &[tmp.path().to_path_buf()], cancel, tx)
+            .expect("rebuild");
+    }
+
+    #[test]
+    fn locked_database_is_not_treated_as_corruption() {
+        let e: Box<dyn std::error::Error + Send + Sync> = Box::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(!is_corruption(e.as_ref()));
+    }
+
+    #[test]
+    fn old_schema_is_migrated_in_place_without_losing_rows() {
+        let tmp = TempDir::new("db_migrate");
+        let db_path = tmp.path().join("index.db");
+        {
+            // The pre-`mtime`/`indexed_at` layout.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE directories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_id INTEGER REFERENCES directories(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, path TEXT NOT NULL,
+                    direct_size INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO directories (name, path, direct_size) VALUES ('old', '/old', 7);",
+            )
+            .unwrap();
+        }
+        let conn = Connection::open(&db_path).unwrap();
+        DbManager::init_db(&conn).expect("migrate");
+        DbManager::init_db(&conn).expect("migration is idempotent");
+        let (size, mtime): (i64, i64) = conn
+            .query_row(
+                "SELECT direct_size, mtime FROM directories WHERE path = '/old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((size, mtime), (7, 0));
+    }
+
+    /// Scale check, run on demand:
+    /// `cargo test --release scale_index -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scale_index_one_million_files() {
+        let tmp = TempDir::new("db_scale");
+        let dirs = 1_000;
+        let per_dir = 1_000;
+        let t = std::time::Instant::now();
+        for d in 0..dirs {
+            let dir = tmp
+                .path()
+                .join(format!("d{:04}/sub", d % 100))
+                .join(format!("{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..per_dir {
+                std::fs::File::create(dir.join(format!("file_{f}.rs"))).unwrap();
+            }
+        }
+        println!("created {} files in {:?}", dirs * per_dir, t.elapsed());
+
+        let db_path = tmp.path().join("scale.db");
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let t = std::time::Instant::now();
+        DbManager::index_multiple_to_sqlite(&db_path, &[tmp.path().to_path_buf()], cancel, tx)
+            .expect("index");
+        println!("indexed in {:?}", t.elapsed());
+
+        let parsed = crate::search::ParsedQuery::parse("ext:rs file_99");
+        let t = std::time::Instant::now();
+        let hits = DbManager::query_disk_index(&db_path, &parsed).expect("query");
+        println!("query: {} hits in {:?}", hits.len(), t.elapsed());
+        println!(
+            "db size: {} MB",
+            std::fs::metadata(&db_path).unwrap().len() / 1_048_576
+        );
+
+        let t = std::time::Instant::now();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        DbManager::sync_roots(&db_path, &[tmp.path().to_path_buf()], &cancel, &tx).expect("sync");
+        println!("no-op resync in {:?}", t.elapsed());
     }
 }

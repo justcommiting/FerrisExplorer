@@ -1,0 +1,15 @@
+# Run with: cargo deny check
+# Every ignore below is a transitive dependency of eframe 0.29 that we cannot
+# upgrade independently. Revisit when bumping eframe.
+
+[advisories]
+ignore = [
+    # quick-xml 0.30 (zbus_xml, Linux accessibility only) and 0.39 (wayland-scanner,
+    # a build-time proc macro on Linux). Neither is compiled into macOS/Windows builds,
+    # and both only parse trusted, local XML (D-Bus / Wayland protocol descriptions).
+    { id = "RUSTSEC-2026-0194", reason = "Linux-only transitive; trusted local XML" },
+    { id = "RUSTSEC-2026-0195", reason = "Linux-only transitive; trusted local XML" },
+    # Unmaintained (not vulnerable) crates pulled in by eframe/egui.
+    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, proc-macro only, via eframe" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained, via eframe" },
+]

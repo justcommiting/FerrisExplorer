@@ -1015,8 +1015,7 @@ impl FerrisExplorerApp {
             cache.ensure_texture(ctx);
         }
 
-        if cache.as_ref().is_some_and(|c| c.path == path) {
-            let cache = cache.as_ref().unwrap();
+        if let Some(cache) = cache.as_ref().filter(|c| c.path == path) {
             if let Some((texture, w, h)) = &cache.texture {
                 let max_w = ui.available_width().clamp(60.0, 200.0);
                 let scale = (max_w / *w as f32).min(200.0 / *h as f32).min(1.0);
@@ -1079,7 +1078,10 @@ fn perm_label(path: &std::path::Path, readonly: bool) -> String {
 
 fn delete_path(path: &std::path::Path, is_dir: bool) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.is_dir() {
+    if crate::ops::is_protected(path) {
+        return Err(format!("refusing to delete {}", path.display()));
+    }
+    if meta.is_dir() && !meta.file_type().is_symlink() {
         if is_dir {
             std::fs::remove_dir_all(path).map_err(|e| e.to_string())
         } else {

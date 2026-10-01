@@ -277,12 +277,32 @@ fn run_index_maintainer(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = handle.join();
+    let sync_result = handle.join();
     while let Ok(n) = p_rx.try_recv() {
         send(format!("Syncing index… {n} folders"), true);
     }
     if cancel.load(Ordering::Relaxed) {
         return;
+    }
+    match sync_result {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) if crate::db::is_corruption(e.as_ref()) => {
+            eprintln!("index is damaged ({e}); moving it aside");
+            if let Err(e) = crate::db::quarantine_index(&db) {
+                eprintln!("could not quarantine damaged index: {e}");
+            }
+            send("Index damaged — use Rebuild Index".into(), false);
+            return;
+        }
+        Ok(Err(e)) => {
+            eprintln!("index sync failed: {e}");
+            send("Index sync failed — results may be stale".into(), false);
+            return;
+        }
+        Err(_) => {
+            send("Index sync crashed — results may be stale".into(), false);
+            return;
+        }
     }
 
     send("Index ✓ live".into(), false);
