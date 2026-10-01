@@ -2,6 +2,18 @@ use std::path::PathBuf;
 
 use crate::sys;
 
+/// Write via a temp file and rename so a crash or full disk mid-write can't
+/// leave a truncated settings file behind.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 const MAX_SEARCH_HISTORY: usize = 30;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -60,7 +72,7 @@ impl SavedSearchesStore {
 
     pub fn save(searches: &[SavedSearch]) {
         if let Ok(json) = serde_json::to_string_pretty(searches) {
-            if let Err(e) = std::fs::write(Self::path(), &json) {
+            if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
                 eprintln!("Failed to save searches: {e}");
             }
         }
@@ -83,7 +95,7 @@ impl FavoritesStore {
 
     pub fn save(paths: &[PathBuf]) {
         if let Ok(json) = serde_json::to_string_pretty(paths) {
-            let _ = std::fs::write(Self::path(), json);
+            let _ = write_atomic(&Self::path(), json.as_bytes());
         }
     }
 }
@@ -104,7 +116,7 @@ impl SearchHistoryStore {
 
     fn save(history: &[String]) {
         if let Ok(json) = serde_json::to_string(history) {
-            if let Err(e) = std::fs::write(Self::path(), &json) {
+            if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
                 eprintln!("Failed to save search history: {e}");
             }
         }
@@ -120,20 +132,6 @@ impl SearchHistoryStore {
         history.insert(0, query);
         history.truncate(MAX_SEARCH_HISTORY);
         Self::save(history);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_search_defaults_cover_the_headline_queries() {
-        let d = SavedSearchesStore::defaults();
-        assert!(d.iter().any(|s| s.query == "size:>1gb"));
-        assert!(d.iter().any(|s| s.query == "ext:rs"));
-        assert!(d.iter().any(|s| s.query.contains("TODO")));
-        assert!(d.iter().any(|s| s.query == "git:modified"));
     }
 }
 
@@ -160,5 +158,19 @@ impl IndexStatus {
         } else {
             "Not indexed".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_search_defaults_cover_the_headline_queries() {
+        let d = SavedSearchesStore::defaults();
+        assert!(d.iter().any(|s| s.query == "size:>1gb"));
+        assert!(d.iter().any(|s| s.query == "ext:rs"));
+        assert!(d.iter().any(|s| s.query.contains("TODO")));
+        assert!(d.iter().any(|s| s.query == "git:modified"));
     }
 }

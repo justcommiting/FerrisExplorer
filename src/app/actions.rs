@@ -42,8 +42,8 @@ impl FerrisExplorerApp {
     }
 
     pub(crate) fn focused_tab_mut(&mut self) -> &mut Tab {
-        match self.focused_pane {
-            PaneFocus::Split if self.split_tab.is_some() => self.split_tab.as_mut().unwrap(),
+        match (self.focused_pane, self.split_tab.as_mut()) {
+            (PaneFocus::Split, Some(tab)) => tab,
             _ => &mut self.tabs[self.active_tab_idx],
         }
     }
@@ -472,6 +472,22 @@ impl FerrisExplorerApp {
         SavedSearchesStore::save(&self.saved_searches);
     }
 
+    /// Surface a failure in the operations list instead of swallowing it.
+    fn report_op_error(&self, message: &str, error: String) {
+        let _ = self.op_tx.send(crate::ops::OpProgress {
+            id: ops::next_id(),
+            kind: OpKind::Move,
+            message: message.into(),
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 0,
+            files_total: 1,
+            error: Some(error),
+            done: true,
+            bytes_per_sec: 0,
+        });
+    }
+
     pub(crate) fn submit_prompt(&mut self) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -480,7 +496,9 @@ impl FerrisExplorerApp {
             PromptKind::Rename { path, draft } => {
                 let parent = path.parent().unwrap_or_else(|| Path::new("."));
                 if let Ok(dest) = ops::safe_child(parent, &draft) {
-                    let _ = std::fs::rename(&path, &dest);
+                    if let Err(e) = rename_without_clobbering(&path, &dest) {
+                        self.report_op_error("Rename failed", format!("{}: {e}", path.display()));
+                    }
                     let id = self.focused_tab_id();
                     if let Some(tab) = self.tab_by_id_mut(id) {
                         tab.begin_async_listing();
@@ -491,7 +509,12 @@ impl FerrisExplorerApp {
             PromptKind::NewFolder { draft } => {
                 let dir = self.focused_tab().current_dir.clone();
                 if let Ok(dest) = ops::safe_child(&dir, &draft) {
-                    let _ = std::fs::create_dir(&dest);
+                    if let Err(e) = std::fs::create_dir(&dest) {
+                        self.report_op_error(
+                            "New folder failed",
+                            format!("{}: {e}", dest.display()),
+                        );
+                    }
                     let id = self.focused_tab_id();
                     if let Some(tab) = self.tab_by_id_mut(id) {
                         tab.begin_async_listing();
@@ -697,9 +720,29 @@ impl FerrisExplorerApp {
     }
 }
 
+/// `fs::rename` replaces an existing file on Unix, so a rename onto another
+/// file's name would silently destroy it. A case-only rename of the same file
+/// (`a.txt` -> `A.txt` on a case-insensitive disk) is still allowed.
+fn rename_without_clobbering(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(to).is_ok() {
+        let same = matches!(
+            (std::fs::canonicalize(from), std::fs::canonicalize(to)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !same {
+            return Err("a file with that name already exists".into());
+        }
+    }
+    std::fs::rename(from, to).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempDir;
 
     #[test]
     fn expand_user_path_handles_tilde() {
@@ -707,5 +750,24 @@ mod tests {
         assert_eq!(expand_user_path("~"), home);
         assert_eq!(expand_user_path("~/Documents"), home.join("Documents"));
         assert_eq!(expand_user_path("/tmp/x"), PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn rename_refuses_to_replace_an_existing_file() {
+        let tmp = TempDir::new("rename_clobber");
+        let a = tmp.file("a.txt", b"a");
+        let b = tmp.file("b.txt", b"precious");
+        assert!(rename_without_clobbering(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"precious");
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn rename_to_a_free_name_works() {
+        let tmp = TempDir::new("rename_ok");
+        let a = tmp.file("a.txt", b"a");
+        let c = tmp.path().join("c.txt");
+        rename_without_clobbering(&a, &c).unwrap();
+        assert!(!a.exists() && c.exists());
     }
 }

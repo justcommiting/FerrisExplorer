@@ -74,7 +74,13 @@ pub fn unique_sibling(path: &Path) -> PathBuf {
             return candidate;
         }
     }
-    parent.join(format!("{stem} copy {ext}"))
+    // Exhausted the numbered names: a timestamp keeps this from ever
+    // returning a path that already exists (and would be overwritten).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!("{stem} copy {nanos}{ext}"))
 }
 
 pub fn copy_recursive(
@@ -88,6 +94,10 @@ pub fn copy_recursive(
     }
     if dst.starts_with(src) && dst != src {
         return Err("cannot copy a directory into itself".into());
+    }
+    if is_same_file(src, dst) {
+        // `File::create` would truncate the source before reading a byte.
+        return Err("source and destination are the same".into());
     }
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
@@ -105,6 +115,14 @@ pub fn copy_recursive(
         Ok(())
     } else {
         copy_file(src, dst, cancel, on_file)
+    }
+}
+
+/// True when both paths exist and resolve to the same file.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -157,23 +175,66 @@ fn copy_file(
     Ok(())
 }
 
+/// Remove whatever a failed or cancelled copy left at `dst`.
+fn discard_partial(dst: &Path) {
+    let _ = delete_path(dst);
+}
+
+fn is_cross_device(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    // Windows: ERROR_NOT_SAME_DEVICE
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
 pub fn move_path(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    if dst.exists() {
+        // `rename` silently replaces files on Unix.
+        return Err(format!("{} already exists", dst.display()));
+    }
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            // Cross-device: copy then delete.
+        // Only a cross-device move may fall back to copy + delete. Any other
+        // failure (permissions, bad name, ...) must not delete the source.
+        Err(e) if is_cross_device(&e) => {
             let mut sink = |_n| {};
-            copy_recursive(src, dst, cancel, &mut sink)?;
+            if let Err(e) = copy_recursive(src, dst, cancel, &mut sink) {
+                discard_partial(dst);
+                return Err(e);
+            }
+            // The copy is complete; only now is it safe to remove the source.
             delete_path(src)
         }
+        Err(e) => Err(e.to_string()),
     }
+}
+
+/// Paths that must never be deleted recursively, whatever the caller asks.
+/// A symlink is judged by itself, not by what it points at.
+pub(crate) fn is_protected(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true; // a filesystem root
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    std::fs::canonicalize(path)
+        .is_ok_and(|p| p.parent().is_none() || p == crate::sys::get_home_dir())
 }
 
 pub fn delete_path(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if is_protected(path) {
+        return Err(format!("refusing to delete {}", path.display()));
+    }
     if meta.is_dir() && !meta.file_type().is_symlink() {
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())
     } else {
@@ -284,6 +345,10 @@ pub fn spawn_copy(
                 })
             };
             if let Err(e) = result {
+                // `dest` was chosen to not exist, so anything there is ours.
+                if !cut {
+                    discard_partial(&dest);
+                }
                 first_err = Some(format!("{}: {e}", src.display()));
                 break;
             }
@@ -479,5 +544,83 @@ mod tests {
         move_path(&src, &dst, &AtomicBool::new(false)).unwrap();
         assert!(!src.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"data");
+    }
+
+    #[test]
+    fn move_refuses_to_overwrite_existing_destination() {
+        let tmp = TempDir::new("ops_move_exists");
+        let src = tmp.file("a.txt", b"new");
+        let dst = tmp.file("b.txt", b"precious");
+        assert!(move_path(&src, &dst, &AtomicBool::new(false)).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"precious");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_move_keeps_the_source() {
+        let tmp = TempDir::new("ops_move_fail");
+        let src = tmp.file("a.txt", b"keep me");
+        let dst = tmp.path().join("missing_dir/b.txt");
+        assert!(move_path(&src, &dst, &AtomicBool::new(false)).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn copy_onto_itself_does_not_truncate() {
+        let tmp = TempDir::new("ops_copy_self_file");
+        let src = tmp.file("a.txt", b"contents");
+        let mut sink = |_| {};
+        assert!(copy_recursive(&src, &src, &AtomicBool::new(false), &mut sink).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"contents");
+    }
+
+    #[test]
+    fn delete_path_removes_files_and_trees() {
+        let tmp = TempDir::new("ops_delete");
+        let f = tmp.file("f.txt", b"x");
+        tmp.file("d/inner/g.txt", b"y");
+        delete_path(&f).unwrap();
+        delete_path(&tmp.path().join("d")).unwrap();
+        assert!(!f.exists());
+        assert!(!tmp.path().join("d").exists());
+    }
+
+    #[test]
+    fn delete_path_refuses_roots_and_home() {
+        assert!(delete_path(Path::new("/")).is_err());
+        assert!(delete_path(&crate::sys::get_home_dir()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_of_symlink_leaves_target_alone() {
+        let tmp = TempDir::new("ops_delete_link");
+        tmp.file("real/keep.txt", b"x");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("real"), &link).unwrap();
+        delete_path(&link).unwrap();
+        assert!(tmp.path().join("real/keep.txt").exists());
+    }
+
+    #[test]
+    fn spawn_copy_cleans_up_after_failure_and_never_overwrites() {
+        let tmp = TempDir::new("ops_spawn");
+        let src = tmp.file("a.txt", b"one");
+        let dest_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("a.txt"), b"existing").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_copy(
+            1,
+            vec![src],
+            dest_dir.clone(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
+        let last = rx.iter().find(|p| p.done).expect("done message");
+        assert!(last.error.is_none());
+        assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(dest_dir.join("a copy.txt")).unwrap(), b"one");
     }
 }

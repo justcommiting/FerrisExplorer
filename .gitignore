@@ -27,4 +27,3 @@ Thumbs.db
 *.db-shm
 *.json.gz
 *.tmp
-Cargo.lock

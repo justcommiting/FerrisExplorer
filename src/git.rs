@@ -133,7 +133,10 @@ pub fn parse_porcelain(root: &Path, stdout: &str) -> Option<GitInfo> {
         }
         let x = line.as_bytes()[0] as char;
         let y = line.as_bytes()[1] as char;
-        let rest = &line[3..];
+        // `get` (not `[3..]`): a malformed line may have a multi-byte char there.
+        let Some(rest) = line.get(3..) else {
+            continue;
+        };
         let rel = porcelain_path(rest);
         if rel.is_empty() {
             continue;
