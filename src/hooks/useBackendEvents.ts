@@ -1,0 +1,21 @@
+import { useEffect } from 'react'
+
+import { events } from '@/lib/api'
+import { useExplorer } from '@/store/explorer'
+
+/** Subscribe the store to everything the Rust side pushes. */
+export function useBackendEvents() {
+  useEffect(() => {
+    const st = useExplorer.getState
+    const subs = [
+      events.onSearch((e) => st().onSearchEvent(e)),
+      events.onOpProgress((p) => st().onOpProgress(p)),
+      events.onDirSize((e) => st().onDirSize(e.path, e.size)),
+      events.onDirChanged((d) => st().onDirChanged(d)),
+      events.onIndexStatus((s) => st().setIndex(s)),
+    ]
+    return () => {
+      for (const p of subs) void p.then((un) => un())
+    }
+  }, [])
+}

@@ -1,0 +1,616 @@
+//! Tauri commands: the boundary between the React UI and the Rust core.
+//!
+//! Everything that touches the disk runs on the blocking pool so the IPC
+//! thread stays free. Long-running work (search, copies, indexing) starts
+//! here and reports back through events emitted by `state::spawn_pump`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tauri::State;
+
+use crate::core::VNode;
+use crate::ops::{self, OpKind, OpProgress};
+use crate::persistence::{
+    FavoritesStore, IndexStatus, SavedSearch, SavedSearchesStore, SearchHistoryStore,
+};
+use crate::search::{ParsedQuery, TabId};
+use crate::state::{AppState, IndexState};
+
+type CmdResult<T> = Result<T, String>;
+
+async fn blocking<T, F>(f: F) -> CmdResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> CmdResult<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// ── Locations ─────────────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct Places {
+    home: PathBuf,
+    drives: Vec<PathBuf>,
+    separator: char,
+}
+
+#[tauri::command]
+pub async fn places() -> CmdResult<Places> {
+    blocking(|| {
+        Ok(Places {
+            home: crate::sys::get_home_dir(),
+            drives: crate::sys::get_drives(),
+            separator: std::path::MAIN_SEPARATOR,
+        })
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+pub struct DriveUsage {
+    path: PathBuf,
+    total: u64,
+    free: u64,
+}
+
+/// Capacity of each drive, for the sidebar's usage bars. Drives that cannot
+/// be queried (an empty card reader, a disconnected share) are left out.
+#[tauri::command]
+pub async fn drive_usage() -> CmdResult<Vec<DriveUsage>> {
+    blocking(|| {
+        Ok(crate::sys::get_drives()
+            .into_iter()
+            .filter_map(|path| {
+                let stats = fs4::statvfs(&path).ok()?;
+                (stats.total_space() > 0).then(|| DriveUsage {
+                    total: stats.total_space(),
+                    free: stats.available_space(),
+                    path,
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_dir(path: PathBuf) -> CmdResult<Vec<VNode>> {
+    blocking(move || crate::core::list_dir(&path).map_err(|e| e.to_string())).await
+}
+
+/// Resolve what the user typed in the location bar to an existing folder.
+#[tauri::command]
+pub async fn resolve_location(raw: String) -> CmdResult<PathBuf> {
+    blocking(move || {
+        let path = crate::desktop::expand_user_path(&raw);
+        if path.is_dir() {
+            Ok(path)
+        } else if path.exists() {
+            Err(format!("{} is not a folder", path.display()))
+        } else {
+            Err(format!("{} does not exist", path.display()))
+        }
+    })
+    .await
+}
+
+/// Whether a node should be entered as a folder (follows folder symlinks).
+#[tauri::command]
+pub async fn is_navigable(path: PathBuf) -> CmdResult<bool> {
+    blocking(move || {
+        Ok(std::fs::metadata(&path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn watch_dirs(state: State<'_, AppState>, dirs: Vec<PathBuf>) -> CmdResult<()> {
+    let mut dirs = dirs;
+    dirs.sort();
+    dirs.dedup();
+    state
+        .watcher
+        .lock()
+        .map_err(|e| e.to_string())?
+        .watch_dirs(dirs);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn request_dir_sizes(state: State<'_, AppState>, paths: Vec<PathBuf>) -> CmdResult<()> {
+    let worker = state.dir_sizes.lock().map_err(|e| e.to_string())?;
+    for p in paths {
+        worker.spawn(p);
+    }
+    Ok(())
+}
+
+// ── Search ────────────────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct SearchStarted {
+    interpreted_as: Option<String>,
+    errors: Vec<String>,
+}
+
+/// Start a search for `tab`. Results arrive as `search-update` events.
+#[tauri::command]
+pub fn start_search(
+    state: State<'_, AppState>,
+    tab: TabId,
+    query: String,
+    current_dir: PathBuf,
+) -> CmdResult<SearchStarted> {
+    cancel_tab_search(&state, tab);
+    let mut parsed = ParsedQuery::parse(&query);
+    let started = SearchStarted {
+        interpreted_as: parsed.interpreted_as.clone(),
+        errors: parsed.errors.clone(),
+    };
+    if query.trim().is_empty() {
+        return Ok(started);
+    }
+    // Filter-only queries (`ext:rs`, `size:>1gb`) run against the whole
+    // index. Free text and `here:` stay in the current tree.
+    if !parsed.is_index_wide() {
+        parsed.scope_path = Some(current_dir);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .search_cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(tab, cancel.clone());
+
+    let db = IndexStatus::db_path();
+    let indexing = state
+        .index
+        .lock()
+        .map(|i| i.status.indexing)
+        .unwrap_or(true);
+    let index_ready = db.exists() && !indexing;
+    let db_opt = db.exists().then_some(db);
+    let tx = state.search_tx.clone();
+    std::thread::spawn(move || {
+        crate::search::run_search(parsed, db_opt, index_ready, cancel, tx, tab, query);
+    });
+    Ok(started)
+}
+
+fn cancel_tab_search(state: &AppState, tab: TabId) {
+    if let Ok(mut map) = state.search_cancels.lock() {
+        if let Some(flag) = map.remove(&tab) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_search(state: State<'_, AppState>, tab: TabId) {
+    cancel_tab_search(&state, tab);
+}
+
+/// Index-only lookup for the Ctrl+P "go to file" overlay.
+#[tauri::command]
+pub async fn quick_search(query: String) -> CmdResult<Vec<VNode>> {
+    blocking(move || {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = IndexStatus::db_path();
+        if !db.exists() {
+            return Ok(Vec::new());
+        }
+        let parsed = ParsedQuery::parse(&query);
+        let res =
+            crate::db::DbManager::query_disk_index(&db, &parsed).map_err(|e| e.to_string())?;
+        let mut ranked = crate::search::filter_and_rank(res, &parsed, now_secs());
+        ranked.truncate(50);
+        Ok(ranked)
+    })
+    .await
+}
+
+// ── Index ─────────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn index_status(state: State<'_, AppState>) -> CmdResult<IndexState> {
+    Ok(state
+        .index
+        .lock()
+        .map_err(|e| e.to_string())?
+        .status
+        .clone())
+}
+
+#[tauri::command]
+pub fn rebuild_index(state: State<'_, AppState>) -> CmdResult<()> {
+    state.index.lock().map_err(|e| e.to_string())?.start_full();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn space_hoggers() -> CmdResult<Vec<(PathBuf, u64)>> {
+    blocking(|| {
+        let db = IndexStatus::db_path();
+        if !db.exists() {
+            return Err("No index yet. Build the index first.".into());
+        }
+        crate::db::DbManager::query_space_hoggers_from_sqlite(&db).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Folder sizes under `root` (default: home) for the treemap. Uses a cached
+/// snapshot of the index; `refresh` re-reads it. Without an index, or for a
+/// folder the index does not cover, scans one level from disk instead.
+#[tauri::command]
+pub async fn space_tree(
+    state: State<'_, AppState>,
+    root: Option<PathBuf>,
+    refresh: bool,
+) -> CmdResult<SpaceTree> {
+    let root = root.unwrap_or_else(crate::sys::get_home_dir);
+    let cache = state.space_cache.clone();
+    blocking(move || {
+        let db = IndexStatus::db_path();
+        if db.exists() {
+            let mut guard = cache.lock().map_err(|e| e.to_string())?;
+            let stale = guard
+                .as_ref()
+                .is_none_or(|c| refresh || c.loaded_at.elapsed() > crate::space::CACHE_TTL);
+            if stale {
+                *guard = Some(Arc::new(crate::space::SpaceIndex::load(&db)?));
+            }
+            if let Some(tree) = guard.as_ref().and_then(|c| c.tree(&root, 2, 36)) {
+                return Ok(SpaceTree {
+                    tree,
+                    from_index: true,
+                });
+            }
+        }
+        Ok(SpaceTree {
+            tree: crate::space::scan(&root, 36, &AtomicBool::new(false)),
+            from_index: false,
+        })
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+pub struct SpaceTree {
+    tree: crate::space::SpaceNode,
+    from_index: bool,
+}
+
+#[tauri::command]
+pub async fn delete_summary(paths: Vec<PathBuf>) -> CmdResult<crate::space::DeleteSummary> {
+    blocking(move || {
+        Ok(crate::space::delete_summary(
+            &paths,
+            std::time::Duration::from_millis(1500),
+        ))
+    })
+    .await
+}
+
+// ── Git ───────────────────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct GitStatus {
+    root: PathBuf,
+    branch: String,
+    /// Path → one-letter badge (M, +, U, I, D).
+    marks: HashMap<PathBuf, &'static str>,
+}
+
+#[tauri::command]
+pub async fn git_status(dir: PathBuf) -> CmdResult<Option<GitStatus>> {
+    blocking(move || {
+        Ok(crate::git::query(&dir).map(|info| GitStatus {
+            root: info.root,
+            branch: info.branch,
+            marks: info
+                .marks
+                .into_iter()
+                .map(|(p, m)| (p, m.badge()))
+                .collect(),
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn git_diff(path: PathBuf) -> CmdResult<()> {
+    blocking(move || crate::git::open_diff(&path).map_err(|e| e.to_string())).await
+}
+
+// ── Preview ───────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn preview(path: PathBuf) -> CmdResult<crate::preview::Preview> {
+    blocking(move || Ok(crate::preview::decode_preview(&path))).await
+}
+
+// ── Launching ─────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn open_path(path: PathBuf) -> CmdResult<()> {
+    blocking(move || crate::desktop::launch_file(&path)).await
+}
+
+#[tauri::command]
+pub async fn reveal_path(path: PathBuf) -> CmdResult<()> {
+    blocking(move || crate::sys::reveal_in_finder(&path).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn open_terminal(dir: PathBuf) -> CmdResult<()> {
+    blocking(move || {
+        ops::open_terminal(&dir);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_in_editor(path: PathBuf) -> CmdResult<()> {
+    blocking(move || {
+        ops::open_in_editor(&path);
+        Ok(())
+    })
+    .await
+}
+
+// ── File operations ───────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn rename_path(path: PathBuf, new_name: String) -> CmdResult<PathBuf> {
+    blocking(move || {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let dest = ops::safe_child(parent, &new_name)?;
+        crate::desktop::rename_without_clobbering(&path, &dest)?;
+        Ok(dest)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_folder(dir: PathBuf, name: String) -> CmdResult<PathBuf> {
+    blocking(move || {
+        let dest = ops::safe_child(&dir, &name)?;
+        std::fs::create_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        Ok(dest)
+    })
+    .await
+}
+
+/// Permanently delete. Returns the paths that could not be removed.
+#[tauri::command]
+pub async fn delete_paths(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, String)>> {
+    blocking(move || {
+        let db = IndexStatus::db_path();
+        let mut failures = Vec::new();
+        for p in &paths {
+            match ops::delete_path(p) {
+                Ok(()) => {
+                    if db.exists() {
+                        let _ = crate::db::DbManager::delete_from_index(&db, p);
+                    }
+                }
+                Err(e) => failures.push((p.clone(), e)),
+            }
+        }
+        Ok(failures)
+    })
+    .await
+}
+
+/// Copy or move `sources` into `dest_dir`. Progress arrives as `op-progress`.
+#[tauri::command]
+pub fn transfer_paths(
+    state: State<'_, AppState>,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    cut: bool,
+) -> CmdResult<u64> {
+    if !dest_dir.is_dir() {
+        return Err(format!("{} is not a folder", dest_dir.display()));
+    }
+    let id = ops::next_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .op_cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, cancel.clone());
+    let (decide_tx, decide_rx) = std::sync::mpsc::channel();
+    state
+        .op_decisions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, decide_tx);
+    ops::spawn_copy(
+        id,
+        sources,
+        dest_dir,
+        cut,
+        cancel,
+        state.op_tx.clone(),
+        Some(decide_rx),
+    );
+    Ok(id)
+}
+
+/// Answer a paused transfer's name clash.
+#[tauri::command]
+pub fn resolve_conflict(
+    state: State<'_, AppState>,
+    id: u64,
+    resolution: ops::Resolution,
+    apply_to_all: bool,
+) -> CmdResult<()> {
+    let map = state.op_decisions.lock().map_err(|e| e.to_string())?;
+    let tx = map
+        .get(&id)
+        .ok_or_else(|| "that operation has already finished".to_string())?;
+    tx.send(ops::Decision {
+        resolution,
+        apply_to_all,
+    })
+    .map_err(|_| "that operation has already finished".to_string())
+}
+
+#[tauri::command]
+pub fn cancel_op(state: State<'_, AppState>, id: u64) {
+    if let Ok(map) = state.op_cancels.lock() {
+        if let Some(flag) = map.get(&id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn finished(
+    id: u64,
+    kind: OpKind,
+    ok_msg: &str,
+    fail_msg: &str,
+    n: u64,
+    err: Option<String>,
+) -> OpProgress {
+    OpProgress {
+        id,
+        kind,
+        message: if err.is_some() { fail_msg } else { ok_msg }.into(),
+        bytes_done: 0,
+        bytes_total: 0,
+        files_done: n,
+        files_total: n,
+        error: err,
+        done: true,
+        bytes_per_sec: 0,
+        skipped: 0,
+        conflict: None,
+    }
+}
+
+#[tauri::command]
+pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> CmdResult<u64> {
+    let id = ops::next_id();
+    let tx = state.op_tx.clone();
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let mut first_err = None;
+        for src in &sources {
+            let dest = ops::unique_sibling(src);
+            if let Err(e) = ops::copy_recursive(src, &dest, &cancel, &mut |_| {}) {
+                first_err = Some(e);
+                break;
+            }
+        }
+        let n = sources.len() as u64;
+        let _ = tx.send(finished(
+            id,
+            OpKind::Duplicate,
+            "Duplicated",
+            "Duplicate failed",
+            n,
+            first_err,
+        ));
+    });
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn compress_path(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64> {
+    let id = ops::next_id();
+    let tx = state.op_tx.clone();
+    std::thread::spawn(move || {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".into());
+        let dest = parent.join(format!("{stem}.zip"));
+        let dest = if dest.exists() {
+            ops::unique_sibling(&dest)
+        } else {
+            dest
+        };
+        let res = ops::compress(&path, &dest);
+        let _ = tx.send(finished(
+            id,
+            OpKind::Compress,
+            "Compressed",
+            "Compress failed",
+            1,
+            res.err(),
+        ));
+    });
+    Ok(id)
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct Settings {
+    favorites: Vec<PathBuf>,
+    saved_searches: Vec<SavedSearch>,
+    history: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn load_settings() -> CmdResult<Settings> {
+    blocking(|| {
+        Ok(Settings {
+            favorites: FavoritesStore::load(),
+            saved_searches: SavedSearchesStore::load(),
+            history: SearchHistoryStore::load(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_favorites(favorites: Vec<PathBuf>) -> CmdResult<()> {
+    blocking(move || {
+        FavoritesStore::save(&favorites);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_searches(searches: Vec<SavedSearch>) -> CmdResult<()> {
+    blocking(move || {
+        SavedSearchesStore::save(&searches);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn push_history(query: String) -> CmdResult<Vec<String>> {
+    blocking(move || {
+        let mut history = SearchHistoryStore::load();
+        SearchHistoryStore::push(&mut history, query);
+        Ok(history)
+    })
+    .await
+}

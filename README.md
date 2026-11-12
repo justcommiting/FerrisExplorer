@@ -1,6 +1,6 @@
 # FerrisExplorer
 
-A fast, keyboard-first file explorer written in Rust ([egui](https://github.com/emilk/egui)),
+A fast, keyboard-first file explorer: a Rust core in a [Tauri](https://tauri.app) shell with a React UI,
 with a SQLite-backed search index that stays current while the app runs.
 
 ## Features
@@ -13,11 +13,21 @@ with a SQLite-backed search index that stays current while the app runs.
 
 ## Build and run
 
-Requires a stable Rust toolchain.
+Requires a stable Rust toolchain and Node.js 20+. On Windows, the WebView2 runtime
+(preinstalled on Windows 11) and the MSVC build tools.
 
 ```sh
-cargo run --release
+npm install
+npm run tauri dev     # development, with hot reload
+npm run tauri build   # release bundle in src-tauri/target/release/bundle
 ```
+
+## Layout
+
+| Path | What lives there |
+| --- | --- |
+| `src-tauri/src` | Rust core: index, search, watchers, file ops, git. `api.rs` is the command surface; `state.rs` forwards background results to the UI as events |
+| `src` | React UI (Vite, Tailwind, shadcn/ui on Base UI). `store/explorer.ts` holds tab and app state; `commands.ts` is the command catalog shared by the palette, menus and shortcuts |
 
 ## Searching
 

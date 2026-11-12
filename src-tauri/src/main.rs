@@ -1,0 +1,103 @@
+// Hide the console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod analyzer;
+mod api;
+mod core;
+mod db;
+mod desktop;
+mod git;
+mod nl;
+mod ops;
+mod persistence;
+mod preview;
+mod search;
+mod space;
+mod state;
+mod sys;
+#[cfg(test)]
+mod testutil;
+mod watch;
+mod workers;
+
+/// Where panics are recorded. A GUI app launched from the desktop has no
+/// visible stderr, so without this a crash leaves no trace.
+fn crash_log_path() -> std::path::PathBuf {
+    sys::get_home_dir().join(".ferris_explorer_crash.log")
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let entry = format!(
+            "[{when}] thread '{}' panicked: {info}\n{}\n",
+            thread.name().unwrap_or("<unnamed>"),
+            std::backtrace::Backtrace::capture()
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_path())
+        {
+            let _ = f.write_all(entry.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
+fn main() {
+    install_panic_hook();
+
+    let (state, channels) = state::AppState::new();
+
+    tauri::Builder::default()
+        .manage(state)
+        .setup(move |app| {
+            state::spawn_pump(app.handle().clone(), channels);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            api::places,
+            api::drive_usage,
+            api::list_dir,
+            api::resolve_location,
+            api::is_navigable,
+            api::watch_dirs,
+            api::request_dir_sizes,
+            api::start_search,
+            api::cancel_search,
+            api::quick_search,
+            api::index_status,
+            api::rebuild_index,
+            api::space_hoggers,
+            api::git_status,
+            api::git_diff,
+            api::preview,
+            api::open_path,
+            api::reveal_path,
+            api::open_terminal,
+            api::open_in_editor,
+            api::rename_path,
+            api::create_folder,
+            api::delete_paths,
+            api::transfer_paths,
+            api::cancel_op,
+            api::resolve_conflict,
+            api::space_tree,
+            api::delete_summary,
+            api::duplicate_paths,
+            api::compress_path,
+            api::load_settings,
+            api::save_favorites,
+            api::save_searches,
+            api::push_history,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FerrisExplorer");
+}
