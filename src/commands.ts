@@ -42,6 +42,8 @@ export const commands: Command[] = [
   { id: 'forward', label: 'Forward', keywords: 'history next', shortcut: `${mod}]`, group: 'Navigate', run: () => s().goForward() },
   { id: 'parent', label: 'Go to Parent Folder', keywords: 'up', shortcut: 'Alt+↑', group: 'Navigate', run: () => s().goUp() },
   { id: 'home', label: 'Go Home', keywords: 'home user', group: 'Navigate', run: () => void s().navigate(s().home) },
+  { id: 'new-window', label: 'New Window', keywords: 'window open', shortcut: `${mod}N`, group: 'Navigate', run: () => s().openWindow() },
+  { id: 'tab-to-window', label: 'Move Tab to New Window', keywords: 'detach tear off pop out', group: 'Navigate', run: () => s().moveTabToWindow() },
   { id: 'new-tab', label: 'New Tab', shortcut: `${mod}T`, group: 'Navigate', run: () => s().newTab() },
   { id: 'close-tab', label: 'Close Tab', shortcut: `${mod}W`, group: 'Navigate', enabled: () => s().visibleTabs().length > 1, run: () => s().closeTab(s().activeTabId) },
   { id: 'split', label: 'Toggle Split Pane', keywords: 'dual pane columns side by side', shortcut: 'F3', group: 'View', run: () => s().toggleSplit() },
@@ -83,12 +85,12 @@ export const commands: Command[] = [
     } },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
   { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },
-  { id: 'dir-size', label: 'Calculate Folder Sizes', keywords: 'size disk usage', group: 'View', run: () => {
+  { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', run: () => {
       const t = tab()
       const pool = t.activeQuery !== null ? t.results : t.items
       const sel = new Set(t.selected)
       const dirs = pool.filter((n) => n.is_dir && (sel.size === 0 || sel.has(n.path))).map((n) => n.path)
-      s().calculateDirSizes(dirs)
+      s().calculateDirSizes(dirs, true)
     } },
   { id: 'sort-name', label: 'Sort by Name', group: 'View', run: () => s().setSort('name') },
   { id: 'sort-size', label: 'Sort by Size', group: 'View', run: () => s().setSort('size') },

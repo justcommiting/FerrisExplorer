@@ -151,7 +151,7 @@ function Side({ label, size, modified, isDir, accent }: { label: string; size: n
 
 /** Shown while any transfer is paused on a name that already exists. */
 export function ConflictDialog() {
-  const op = useExplorer((s) => Object.values(s.ops).find((o) => o.conflict && !o.done) ?? null)
+  const op = useExplorer((s) => Object.values(s.ops).find((o) => o.conflict && !o.done && o.id in s.opsMeta) ?? null)
   const [applyAll, setApplyAll] = useState(false)
   const [busy, setBusy] = useState(false)
   const c = op?.conflict

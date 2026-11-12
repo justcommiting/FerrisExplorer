@@ -157,6 +157,10 @@ export const api = {
   spaceTree: (root: string | null, refresh: boolean) =>
     invoke<{ tree: SpaceNode; from_index: boolean }>('space_tree', { root, refresh }),
   deleteSummary: (paths: string[]) => invoke<DeleteSummary>('delete_summary', { paths }),
+  cancelSpaceScan: () => invoke<void>('cancel_space_scan'),
+  folderSizes: (paths: string[], fresh: boolean) =>
+    invoke<[string, number][]>('folder_sizes', { paths, fresh }),
+  openWindow: (dir: string) => invoke<void>('open_window', { dir }),
   duplicatePaths: (sources: string[]) => invoke<number>('duplicate_paths', { sources }),
   compressPath: (path: string) => invoke<number>('compress_path', { path }),
 

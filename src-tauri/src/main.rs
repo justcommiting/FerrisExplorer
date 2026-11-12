@@ -62,6 +62,14 @@ fn main() {
             state::spawn_pump(app.handle().clone(), channels);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                use tauri::Manager;
+                window
+                    .state::<state::AppState>()
+                    .forget_window(window.label());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             api::places,
             api::drive_usage,
@@ -90,6 +98,9 @@ fn main() {
             api::cancel_op,
             api::resolve_conflict,
             api::space_tree,
+            api::cancel_space_scan,
+            api::folder_sizes,
+            api::open_window,
             api::delete_summary,
             api::duplicate_paths,
             api::compress_path,

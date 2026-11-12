@@ -195,7 +195,7 @@ export function SpaceUsage() {
       setRoot(d.tree.path)
       setSelected(null)
     } catch (e) {
-      setError(errorText(e))
+      if (errorText(e) !== 'cancelled') setError(errorText(e))
     }
     setLoading(false)
   }, [])
@@ -204,6 +204,9 @@ export function SpaceUsage() {
     if (open) {
       setTrail([])
       void load(useExplorer.getState().activeTab().dir ?? home)
+    } else {
+      void api.cancelSpaceScan()
+      setData(null)
     }
   }, [open, load, home])
 

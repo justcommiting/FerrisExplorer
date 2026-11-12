@@ -18,6 +18,7 @@ export function StatusBar() {
   const ops = useExplorer((s) => s.ops)
   const showHidden = useExplorer((s) => s.showHidden)
   const index = useExplorer((s) => s.index)
+  const folderTotal = useExplorer((s) => s.dirSizes[s.activeTab().dir])
   const set = useExplorer((s) => s.set)
   const opsMeta = useExplorer((s) => s.opsMeta)
   const allOps = Object.values(ops)
@@ -38,6 +39,7 @@ export function StatusBar() {
         {pool.length.toLocaleString()} {searching ? 'result' : 'item'}
         {pool.length === 1 ? '' : 's'}
         {searching && tab.searching && ' so far…'}
+        {!searching && typeof folderTotal === 'number' && ` · ${formatSize(folderTotal)}`}
         {selectedNodes.length > 0 && (
           <>
             {' · '}

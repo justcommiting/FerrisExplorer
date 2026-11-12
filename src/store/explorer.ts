@@ -132,7 +132,9 @@ interface Actions {
   saveSearch(name: string, query: string): void
   removeSavedSearch(name: string): void
 
-  calculateDirSizes(paths: string[]): void
+  calculateDirSizes(paths: string[], fresh?: boolean): void
+  openWindow(dir?: string): void
+  moveTabToWindow(id?: number): void
   onDirSize(path: string, size: number | null): void
   onDirChanged(dir: string): void
   onOpProgress(p: OpProgress): void
@@ -141,7 +143,19 @@ interface Actions {
   syncWatches(): void
 }
 
-let nextTabId = 1
+// Every window has its own store, but search and cancel are keyed by tab id
+// in the shared backend, so each window starts its ids somewhere random.
+let nextTabId = Math.floor(Math.random() * 2 ** 40) * 1000 + 1
+
+declare global {
+  interface Window {
+    /** Set by the backend when it opens an extra window at a folder. */
+    __FERRIS_START_DIR__?: string
+  }
+}
+
+/** Folder sizes kept before old entries are dropped. */
+const DIR_SIZE_CAP = 5000
 
 function makeTab(dir: string): Tab {
   return {
@@ -203,7 +217,8 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       api.loadSettings(),
       api.indexStatus(),
     ])
-    const tab = makeTab(places.home)
+    const start = window.__FERRIS_START_DIR__ ?? places.home
+    const tab = makeTab(start)
     set({
       ready: true,
       home: places.home,
@@ -215,7 +230,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       tabs: [tab],
       activeTabId: tab.id,
     })
-    await get().navigate(places.home, { tabId: tab.id, record: false })
+    await get().navigate(start, { tabId: tab.id, record: false })
   },
 
   /** The tab in the focused pane: the active tab, or the split pane's. */
@@ -401,6 +416,15 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
         }
       })
+      // Fill in folder sizes without being asked. This folder's own total is
+      // only shown when the index can answer it: walking all of it (say, the
+      // home folder) on every visit would be far too slow.
+      const known = get().dirSizes
+      const self = get().index.exists ? [dir] : []
+      const wanted = [...self, ...items.filter((n) => n.is_dir).map((n) => n.path)].filter(
+        (p) => typeof known[p] !== 'number' && known[p] !== 'pending',
+      )
+      get().calculateDirSizes(wanted)
     } catch (e) {
       get().updateTab(id, (t) =>
         t.dir === dir ? { items: [], loading: false, listingError: errorText(e) } : {},
@@ -625,14 +649,42 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     void api.saveSearches(next)
   },
 
-  calculateDirSizes(paths) {
+  calculateDirSizes(paths, fresh = false) {
     if (!paths.length) return
     set((s) => {
-      const dirSizes = { ...s.dirSizes }
+      let dirSizes = { ...s.dirSizes }
       for (const p of paths) dirSizes[p] = 'pending'
+      if (Object.keys(dirSizes).length > DIR_SIZE_CAP) dirSizes = pruneSizes(dirSizes, s.tabs)
       return { dirSizes }
     })
-    void api.requestDirSizes(paths)
+    api
+      .folderSizes(paths, fresh)
+      .then((known) => {
+        if (!known.length) return
+        set((s) => {
+          const dirSizes = { ...s.dirSizes }
+          for (const [p, size] of known) dirSizes[p] = size
+          return { dirSizes }
+        })
+      })
+      .catch(() => {
+        set((s) => {
+          const dirSizes = { ...s.dirSizes }
+          for (const p of paths) if (dirSizes[p] === 'pending') dirSizes[p] = 'failed'
+          return { dirSizes }
+        })
+      })
+  },
+
+  openWindow(dir) {
+    api.openWindow(dir ?? get().activeTab().dir).catch((e) => reportError('Could not open a window', e))
+  },
+
+  moveTabToWindow(id) {
+    const tab = get().tabs.find((t) => t.id === (id ?? get().activeTabId))
+    if (!tab || tab.split) return
+    get().openWindow(tab.dir)
+    if (get().visibleTabs().length > 1) get().closeTab(tab.id)
   },
 
   onDirSize(path, size) {
@@ -658,6 +710,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   onOpProgress(p) {
     set((s) => ({ ops: { ...s.ops, [p.id]: p } }))
     if (!p.done) return
+    // Every window hears every operation; only the one that started it reports.
+    const mine = p.id in get().opsMeta
+    for (const t of get().tabs) void get().refresh(t.id)
+    if (!mine) return
     const title = get().opsMeta[p.id]?.title
     if (p.error === 'cancelled') {
       toast(title ? `Cancelled: ${title}` : 'Cancelled')
@@ -666,8 +722,6 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     } else {
       toast.success(p.message, title ? { description: title } : undefined)
     }
-    // Even a failed or cancelled transfer may have moved some items.
-    for (const t of get().tabs) void get().refresh(t.id)
   },
 
   setIndex(index) {
@@ -687,6 +741,19 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     void api.watchDirs(get().tabs.map((t) => t.dir))
   },
 }))
+
+/** Keep sizes for folders some open tab is showing; drop the rest. */
+function pruneSizes(sizes: Record<string, DirSize>, tabs: Tab[]): Record<string, DirSize> {
+  const live = new Set<string>()
+  for (const t of tabs) {
+    live.add(t.dir)
+    for (const n of t.items) if (n.is_dir) live.add(n.path)
+    for (const n of t.results) if (n.is_dir) live.add(n.path)
+  }
+  const out: Record<string, DirSize> = {}
+  for (const [p, v] of Object.entries(sizes)) if (live.has(p)) out[p] = v
+  return out
+}
 
 /** Rows a tab should show: search results in rank order, or the sorted listing. */
 export function displayItems(

@@ -118,16 +118,20 @@ pub async fn is_navigable(path: PathBuf) -> CmdResult<bool> {
     .await
 }
 
+/// Watch the folders a window's tabs show. Each window reports its own set;
+/// the watcher follows their union.
 #[tauri::command]
-pub fn watch_dirs(state: State<'_, AppState>, dirs: Vec<PathBuf>) -> CmdResult<()> {
-    let mut dirs = dirs;
-    dirs.sort();
-    dirs.dedup();
+pub fn watch_dirs(
+    state: State<'_, AppState>,
+    window: tauri::Window,
+    dirs: Vec<PathBuf>,
+) -> CmdResult<()> {
     state
-        .watcher
+        .watch_sets
         .lock()
         .map_err(|e| e.to_string())?
-        .watch_dirs(dirs);
+        .insert(window.label().to_string(), dirs);
+    state.sync_watches();
     Ok(())
 }
 
@@ -268,29 +272,95 @@ pub async fn space_tree(
 ) -> CmdResult<SpaceTree> {
     let root = root.unwrap_or_else(crate::sys::get_home_dir);
     let cache = state.space_cache.clone();
+    // A new request supersedes any disk scan still running for an old one.
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.space_scan_cancel.lock() {
+        if let Some(old) = slot.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
     blocking(move || {
         let db = IndexStatus::db_path();
         if db.exists() {
-            let mut guard = cache.lock().map_err(|e| e.to_string())?;
-            let stale = guard
-                .as_ref()
-                .is_none_or(|c| refresh || c.loaded_at.elapsed() > crate::space::CACHE_TTL);
-            if stale {
-                *guard = Some(Arc::new(crate::space::SpaceIndex::load(&db)?));
-            }
-            if let Some(tree) = guard.as_ref().and_then(|c| c.tree(&root, 2, 36)) {
+            let idx = crate::space::cached(&cache, &db, refresh)?;
+            if let Some(tree) = idx.tree(&root, 2, 36) {
                 return Ok(SpaceTree {
                     tree,
                     from_index: true,
                 });
             }
         }
+        let tree = crate::space::scan(&root, 36, &cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         Ok(SpaceTree {
-            tree: crate::space::scan(&root, 36, &AtomicBool::new(false)),
+            tree,
             from_index: false,
         })
     })
     .await
+}
+
+/// Stop a space-usage disk scan, e.g. when its window is closed.
+#[tauri::command]
+pub fn cancel_space_scan(state: State<'_, AppState>) {
+    if let Ok(mut slot) = state.space_scan_cancel.lock() {
+        if let Some(flag) = slot.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Total size of each folder in `paths`. Folders the index covers are
+/// answered at once from it; the rest (or all, with `fresh`) are measured
+/// on the background pool and arrive later as `dir-size` events.
+#[tauri::command]
+pub async fn folder_sizes(
+    state: State<'_, AppState>,
+    paths: Vec<PathBuf>,
+    fresh: bool,
+) -> CmdResult<Vec<(PathBuf, u64)>> {
+    let cache = state.space_cache.clone();
+    let (known, unknown) = blocking(move || {
+        let db = IndexStatus::db_path();
+        if fresh || !db.exists() {
+            return Ok((Vec::new(), paths));
+        }
+        let idx = crate::space::cached(&cache, &db, false)?;
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for p in paths {
+            match idx.size_of(&p) {
+                Some(size) => known.push((p, size)),
+                None => unknown.push(p),
+            }
+        }
+        Ok((known, unknown))
+    })
+    .await?;
+    let worker = state.dir_sizes.lock().map_err(|e| e.to_string())?;
+    for p in unknown {
+        worker.spawn(p);
+    }
+    Ok(known)
+}
+
+/// Open another explorer window, starting in `dir`.
+#[tauri::command]
+pub async fn open_window(app: tauri::AppHandle, dir: PathBuf) -> CmdResult<()> {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let label = format!("explorer-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let start = serde_json::to_string(&dir).map_err(|e| e.to_string())?;
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("index.html".into()))
+        .title("FerrisExplorer")
+        .inner_size(1180.0, 740.0)
+        .min_inner_size(800.0, 500.0)
+        .initialization_script(format!("window.__FERRIS_START_DIR__ = {start};"))
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]

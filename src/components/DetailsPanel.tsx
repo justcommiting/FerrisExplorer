@@ -109,7 +109,11 @@ export function DetailsPanel() {
             </div>
             <div className="min-w-0">
               <div className="text-[15px] font-semibold break-words">{basename(tab.dir) || tab.dir}</div>
-              <div className="text-xs text-muted-foreground">Folder · {tab.items.length} items</div>
+              <div className="text-xs text-muted-foreground">
+                Folder · {tab.items.length} items
+                {typeof dirSizes[tab.dir] === 'number' && ` · ${formatSize(dirSizes[tab.dir] as number)}`}
+                {dirSizes[tab.dir] === 'pending' && ' · measuring…'}
+              </div>
             </div>
           </div>
           <Meta

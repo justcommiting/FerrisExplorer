@@ -135,6 +135,13 @@ impl SpaceIndex {
         }
     }
 
+    /// Whole-subtree size of one folder, if the index covers it.
+    pub fn size_of(&self, path: &Path) -> Option<u64> {
+        self.by_key
+            .get(&path_key(path))
+            .map(|&i| self.nodes[i].total)
+    }
+
     pub fn tree(&self, root: &Path, depth: u8, max_children: usize) -> Option<SpaceNode> {
         let idx = *self.by_key.get(&path_key(root))?;
         Some(self.build(idx, depth, max_children))
@@ -171,6 +178,25 @@ impl SpaceIndex {
             other_size,
         }
     }
+}
+
+pub type SpaceCache = std::sync::Mutex<Option<std::sync::Arc<SpaceIndex>>>;
+
+/// The cached index snapshot, re-read when missing, older than
+/// [`CACHE_TTL`], or when `refresh` is set.
+pub fn cached(
+    cache: &SpaceCache,
+    db: &Path,
+    refresh: bool,
+) -> Result<std::sync::Arc<SpaceIndex>, String> {
+    let mut guard = cache.lock().map_err(|e| e.to_string())?;
+    let stale = guard
+        .as_ref()
+        .is_none_or(|c| refresh || c.loaded_at.elapsed() > CACHE_TTL);
+    if stale {
+        *guard = Some(std::sync::Arc::new(SpaceIndex::load(db)?));
+    }
+    Ok(guard.as_ref().expect("just filled").clone())
 }
 
 /// One level of sizes straight from the disk, for when there is no index.
@@ -297,6 +323,14 @@ mod tests {
         assert_eq!(t.children.len(), 1);
         assert_eq!(t.other_count, 1);
         assert_eq!(t.other_size, 50);
+    }
+
+    #[test]
+    fn size_of_returns_whole_subtree_totals() {
+        let idx = sample();
+        assert_eq!(idx.size_of(Path::new("/r/a")), Some(115));
+        assert_eq!(idx.size_of(Path::new("/r/b/")), Some(50));
+        assert_eq!(idx.size_of(Path::new("/elsewhere")), None);
     }
 
     #[test]

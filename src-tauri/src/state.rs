@@ -79,7 +79,32 @@ pub struct AppState {
     /// Where a paused transfer waits for its conflict decision.
     pub op_decisions: Mutex<HashMap<u64, Sender<crate::ops::Decision>>>,
     pub index: Mutex<IndexWorkers>,
-    pub space_cache: Arc<Mutex<Option<Arc<crate::space::SpaceIndex>>>>,
+    pub space_cache: Arc<crate::space::SpaceCache>,
+    pub space_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Folders each window wants watched, keyed by window label.
+    pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
+}
+
+impl AppState {
+    /// Point the watcher at every folder any window is showing.
+    pub fn sync_watches(&self) {
+        let mut all: Vec<PathBuf> = match self.watch_sets.lock() {
+            Ok(sets) => sets.values().flatten().cloned().collect(),
+            Err(_) => return,
+        };
+        all.sort();
+        all.dedup();
+        if let Ok(w) = self.watcher.lock() {
+            w.watch_dirs(all);
+        }
+    }
+
+    pub fn forget_window(&self, label: &str) {
+        if let Ok(mut sets) = self.watch_sets.lock() {
+            sets.remove(label);
+        }
+        self.sync_watches();
+    }
 }
 
 /// Receivers that only the pump thread reads.
@@ -111,6 +136,8 @@ impl AppState {
                 op_decisions: Mutex::new(HashMap::new()),
                 index: Mutex::new(index),
                 space_cache: Arc::new(Mutex::new(None)),
+                space_scan_cancel: Mutex::new(None),
+                watch_sets: Mutex::new(HashMap::new()),
             },
             PumpChannels { search_rx, op_rx },
         )

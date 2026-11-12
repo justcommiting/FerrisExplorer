@@ -23,7 +23,7 @@ export function useShortcuts() {
       // These work everywhere, including from inside the search box.
       if (cmd && !e.shiftKey && !e.altKey) {
         const global: Record<string, string> = {
-          k: '', p: 'quick-open', l: 'location', f: 'search', t: 'new-tab', w: 'close-tab',
+          k: '', p: 'quick-open', l: 'location', f: 'search', t: 'new-tab', w: 'close-tab', n: 'new-window',
         }
         if (key in global) {
           e.preventDefault()

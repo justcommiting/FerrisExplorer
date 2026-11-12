@@ -1,5 +1,12 @@
 import { Folder, Plus, Search, X } from 'lucide-react'
 
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
 import { basename } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
@@ -11,6 +18,7 @@ export function TabBar() {
   const setActiveTab = useExplorer((s) => s.setActiveTab)
   const closeTab = useExplorer((s) => s.closeTab)
   const newTab = useExplorer((s) => s.newTab)
+  const moveTabToWindow = useExplorer((s) => s.moveTabToWindow)
 
   return (
     <div role="tablist" aria-label="Tabs" className="flex h-10 shrink-0 items-end gap-0.5 border-b bg-chrome px-3 pt-2">
@@ -20,8 +28,9 @@ export function TabBar() {
         const label = searching ? t.activeQuery : basename(t.dir) || t.dir
         const Icon = searching ? Search : Folder
         return (
-          <div
-            key={t.id}
+          <ContextMenu key={t.id}>
+          <ContextMenuTrigger
+            render={<div />}
             role="tab"
             aria-selected={active}
             title={searching ? `Search: ${t.activeQuery}` : t.dir}
@@ -56,7 +65,14 @@ export function TabBar() {
                 <X className="size-3" />
               </button>
             )}
-          </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent className="w-52">
+            <ContextMenuItem className="text-[12.5px]" onClick={() => newTab(t.dir)}>Duplicate Tab</ContextMenuItem>
+            <ContextMenuItem className="text-[12.5px]" onClick={() => moveTabToWindow(t.id)}>Move to New Window</ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem className="text-[12.5px]" disabled={tabs.length <= 1} onClick={() => closeTab(t.id)}>Close Tab</ContextMenuItem>
+          </ContextMenuContent>
+          </ContextMenu>
         )
       })}
       <button
