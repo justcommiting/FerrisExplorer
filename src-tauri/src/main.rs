@@ -101,6 +101,7 @@ fn main() {
             api::cancel_space_scan,
             api::folder_sizes,
             api::open_window,
+            api::drop_tab,
             api::delete_summary,
             api::duplicate_paths,
             api::compress_path,

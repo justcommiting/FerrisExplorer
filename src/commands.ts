@@ -80,7 +80,7 @@ export const commands: Command[] = [
   { id: 'select-all', label: 'Select All', shortcut: `${mod}A`, group: 'View', run: () => {
       const st = s()
       const t = tab()
-      const pool = t.activeQuery !== null ? t.results : t.items.filter((n) => st.showHidden || !n.name.startsWith('.'))
+      const pool = t.activeQuery !== null ? t.results : t.items.filter((n) => st.showHidden || !n.hidden)
       st.setSelection(pool.map((n) => n.path), null)
     } },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },

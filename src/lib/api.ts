@@ -11,6 +11,7 @@ export interface VNode {
   modified_at: number
   created_at: number
   readonly: boolean
+  hidden: boolean
   mime_type: string
 }
 
@@ -161,6 +162,8 @@ export const api = {
   folderSizes: (paths: string[], fresh: boolean) =>
     invoke<[string, number][]>('folder_sizes', { paths, fresh }),
   openWindow: (dir: string) => invoke<void>('open_window', { dir }),
+  dropTab: (dir: string, x: number, y: number, allowNew: boolean) =>
+    invoke<'merged' | 'opened' | 'none'>('drop_tab', { dir, x, y, allowNew }),
   duplicatePaths: (sources: string[]) => invoke<number>('duplicate_paths', { sources }),
   compressPath: (path: string) => invoke<number>('compress_path', { path }),
 

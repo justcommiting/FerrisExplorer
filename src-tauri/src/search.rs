@@ -929,6 +929,7 @@ mod tests {
             modified_at,
             created_at: modified_at,
             readonly: false,
+            hidden: false,
             mime_type: "application/octet-stream".to_string(),
         }
     }
@@ -1188,6 +1189,7 @@ mod tests {
                 modified_at: NOW,
                 created_at: NOW,
                 readonly: false,
+                hidden: false,
                 mime_type: String::new(),
             },
             VNode {
@@ -1199,6 +1201,7 @@ mod tests {
                 modified_at: NOW,
                 created_at: NOW,
                 readonly: false,
+                hidden: false,
                 mime_type: String::new(),
             },
             VNode {
@@ -1210,6 +1213,7 @@ mod tests {
                 modified_at: NOW,
                 created_at: NOW,
                 readonly: false,
+                hidden: false,
                 mime_type: String::new(),
             },
         ];

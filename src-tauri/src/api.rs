@@ -322,9 +322,15 @@ pub async fn folder_sizes(
     fresh: bool,
 ) -> CmdResult<Vec<(PathBuf, u64)>> {
     let cache = state.space_cache.clone();
+    // A half-built index reports zeros, so measure from disk while it builds.
+    let indexing = state
+        .index
+        .lock()
+        .map(|i| i.status.indexing)
+        .unwrap_or(true);
     let (known, unknown) = blocking(move || {
         let db = IndexStatus::db_path();
-        if fresh || !db.exists() {
+        if fresh || indexing || !db.exists() {
             return Ok((Vec::new(), paths));
         }
         let idx = crate::space::cached(&cache, &db, false)?;
@@ -332,8 +338,10 @@ pub async fn folder_sizes(
         let mut unknown = Vec::new();
         for p in paths {
             match idx.size_of(&p) {
-                Some(size) => known.push((p, size)),
-                None => unknown.push(p),
+                // Zero may mean "not indexed yet" rather than "empty"; an
+                // empty folder costs nothing to confirm on disk.
+                Some(size) if size > 0 => known.push((p, size)),
+                _ => unknown.push(p),
             }
         }
         Ok((known, unknown))
@@ -346,21 +354,75 @@ pub async fn folder_sizes(
     Ok(known)
 }
 
-/// Open another explorer window, starting in `dir`.
-#[tauri::command]
-pub async fn open_window(app: tauri::AppHandle, dir: PathBuf) -> CmdResult<()> {
+/// Open another explorer window starting in `dir`, optionally with its
+/// top-left corner at `at` (logical pixels).
+fn spawn_window(app: &tauri::AppHandle, dir: &Path, at: Option<(f64, f64)>) -> CmdResult<()> {
     use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let label = format!("explorer-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let start = serde_json::to_string(&dir).map_err(|e| e.to_string())?;
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("index.html".into()))
-        .title("FerrisExplorer")
-        .inner_size(1180.0, 740.0)
-        .min_inner_size(800.0, 500.0)
-        .initialization_script(format!("window.__FERRIS_START_DIR__ = {start};"))
-        .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let start = serde_json::to_string(dir).map_err(|e| e.to_string())?;
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("index.html".into()))
+            .title("FerrisExplorer")
+            .inner_size(1180.0, 740.0)
+            .min_inner_size(800.0, 500.0)
+            // The UI drags tabs and folders with HTML drag and drop.
+            .disable_drag_drop_handler()
+            .initialization_script(format!("window.__FERRIS_START_DIR__ = {start};"));
+    if let Some((x, y)) = at {
+        builder = builder.position(x, y);
+    }
+    builder.build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_window(app: tauri::AppHandle, dir: PathBuf) -> CmdResult<()> {
+    spawn_window(&app, &dir, None)
+}
+
+/// Where a tab dragged out of its window should go. `x`/`y` are the
+/// pointer's screen position in physical pixels. Over another FerrisExplorer
+/// window, that window adopts the tab ("merged"); elsewhere a new window
+/// opens there ("opened"), unless `allow_new` is false ("none").
+#[tauri::command]
+pub async fn drop_tab(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    dir: PathBuf,
+    x: f64,
+    y: f64,
+    allow_new: bool,
+) -> CmdResult<&'static str> {
+    use tauri::{Emitter, Manager};
+    for (label, target) in app.webview_windows() {
+        if label == window.label() {
+            continue;
+        }
+        let (Ok(pos), Ok(size)) = (target.outer_position(), target.outer_size()) else {
+            continue;
+        };
+        let inside = x >= pos.x as f64
+            && x < pos.x as f64 + size.width as f64
+            && y >= pos.y as f64
+            && y < pos.y as f64 + size.height as f64;
+        if inside {
+            app.emit_to(
+                tauri::EventTarget::webview_window(&label),
+                "tab-received",
+                &dir,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = target.set_focus();
+            return Ok("merged");
+        }
+    }
+    if !allow_new {
+        return Ok("none");
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    // Put the new window's tab strip roughly under the pointer.
+    spawn_window(&app, &dir, Some((x / scale - 120.0, y / scale - 18.0)))?;
+    Ok("opened")
 }
 
 #[derive(serde::Serialize)]

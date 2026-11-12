@@ -265,6 +265,10 @@ fn pump_index(app: &AppHandle, state: &AppState) {
                         .unwrap_or(0);
                     idx.status.message = format!("Index ✓ ({count} files, {kb} KB)");
                     idx.start_live();
+                    // Sizes read mid-build are wrong; the next request reloads.
+                    if let Ok(mut cache) = state.space_cache.lock() {
+                        *cache = None;
+                    }
                 }
                 Err(e) => idx.status.message = format!("Index failed: {e}"),
             }

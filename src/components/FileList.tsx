@@ -137,11 +137,16 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusRequest])
 
-  // Keep the cursor row in view when it moves by keyboard.
+  // Keep the cursor row in view when the cursor itself moves. This must not
+  // rerun when the rows merely change (a folder size arriving re-sorts the
+  // list), or scrolling away from the selection snaps back to it.
+  const indexRef = useRef(index)
+  indexRef.current = index
   useEffect(() => {
-    const i = tab.cursor ? index.get(tab.cursor) : undefined
+    const i = tab.cursor ? indexRef.current.get(tab.cursor) : undefined
     if (i !== undefined) virtualizer.scrollToIndex(i, { align: 'auto' })
-  }, [tab.cursor, index, virtualizer])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab.cursor])
 
   // Scroll to top when the folder or search changes.
   useEffect(() => {
@@ -327,7 +332,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
                   >
                     <div className="flex min-w-0 items-center gap-2.5 pl-3">
                       <FileIcon node={node} />
-                      <span className={cn('truncate', (node.name.startsWith('.') || mark === 'I') && 'text-dim')}>{node.name}</span>
+                      <span className={cn('truncate', (node.hidden || mark === 'I') && 'text-dim')}>{node.name}</span>
                       {mark && mark !== 'I' && (
                         <span className={cn('shrink-0 font-mono text-[11px] font-medium', GIT_STYLE[mark])} title="git status">
                           {mark}

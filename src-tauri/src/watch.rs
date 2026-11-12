@@ -10,6 +10,13 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 
+/// FerrisExplorer's own files (`.ferris_explorer_index.db-wal`, settings…).
+pub fn is_own_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(".ferris_explorer"))
+}
+
 pub enum WatchCmd {
     Set(Vec<PathBuf>),
     Shutdown,
@@ -66,6 +73,12 @@ impl DirWatcher {
                 while let Ok(ev) = raw_rx.try_recv() {
                     if let Ok(event) = ev {
                         for path in event.paths {
+                            // The index and settings live in the home folder
+                            // and are written constantly; reporting them would
+                            // re-list home in a loop.
+                            if is_own_file(&path) {
+                                continue;
+                            }
                             let dir = if path.is_dir() {
                                 path
                             } else {
@@ -142,5 +155,20 @@ mod tests {
         }
         let _ = watcher.cmd_tx.send(WatchCmd::Shutdown);
         assert!(saw, "expected a watch event for the temp directory");
+    }
+
+    #[test]
+    fn own_files_are_recognised() {
+        use std::path::Path;
+        assert!(is_own_file(Path::new(
+            "/home/u/.ferris_explorer_index.db-wal"
+        )));
+        assert!(is_own_file(Path::new(
+            ".ferris_explorer_saved_searches.json"
+        )));
+        assert!(!is_own_file(Path::new("/home/u/notes.txt")));
+        assert!(!is_own_file(Path::new(
+            "/home/u/.ferris_explorer_index.db/inner"
+        )));
     }
 }

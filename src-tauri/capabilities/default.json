@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window: core IPC and event listening",
   "windows": ["main", "explorer-*"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-close", "core:window:allow-set-focus"]
 }

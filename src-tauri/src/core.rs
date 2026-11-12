@@ -11,6 +11,10 @@ pub struct VNode {
     pub modified_at: u64,
     pub created_at: u64,
     pub readonly: bool,
+    /// Dotfiles everywhere, plus the Hidden attribute on Windows (which marks
+    /// NTUSER.DAT and the legacy "My Documents"-style junctions).
+    #[serde(default)]
+    pub hidden: bool,
     pub mime_type: String,
 }
 
@@ -65,6 +69,18 @@ fn epoch_secs(time: std::io::Result<std::time::SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+fn has_hidden_attribute(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(windows))]
+fn has_hidden_attribute(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Build a `VNode` from a path and its metadata.
 ///
 /// `meta` is expected to be symlink-level metadata (as returned by
@@ -84,6 +100,10 @@ pub fn node_from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> VNode {
         modified_at: epoch_secs(meta.modified()),
         created_at: epoch_secs(meta.created()),
         readonly: meta.permissions().readonly(),
+        hidden: path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            || has_hidden_attribute(meta),
         mime_type: mime_for(&path, is_dir).to_string(),
         path,
     }

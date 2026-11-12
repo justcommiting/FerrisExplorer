@@ -26,7 +26,7 @@ export function StatusBar() {
   const failed = allOps.filter((o) => o.done && o.error && o.error !== 'cancelled').length
 
   const searching = tab.activeQuery !== null
-  const pool = searching ? tab.results : tab.items.filter((n) => showHidden || !n.name.startsWith('.'))
+  const pool = searching ? tab.results : tab.items.filter((n) => showHidden || !n.hidden)
   const selectedNodes = pool.filter((n) => tab.selected.includes(n.path))
   const selectedBytes = selectedNodes.filter((n) => !n.is_dir).reduce((a, n) => a + n.size, 0)
   const changed = tab.git ? Object.values(tab.git.marks).filter((m) => m !== 'I').length : 0

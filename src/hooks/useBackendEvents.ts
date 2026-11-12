@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
 
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+
 import { events } from '@/lib/api'
 import { useExplorer } from '@/store/explorer'
 
@@ -13,6 +15,8 @@ export function useBackendEvents() {
       events.onDirSize((e) => st().onDirSize(e.path, e.size)),
       events.onDirChanged((d) => st().onDirChanged(d)),
       events.onIndexStatus((s) => st().setIndex(s)),
+      // Sent only to this window, when a tab is dragged onto it from another.
+      getCurrentWebviewWindow().listen<string>('tab-received', (e) => st().newTab(e.payload)),
     ]
     return () => {
       for (const p of subs) void p.then((un) => un())

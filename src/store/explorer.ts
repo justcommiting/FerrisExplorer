@@ -135,6 +135,8 @@ interface Actions {
   calculateDirSizes(paths: string[], fresh?: boolean): void
   openWindow(dir?: string): void
   moveTabToWindow(id?: number): void
+  /** Move a tab to insertion point `to` (0..n) among the visible tabs. */
+  moveTab(id: number, to: number): void
   onDirSize(path: string, size: number | null): void
   onDirChanged(dir: string): void
   onOpProgress(p: OpProgress): void
@@ -680,6 +682,16 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     api.openWindow(dir ?? get().activeTab().dir).catch((e) => reportError('Could not open a window', e))
   },
 
+  moveTab(id, to) {
+    const visible = get().visibleTabs()
+    const from = visible.findIndex((t) => t.id === id)
+    if (from < 0) return
+    const next = [...visible]
+    const [tab] = next.splice(from, 1)
+    next.splice(to > from ? to - 1 : to, 0, tab)
+    set({ tabs: [...next, ...get().tabs.filter((t) => t.split)] })
+  },
+
   moveTabToWindow(id) {
     const tab = get().tabs.find((t) => t.id === (id ?? get().activeTabId))
     if (!tab || tab.split) return
@@ -725,7 +737,14 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   setIndex(index) {
+    const before = get().index
     set({ index })
+    // Sizes read while the index was building are wrong: drop them, and ask
+    // again for what the open tabs show.
+    if (before.indexing && !index.indexing) {
+      set({ dirSizes: {} })
+      for (const t of get().tabs) void get().refresh(t.id)
+    }
   },
 
   async refreshGit(tabId) {
@@ -762,7 +781,7 @@ export function displayItems(
   dirSizes: Record<string, DirSize>,
 ): VNode[] {
   if (tab.activeQuery !== null) return tab.results
-  const visible = showHidden ? tab.items : tab.items.filter((n) => !n.name.startsWith('.'))
+  const visible = showHidden ? tab.items : tab.items.filter((n) => !n.hidden)
   const sizeOf = (n: VNode) => {
     const d = n.is_dir ? dirSizes[n.path] : undefined
     return typeof d === 'number' ? d : n.is_dir ? -1 : n.size

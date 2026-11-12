@@ -483,6 +483,7 @@ impl DbManager {
                 modified_at: modified as u64,
                 created_at: created as u64,
                 readonly: false,
+                hidden: false,
                 mime_type: "application/octet-stream".to_string(),
             })
         })?;
@@ -558,6 +559,7 @@ impl DbManager {
                 modified_at: 0,
                 created_at: 0,
                 readonly: false,
+                hidden: false,
                 mime_type: "inode/directory".to_string(),
             })
         })?;
