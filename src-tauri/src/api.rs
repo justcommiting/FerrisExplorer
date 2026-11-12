@@ -354,6 +354,38 @@ pub async fn folder_sizes(
     Ok(known)
 }
 
+/// Builder for every explorer window, the first one included, so they all
+/// share one frame. The tab strip doubles as the title bar: on Windows the
+/// native frame is removed and the UI draws its own caption buttons; on
+/// macOS the title bar is transparent and the traffic lights sit in the tab
+/// strip. Linux keeps the native frame.
+pub fn explorer_window(
+    app: &tauri::AppHandle,
+    label: String,
+) -> tauri::WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle> {
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("index.html".into()))
+            .title("FerrisExplorer")
+            .inner_size(1180.0, 740.0)
+            .min_inner_size(800.0, 500.0)
+            // The UI drags tabs and folders with HTML drag and drop.
+            .disable_drag_drop_handler();
+
+    // `shadow` keeps the drop shadow, the 1px system border and (on
+    // Windows 11) the rounded corners of an undecorated window.
+    #[cfg(target_os = "windows")]
+    let builder = builder.decorations(false).shadow(true);
+
+    // Vertically centres the traffic lights on the 40px tab strip.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(16.0, 20.0));
+
+    builder
+}
+
 /// Open another explorer window starting in `dir`, optionally with its
 /// top-left corner at `at` (logical pixels).
 fn spawn_window(app: &tauri::AppHandle, dir: &Path, at: Option<(f64, f64)>) -> CmdResult<()> {
@@ -361,14 +393,8 @@ fn spawn_window(app: &tauri::AppHandle, dir: &Path, at: Option<(f64, f64)>) -> C
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let label = format!("explorer-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let start = serde_json::to_string(dir).map_err(|e| e.to_string())?;
-    let mut builder =
-        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("index.html".into()))
-            .title("FerrisExplorer")
-            .inner_size(1180.0, 740.0)
-            .min_inner_size(800.0, 500.0)
-            // The UI drags tabs and folders with HTML drag and drop.
-            .disable_drag_drop_handler()
-            .initialization_script(format!("window.__FERRIS_START_DIR__ = {start};"));
+    let mut builder = explorer_window(app, label)
+        .initialization_script(format!("window.__FERRIS_START_DIR__ = {start};"));
     if let Some((x, y)) = at {
         builder = builder.position(x, y);
     }

@@ -60,6 +60,9 @@ fn main() {
         .manage(state)
         .setup(move |app| {
             state::spawn_pump(app.handle().clone(), channels);
+            // Built here rather than in tauri.conf.json so it gets the same
+            // per-platform frame as windows opened later.
+            api::explorer_window(app.handle(), "main".into()).build()?;
             Ok(())
         })
         .on_window_event(|window, event| {

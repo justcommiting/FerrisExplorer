@@ -10,8 +10,11 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
+import { WindowControls } from '@/components/WindowControls'
+import { useWindowFrame } from '@/hooks/useWindowFrame'
 import { api, errorText } from '@/lib/api'
 import { basename } from '@/lib/format'
+import { isMac } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { useExplorer, type Tab } from '@/store/explorer'
 
@@ -42,6 +45,7 @@ export function TabBar() {
   const moveTab = useExplorer((s) => s.moveTab)
   const moveTabToWindow = useExplorer((s) => s.moveTabToWindow)
 
+  const frame = useWindowFrame()
   const barRef = useRef<HTMLDivElement>(null)
   const press = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null)
   const [drag, setDrag] = useState<DragState | null>(null)
@@ -110,11 +114,19 @@ export function TabBar() {
   const dragged = drag ? tabs.find((t) => t.id === drag.id) : null
 
   return (
+    // The strip is also the window's title bar: empty space drags the window
+    // and double-clicking it maximizes (data-tauri-drag-region).
+    <div data-tauri-drag-region className="relative flex h-10 shrink-0 border-b bg-chrome">
     <div
       ref={barRef}
       role="tablist"
       aria-label="Tabs"
-      className="relative flex h-10 shrink-0 items-end gap-0.5 border-b bg-chrome px-3 pt-2"
+      data-tauri-drag-region
+      className={cn(
+        'flex min-w-0 flex-1 items-end gap-0.5 pt-2 pr-3',
+        // Room for the traffic lights, which overlay the strip on macOS.
+        isMac && !frame.fullscreen ? 'pl-[78px]' : 'pl-3',
+      )}
     >
       {tabs.map((t, i) => {
         const active = t.id === activeTabId
@@ -206,6 +218,8 @@ export function TabBar() {
           {drag.outside && <span className="text-muted-foreground">· release to move</span>}
         </div>
       )}
+    </div>
+    <WindowControls maximized={frame.maximized} />
     </div>
   )
 }
