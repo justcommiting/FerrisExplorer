@@ -1,0 +1,194 @@
+// Typed wrappers around the Tauri commands in src-tauri/src/api.rs.
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+
+export interface VNode {
+  name: string
+  path: string
+  size: number
+  is_dir: boolean
+  is_symlink: boolean
+  modified_at: number
+  created_at: number
+  readonly: boolean
+  hidden: boolean
+  mime_type: string
+}
+
+export interface Places {
+  home: string
+  drives: string[]
+  separator: string
+}
+
+export interface DriveUsage {
+  path: string
+  total: number
+  free: number
+}
+
+export interface SavedSearch {
+  name: string
+  query: string
+}
+
+export interface Settings {
+  favorites: string[]
+  saved_searches: SavedSearch[]
+  history: string[]
+}
+
+export interface IndexState {
+  message: string
+  indexing: boolean
+  syncing: boolean
+  exists: boolean
+}
+
+export interface GitStatus {
+  root: string
+  branch: string
+  marks: Record<string, string>
+}
+
+export type Preview =
+  | { kind: 'none' }
+  | { kind: 'text'; lines: string[]; truncated: boolean }
+  | { kind: 'image'; data_url: string }
+
+export interface SearchStarted {
+  interpreted_as: string | null
+  errors: string[]
+}
+
+export interface OpProgress {
+  id: number
+  kind: 'copy' | 'move' | 'delete' | 'duplicate' | 'compress'
+  message: string
+  bytes_done: number
+  bytes_total: number
+  files_done: number
+  files_total: number
+  error: string | null
+  done: boolean
+  bytes_per_sec: number
+  skipped: number
+  conflict: Conflict | null
+}
+
+export interface Conflict {
+  src: string
+  dest: string
+  src_is_dir: boolean
+  src_size: number
+  src_modified: number
+  dest_size: number
+  dest_modified: number
+  remaining: number
+}
+
+export type Resolution = 'keep_both' | 'skip' | 'cancel'
+
+export interface SpaceNode {
+  name: string
+  path: string
+  size: number
+  direct: number
+  children: SpaceNode[]
+  other_count: number
+  other_size: number
+}
+
+export interface DeleteSummary {
+  files: number
+  dirs: number
+  bytes: number
+  truncated: boolean
+}
+
+export interface SearchEvent {
+  tab: number
+  query: string
+  results: VNode[]
+  error: string | null
+  complete: boolean
+}
+
+export interface DirSizeEvent {
+  path: string
+  size: number | null
+}
+
+export const api = {
+  places: () => invoke<Places>('places'),
+  driveUsage: () => invoke<DriveUsage[]>('drive_usage'),
+  listDir: (path: string) => invoke<VNode[]>('list_dir', { path }),
+  resolveLocation: (raw: string) => invoke<string>('resolve_location', { raw }),
+  isNavigable: (path: string) => invoke<boolean>('is_navigable', { path }),
+  watchDirs: (dirs: string[]) => invoke<void>('watch_dirs', { dirs }),
+  requestDirSizes: (paths: string[]) => invoke<void>('request_dir_sizes', { paths }),
+
+  startSearch: (tab: number, query: string, currentDir: string) =>
+    invoke<SearchStarted>('start_search', { tab, query, currentDir }),
+  cancelSearch: (tab: number) => invoke<void>('cancel_search', { tab }),
+  quickSearch: (query: string) => invoke<VNode[]>('quick_search', { query }),
+
+  indexStatus: () => invoke<IndexState>('index_status'),
+  rebuildIndex: () => invoke<void>('rebuild_index'),
+  spaceHoggers: () => invoke<[string, number][]>('space_hoggers'),
+
+  gitStatus: (dir: string) => invoke<GitStatus | null>('git_status', { dir }),
+  gitDiff: (path: string) => invoke<void>('git_diff', { path }),
+
+  preview: (path: string) => invoke<Preview>('preview', { path }),
+
+  openPath: (path: string) => invoke<void>('open_path', { path }),
+  revealPath: (path: string) => invoke<void>('reveal_path', { path }),
+  openTerminal: (dir: string) => invoke<void>('open_terminal', { dir }),
+  openInEditor: (path: string) => invoke<void>('open_in_editor', { path }),
+
+  renamePath: (path: string, newName: string) => invoke<string>('rename_path', { path, newName }),
+  createFolder: (dir: string, name: string) => invoke<string>('create_folder', { dir, name }),
+  deletePaths: (paths: string[]) => invoke<[string, string][]>('delete_paths', { paths }),
+  transferPaths: (sources: string[], destDir: string, cut: boolean) =>
+    invoke<number>('transfer_paths', { sources, destDir, cut }),
+  cancelOp: (id: number) => invoke<void>('cancel_op', { id }),
+  resolveConflict: (id: number, resolution: Resolution, applyToAll: boolean) =>
+    invoke<void>('resolve_conflict', { id, resolution, applyToAll }),
+  spaceTree: (root: string | null, refresh: boolean) =>
+    invoke<{ tree: SpaceNode; from_index: boolean }>('space_tree', { root, refresh }),
+  deleteSummary: (paths: string[]) => invoke<DeleteSummary>('delete_summary', { paths }),
+  cancelSpaceScan: () => invoke<void>('cancel_space_scan'),
+  folderSizes: (paths: string[], fresh: boolean) =>
+    invoke<[string, number][]>('folder_sizes', { paths, fresh }),
+  openWindow: (dir: string) => invoke<void>('open_window', { dir }),
+  dropTab: (dir: string, x: number, y: number, allowNew: boolean) =>
+    invoke<'merged' | 'opened' | 'none'>('drop_tab', { dir, x, y, allowNew }),
+  duplicatePaths: (sources: string[]) => invoke<number>('duplicate_paths', { sources }),
+  compressPath: (path: string) => invoke<number>('compress_path', { path }),
+
+  loadSettings: () => invoke<Settings>('load_settings'),
+  saveFavorites: (favorites: string[]) => invoke<void>('save_favorites', { favorites }),
+  saveSearches: (searches: SavedSearch[]) => invoke<void>('save_searches', { searches }),
+  pushHistory: (query: string) => invoke<string[]>('push_history', { query }),
+}
+
+export const events = {
+  onSearch: (cb: (e: SearchEvent) => void): Promise<UnlistenFn> =>
+    listen<SearchEvent>('search-update', (e) => cb(e.payload)),
+  onOpProgress: (cb: (e: OpProgress) => void): Promise<UnlistenFn> =>
+    listen<OpProgress>('op-progress', (e) => cb(e.payload)),
+  onDirSize: (cb: (e: DirSizeEvent) => void): Promise<UnlistenFn> =>
+    listen<DirSizeEvent>('dir-size', (e) => cb(e.payload)),
+  onDirChanged: (cb: (dir: string) => void): Promise<UnlistenFn> =>
+    listen<string>('dir-changed', (e) => cb(e.payload)),
+  onIndexStatus: (cb: (s: IndexState) => void): Promise<UnlistenFn> =>
+    listen<IndexState>('index-status', (e) => cb(e.payload)),
+}
+
+/** Tauri rejects with the command's error string. */
+export function errorText(e: unknown): string {
+  if (typeof e === 'string') return e
+  if (e instanceof Error) return e.message
+  return String(e)
+}

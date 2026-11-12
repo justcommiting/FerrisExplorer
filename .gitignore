@@ -27,3 +27,9 @@ Thumbs.db
 *.db-shm
 *.json.gz
 *.tmp
+
+# Frontend / Tauri
+node_modules/
+dist/
+/src-tauri/target/
+/src-tauri/gen/schemas/

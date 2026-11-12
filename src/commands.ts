@@ -1,0 +1,119 @@
+// Command catalog shared by the command palette, context menu and shortcuts.
+import { toast } from 'sonner'
+
+import { api } from '@/lib/api'
+import { basename, relativeTo } from '@/lib/format'
+import { useExplorer } from '@/store/explorer'
+
+export const isMac = navigator.userAgent.includes('Mac')
+const mod = isMac ? '⌘' : 'Ctrl+'
+
+export interface Command {
+  id: string
+  label: string
+  keywords?: string
+  shortcut?: string
+  group: 'Navigate' | 'File' | 'Clipboard' | 'View' | 'Search' | 'Index' | 'Git'
+  /** Hidden from the palette when false. */
+  enabled?: () => boolean
+  run: () => void | Promise<void>
+}
+
+const s = () => useExplorer.getState()
+const tab = () => s().activeTab()
+const hasSelection = () => tab().selected.length > 0
+const single = () => tab().selected.length === 1
+
+async function copyText(text: string, what: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(`Copied ${what}`)
+  } catch {
+    toast.error('Clipboard unavailable')
+  }
+}
+
+export const commands: Command[] = [
+  // Navigate
+  { id: 'location', label: 'Go to Path…', keywords: 'location address bar', shortcut: `${mod}L`, group: 'Navigate', run: () => s().requestFocus('location') },
+  { id: 'quick-open', label: 'Go to File…', keywords: 'find anywhere index quick open', shortcut: `${mod}P`, group: 'Navigate', run: () => s().set({ quickOpenOpen: true }) },
+  { id: 'back', label: 'Back', keywords: 'history previous', shortcut: `${mod}[`, group: 'Navigate', run: () => s().goBack() },
+  { id: 'forward', label: 'Forward', keywords: 'history next', shortcut: `${mod}]`, group: 'Navigate', run: () => s().goForward() },
+  { id: 'parent', label: 'Go to Parent Folder', keywords: 'up', shortcut: 'Alt+↑', group: 'Navigate', run: () => s().goUp() },
+  { id: 'home', label: 'Go Home', keywords: 'home user', group: 'Navigate', run: () => void s().navigate(s().home) },
+  { id: 'new-window', label: 'New Window', keywords: 'window open', shortcut: `${mod}N`, group: 'Navigate', run: () => s().openWindow() },
+  { id: 'tab-to-window', label: 'Move Tab to New Window', keywords: 'detach tear off pop out', group: 'Navigate', run: () => s().moveTabToWindow() },
+  { id: 'new-tab', label: 'New Tab', shortcut: `${mod}T`, group: 'Navigate', run: () => s().newTab() },
+  { id: 'close-tab', label: 'Close Tab', shortcut: `${mod}W`, group: 'Navigate', enabled: () => s().visibleTabs().length > 1, run: () => s().closeTab(s().activeTabId) },
+  { id: 'split', label: 'Toggle Split Pane', keywords: 'dual pane columns side by side', shortcut: 'F3', group: 'View', run: () => s().toggleSplit() },
+  { id: 'switch-pane', label: 'Switch Pane', keywords: 'other pane focus', shortcut: 'Tab', group: 'View', enabled: () => s().splitTabId !== null, run: () => s().focusPane(s().focusedPane === 'split' ? 'primary' : 'split') },
+  { id: 'copy-to-pane', label: 'Copy to Other Pane', keywords: 'copy across', shortcut: 'F5', group: 'File', enabled: () => s().splitTabId !== null && hasSelection(), run: () => void s().transferToOtherPane(false) },
+  { id: 'move-to-pane', label: 'Move to Other Pane', keywords: 'move across', shortcut: 'F6', group: 'File', enabled: () => s().splitTabId !== null && hasSelection(), run: () => void s().transferToOtherPane(true) },
+  { id: 'refresh', label: 'Refresh', keywords: 'reload', shortcut: `${mod}R`, group: 'Navigate', run: () => void s().refresh() },
+  { id: 'favorite', label: 'Add Folder to Favorites', keywords: 'bookmark pin star', group: 'Navigate', run: () => s().addFavorite(tab().dir) },
+
+  // File
+  { id: 'open', label: 'Open', shortcut: 'Enter', group: 'File', enabled: hasSelection, run: () => void s().openSelection() },
+  { id: 'rename', label: 'Rename…', shortcut: 'F2', group: 'File', enabled: single, run: () => {
+      const p = tab().selected[0]
+      s().set({ prompt: { kind: 'rename', path: p, initial: basename(p) } })
+    } },
+  { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
+  { id: 'move-to', label: 'Move to…', keywords: 'move relocate', group: 'File', enabled: hasSelection, run: () => s().set({ prompt: { kind: 'moveTo', initial: tab().dir } }) },
+  { id: 'duplicate', label: 'Duplicate', keywords: 'copy clone', shortcut: `${mod}⇧D`, group: 'File', enabled: hasSelection, run: () => void s().duplicateSelection() },
+  { id: 'compress', label: 'Compress to ZIP', keywords: 'zip archive', group: 'File', enabled: single, run: () => void s().compressSelection() },
+  { id: 'delete', label: 'Delete Permanently…', keywords: 'remove trash', shortcut: 'Del', group: 'File', enabled: hasSelection, run: () => s().set({ confirmDelete: tab().selected }) },
+  { id: 'reveal', label: isMac ? 'Show in Finder' : 'Show in Explorer', keywords: 'reveal file manager', group: 'File', run: () => void api.revealPath(tab().selected[0] ?? tab().dir) },
+  { id: 'terminal', label: 'Open Terminal Here', keywords: 'shell console', shortcut: `${mod}⇧T`, group: 'File', run: () => void api.openTerminal(tab().dir) },
+  { id: 'editor', label: 'Open in Editor', keywords: 'edit code', group: 'File', enabled: single, run: () => void api.openInEditor(tab().selected[0]) },
+
+  // Clipboard
+  { id: 'copy', label: 'Copy', shortcut: `${mod}C`, group: 'Clipboard', enabled: hasSelection, run: () => s().copySelection(false) },
+  { id: 'cut', label: 'Cut', shortcut: `${mod}X`, group: 'Clipboard', enabled: hasSelection, run: () => s().copySelection(true) },
+  { id: 'paste', label: 'Paste', shortcut: `${mod}V`, group: 'Clipboard', enabled: () => !!s().clipboard, run: () => void s().paste() },
+  { id: 'copy-path', label: 'Copy Path', shortcut: `${mod}⇧C`, group: 'Clipboard', run: () => void copyText((hasSelection() ? tab().selected : [tab().dir]).join('\n'), 'path') },
+  { id: 'copy-rel', label: 'Copy Relative Path', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map((p) => relativeTo(p, tab().dir)).join('\n'), 'relative path') },
+  { id: 'copy-name', label: 'Copy Filename', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map(basename).join('\n'), 'filename') },
+
+  // View
+  { id: 'select-all', label: 'Select All', shortcut: `${mod}A`, group: 'View', run: () => {
+      const st = s()
+      const t = tab()
+      const pool = t.activeQuery !== null ? t.results : t.items.filter((n) => st.showHidden || !n.hidden)
+      st.setSelection(pool.map((n) => n.path), null)
+    } },
+  { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
+  { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },
+  { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', run: () => {
+      const t = tab()
+      const pool = t.activeQuery !== null ? t.results : t.items
+      const sel = new Set(t.selected)
+      const dirs = pool.filter((n) => n.is_dir && (sel.size === 0 || sel.has(n.path))).map((n) => n.path)
+      s().calculateDirSizes(dirs, true)
+    } },
+  { id: 'sort-name', label: 'Sort by Name', group: 'View', run: () => s().setSort('name') },
+  { id: 'sort-size', label: 'Sort by Size', group: 'View', run: () => s().setSort('size') },
+  { id: 'sort-modified', label: 'Sort by Date Modified', group: 'View', run: () => s().setSort('modified') },
+  { id: 'sort-kind', label: 'Sort by Kind', group: 'View', run: () => s().setSort('kind') },
+
+  // Search
+  { id: 'search', label: 'Search', keywords: 'find filter query', shortcut: `${mod}F`, group: 'Search', run: () => s().requestFocus('search') },
+  { id: 'save-search', label: 'Save Current Search…', group: 'Search', enabled: () => !!tab().activeQuery, run: () => s().set({ prompt: { kind: 'saveSearch', initial: tab().activeQuery ?? '' } }) },
+  { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
+  { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true }) },
+
+  // Index
+  { id: 'rebuild-index', label: 'Rebuild Search Index', keywords: 'reindex scan', group: 'Index', run: () => void api.rebuildIndex() },
+
+  // Git
+  { id: 'git-diff', label: 'Git: Show Diff', keywords: 'difftool changes', group: 'Git', enabled: () => single() && !!tab().git, run: () => void api.gitDiff(tab().selected[0]) },
+  { id: 'git-refresh', label: 'Git: Refresh Status', group: 'Git', enabled: () => !!tab().git, run: () => void s().refreshGit() },
+]
+
+export const commandById = Object.fromEntries(commands.map((c) => [c.id, c]))
+
+export function runCommand(id: string) {
+  const cmd = commandById[id]
+  if (cmd && (!cmd.enabled || cmd.enabled())) void cmd.run()
+}

@@ -1,0 +1,293 @@
+//! Backend state shared by the Tauri commands, and the pump thread that
+//! forwards background results to the webview as events.
+//!
+//! The workers are the same ones the egui app used; they report over `mpsc`
+//! channels that the egui frame loop polled every repaint. Here one thread
+//! does that polling and turns each result into an event instead.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::core::VNode;
+use crate::ops::OpProgress;
+use crate::persistence::IndexStatus;
+use crate::search::{SearchUpdate, TabId};
+use crate::watch::DirWatcher;
+use crate::workers::{DirSizeWorker, IndexMaintainer, IndexWorker};
+
+const PUMP_INTERVAL: Duration = Duration::from_millis(60);
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct IndexState {
+    pub message: String,
+    pub indexing: bool,
+    pub syncing: bool,
+    pub exists: bool,
+}
+
+#[derive(Default)]
+pub struct IndexWorkers {
+    pub status: IndexState,
+    pub worker: Option<IndexWorker>,
+    pub maintainer: Option<IndexMaintainer>,
+}
+
+impl IndexWorkers {
+    pub fn start_live(&mut self) {
+        if self.status.indexing {
+            return;
+        }
+        let db = IndexStatus::db_path();
+        if !db.exists() {
+            return;
+        }
+        if let Some(m) = self.maintainer.take() {
+            m.cancel();
+        }
+        self.status.syncing = true;
+        self.status.message = "Syncing index…".into();
+        self.maintainer = Some(IndexMaintainer::start_live(&db));
+    }
+
+    pub fn start_full(&mut self) {
+        if let Some(m) = self.maintainer.take() {
+            m.cancel();
+        }
+        if let Some(w) = self.worker.take() {
+            w.cancel();
+        }
+        self.status.indexing = true;
+        self.status.syncing = false;
+        self.status.message = "Starting indexer…".into();
+        self.worker = Some(IndexWorker::start(&IndexStatus::db_path()));
+    }
+}
+
+pub struct AppState {
+    pub search_tx: Sender<SearchUpdate>,
+    pub search_cancels: Mutex<HashMap<TabId, Arc<AtomicBool>>>,
+    pub dir_sizes: Mutex<DirSizeWorker>,
+    pub watcher: Mutex<DirWatcher>,
+    pub op_tx: Sender<OpProgress>,
+    pub op_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// Where a paused transfer waits for its conflict decision.
+    pub op_decisions: Mutex<HashMap<u64, Sender<crate::ops::Decision>>>,
+    pub index: Mutex<IndexWorkers>,
+    pub space_cache: Arc<crate::space::SpaceCache>,
+    pub space_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Folders each window wants watched, keyed by window label.
+    pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
+}
+
+impl AppState {
+    /// Point the watcher at every folder any window is showing.
+    pub fn sync_watches(&self) {
+        let mut all: Vec<PathBuf> = match self.watch_sets.lock() {
+            Ok(sets) => sets.values().flatten().cloned().collect(),
+            Err(_) => return,
+        };
+        all.sort();
+        all.dedup();
+        if let Ok(w) = self.watcher.lock() {
+            w.watch_dirs(all);
+        }
+    }
+
+    pub fn forget_window(&self, label: &str) {
+        if let Ok(mut sets) = self.watch_sets.lock() {
+            sets.remove(label);
+        }
+        self.sync_watches();
+    }
+}
+
+/// Receivers that only the pump thread reads.
+pub struct PumpChannels {
+    search_rx: Receiver<SearchUpdate>,
+    op_rx: Receiver<OpProgress>,
+}
+
+impl AppState {
+    pub fn new() -> (Self, PumpChannels) {
+        let (search_tx, search_rx) = mpsc::channel();
+        let (op_tx, op_rx) = mpsc::channel();
+        let index = IndexWorkers {
+            status: IndexState {
+                message: IndexStatus::compute(),
+                exists: IndexStatus::db_path().exists(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (
+            Self {
+                search_tx,
+                search_cancels: Mutex::new(HashMap::new()),
+                dir_sizes: Mutex::new(DirSizeWorker::new()),
+                watcher: Mutex::new(DirWatcher::new()),
+                op_tx,
+                op_cancels: Mutex::new(HashMap::new()),
+                op_decisions: Mutex::new(HashMap::new()),
+                index: Mutex::new(index),
+                space_cache: Arc::new(Mutex::new(None)),
+                space_scan_cancel: Mutex::new(None),
+                watch_sets: Mutex::new(HashMap::new()),
+            },
+            PumpChannels { search_rx, op_rx },
+        )
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct SearchEvent {
+    tab: TabId,
+    query: String,
+    results: Vec<VNode>,
+    error: Option<String>,
+    complete: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct DirSizeEvent {
+    path: PathBuf,
+    size: Option<u64>,
+}
+
+/// Start the thread that drains worker channels and emits events.
+pub fn spawn_pump(app: AppHandle, channels: PumpChannels) {
+    std::thread::Builder::new()
+        .name("event-pump".into())
+        .spawn(move || loop {
+            pump_once(&app, &channels);
+            std::thread::sleep(PUMP_INTERVAL);
+        })
+        .expect("spawn event pump");
+}
+
+fn pump_once(app: &AppHandle, ch: &PumpChannels) {
+    let state = app.state::<AppState>();
+
+    while let Ok(u) = ch.search_rx.try_recv() {
+        if u.complete {
+            if let Ok(mut map) = state.search_cancels.lock() {
+                map.remove(&u.tab);
+            }
+        }
+        let _ = app.emit(
+            "search-update",
+            SearchEvent {
+                tab: u.tab,
+                query: u.query,
+                results: u.results,
+                error: u.error,
+                complete: u.complete,
+            },
+        );
+    }
+
+    while let Ok(p) = ch.op_rx.try_recv() {
+        if p.done {
+            if let Ok(mut map) = state.op_cancels.lock() {
+                map.remove(&p.id);
+            }
+            if let Ok(mut map) = state.op_decisions.lock() {
+                map.remove(&p.id);
+            }
+        }
+        let _ = app.emit("op-progress", p);
+    }
+
+    if let Ok(worker) = state.dir_sizes.lock() {
+        while let Ok((path, res)) = worker.rx.try_recv() {
+            let _ = app.emit(
+                "dir-size",
+                DirSizeEvent {
+                    path,
+                    size: res.ok(),
+                },
+            );
+        }
+    }
+
+    let mut changed = Vec::new();
+    if let Ok(watcher) = state.watcher.lock() {
+        while let Ok(dir) = watcher.rx.try_recv() {
+            changed.push(dir);
+        }
+    }
+    if !changed.is_empty() {
+        changed.sort();
+        changed.dedup();
+        let db = IndexStatus::db_path();
+        for dir in changed {
+            if db.exists() {
+                let db = db.clone();
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let _ = crate::db::DbManager::refresh_directory(&db, &dir);
+                });
+            }
+            let _ = app.emit("dir-changed", dir);
+        }
+    }
+
+    pump_index(app, &state);
+}
+
+fn pump_index(app: &AppHandle, state: &AppState) {
+    let Ok(mut idx) = state.index.lock() else {
+        return;
+    };
+    let before = idx.status.clone();
+
+    if let Some(worker) = idx.worker.as_mut() {
+        let mut progress = None;
+        while let Some(count) = worker.poll_progress() {
+            progress = Some(count);
+        }
+        let done = worker.poll_done();
+        if let Some(count) = progress {
+            idx.status.message = format!("Indexing: {count} files…");
+        }
+        if let Some(res) = done {
+            idx.worker = None;
+            idx.status.indexing = false;
+            match res {
+                Ok(count) => {
+                    let kb = std::fs::metadata(IndexStatus::db_path())
+                        .map(|m| m.len() / 1024)
+                        .unwrap_or(0);
+                    idx.status.message = format!("Index ✓ ({count} files, {kb} KB)");
+                    idx.start_live();
+                    // Sizes read mid-build are wrong; the next request reloads.
+                    if let Ok(mut cache) = state.space_cache.lock() {
+                        *cache = None;
+                    }
+                }
+                Err(e) => idx.status.message = format!("Index failed: {e}"),
+            }
+        }
+    }
+
+    if idx.maintainer.is_none() && !idx.status.indexing && IndexStatus::db_path().exists() {
+        idx.start_live();
+    }
+
+    if let Some(m) = idx.maintainer.as_mut() {
+        if let Some(ev) = m.poll_status() {
+            idx.status.message = ev.message;
+            idx.status.syncing = ev.syncing;
+        }
+    }
+
+    idx.status.exists = IndexStatus::db_path().exists();
+    if idx.status != before {
+        let _ = app.emit("index-status", idx.status.clone());
+    }
+}

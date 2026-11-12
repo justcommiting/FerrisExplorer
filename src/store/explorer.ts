@@ -1,0 +1,803 @@
+import { create } from 'zustand'
+import { toast } from 'sonner'
+
+import {
+  api,
+  errorText,
+  type GitStatus,
+  type IndexState,
+  type OpProgress,
+  type SavedSearch,
+  type SearchEvent,
+  type VNode,
+} from '@/lib/api'
+import { basename, parentOf } from '@/lib/format'
+
+export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
+export type SortDir = 'asc' | 'desc'
+
+export interface Tab {
+  id: number
+  /** The right-hand pane of a split; not shown in the tab bar. */
+  split?: boolean
+  dir: string
+  items: VNode[]
+  loading: boolean
+  listingError: string | null
+  history: string[]
+  historyIndex: number
+
+  /** Text in the search box. */
+  query: string
+  /** The query the current results answer; null when not searching. */
+  activeQuery: string | null
+  results: VNode[]
+  searching: boolean
+  searchError: string | null
+  interpretedAs: string | null
+  queryErrors: string[]
+
+  selected: string[]
+  anchor: string | null
+  cursor: string | null
+  sort: { col: SortColumn; dir: SortDir }
+  git: GitStatus | null
+}
+
+export type Prompt =
+  | { kind: 'rename'; path: string; initial: string }
+  | { kind: 'newFolder'; initial: string }
+  | { kind: 'moveTo'; initial: string }
+  | { kind: 'saveSearch'; initial: string }
+
+export type DirSize = number | 'pending' | 'failed'
+export type Pane = 'primary' | 'split'
+export type FocusTarget = 'location' | 'search' | 'list'
+
+interface State {
+  ready: boolean
+  home: string
+  drives: string[]
+  tabs: Tab[]
+  activeTabId: number
+
+  favorites: string[]
+  savedSearches: SavedSearch[]
+  history: string[]
+  index: IndexState
+  ops: Record<number, OpProgress>
+  /** What each operation is doing, in words, keyed by op id. */
+  opsMeta: Record<number, { title: string; started: number }>
+  opsPanelOpen: boolean
+  splitTabId: number | null
+  focusedPane: Pane
+  dirSizes: Record<string, DirSize>
+  clipboard: { cut: boolean; paths: string[] } | null
+
+  showHidden: boolean
+  showDetails: boolean
+  paletteOpen: boolean
+  quickOpenOpen: boolean
+  spaceFinderOpen: boolean
+  prompt: Prompt | null
+  confirmDelete: string[] | null
+  focusRequest: { target: FocusTarget; n: number }
+}
+
+interface Actions {
+  init(): Promise<void>
+  activeTab(): Tab
+  focusedTabId(): number
+  visibleTabs(): Tab[]
+  toggleSplit(): void
+  focusPane(pane: Pane): void
+  transferToOtherPane(cut: boolean): Promise<void>
+  startTransfer(paths: string[], dest: string, cut: boolean): Promise<void>
+  clearFinishedOps(): void
+  updateTab(id: number, patch: Partial<Tab> | ((t: Tab) => Partial<Tab>)): void
+
+  newTab(dir?: string): void
+  closeTab(id: number): void
+  setActiveTab(id: number): void
+  switchToTabIndex(i: number): void
+
+  navigate(path: string, opts?: { tabId?: number; record?: boolean }): Promise<void>
+  goBack(): void
+  goForward(): void
+  goUp(): void
+  refresh(tabId?: number): Promise<void>
+  openNode(node: VNode): Promise<void>
+  openSelection(): Promise<void>
+
+  setQuery(q: string): void
+  runSearch(query?: string): Promise<void>
+  clearSearch(): void
+  onSearchEvent(e: SearchEvent): void
+
+  setSelection(paths: string[], anchor?: string | null, cursor?: string | null): void
+  setSort(col: SortColumn): void
+
+  requestFocus(target: FocusTarget): void
+  set(patch: Partial<State>): void
+
+  copySelection(cut: boolean): void
+  paste(): Promise<void>
+  duplicateSelection(): Promise<void>
+  compressSelection(): Promise<void>
+  deletePaths(paths: string[]): Promise<void>
+  submitPrompt(value: string): Promise<void>
+
+  addFavorite(path: string): void
+  removeFavorite(path: string): void
+  saveSearch(name: string, query: string): void
+  removeSavedSearch(name: string): void
+
+  calculateDirSizes(paths: string[], fresh?: boolean): void
+  openWindow(dir?: string): void
+  moveTabToWindow(id?: number): void
+  /** Move a tab to insertion point `to` (0..n) among the visible tabs. */
+  moveTab(id: number, to: number): void
+  onDirSize(path: string, size: number | null): void
+  onDirChanged(dir: string): void
+  onOpProgress(p: OpProgress): void
+  setIndex(s: IndexState): void
+  refreshGit(tabId?: number): Promise<void>
+  syncWatches(): void
+}
+
+// Every window has its own store, but search and cancel are keyed by tab id
+// in the shared backend, so each window starts its ids somewhere random.
+let nextTabId = Math.floor(Math.random() * 2 ** 40) * 1000 + 1
+
+declare global {
+  interface Window {
+    /** Set by the backend when it opens an extra window at a folder. */
+    __FERRIS_START_DIR__?: string
+  }
+}
+
+/** Folder sizes kept before old entries are dropped. */
+const DIR_SIZE_CAP = 5000
+
+function makeTab(dir: string): Tab {
+  return {
+    id: nextTabId++,
+    dir,
+    items: [],
+    loading: true,
+    listingError: null,
+    history: [dir],
+    historyIndex: 0,
+    query: '',
+    activeQuery: null,
+    results: [],
+    searching: false,
+    searchError: null,
+    interpretedAs: null,
+    queryErrors: [],
+    selected: [],
+    anchor: null,
+    cursor: null,
+    sort: { col: 'name', dir: 'asc' },
+    git: null,
+  }
+}
+
+function reportError(title: string, e: unknown) {
+  toast.error(title, { description: errorText(e) })
+}
+
+export const useExplorer = create<State & Actions>()((set, get) => ({
+  ready: false,
+  home: '',
+  drives: [],
+  tabs: [],
+  activeTabId: 0,
+  favorites: [],
+  savedSearches: [],
+  history: [],
+  index: { message: '', indexing: false, syncing: false, exists: false },
+  ops: {},
+  opsMeta: {},
+  opsPanelOpen: false,
+  splitTabId: null,
+  focusedPane: 'primary',
+  dirSizes: {},
+  clipboard: null,
+  showHidden: false,
+  showDetails: true,
+  paletteOpen: false,
+  quickOpenOpen: false,
+  spaceFinderOpen: false,
+  prompt: null,
+  confirmDelete: null,
+  focusRequest: { target: 'list', n: 0 },
+
+  async init() {
+    const [places, settings, index] = await Promise.all([
+      api.places(),
+      api.loadSettings(),
+      api.indexStatus(),
+    ])
+    const start = window.__FERRIS_START_DIR__ ?? places.home
+    const tab = makeTab(start)
+    set({
+      ready: true,
+      home: places.home,
+      drives: places.drives,
+      favorites: settings.favorites,
+      savedSearches: settings.saved_searches,
+      history: settings.history,
+      index,
+      tabs: [tab],
+      activeTabId: tab.id,
+    })
+    await get().navigate(start, { tabId: tab.id, record: false })
+  },
+
+  /** The tab in the focused pane: the active tab, or the split pane's. */
+  activeTab() {
+    const { tabs, activeTabId, splitTabId, focusedPane } = get()
+    const id = focusedPane === 'split' && splitTabId !== null ? splitTabId : activeTabId
+    return tabs.find((t) => t.id === id) ?? tabs[0]
+  },
+
+  focusedTabId() {
+    return get().activeTab().id
+  },
+
+  visibleTabs() {
+    return get().tabs.filter((t) => !t.split)
+  },
+
+  toggleSplit() {
+    const { splitTabId, tabs, activeTabId } = get()
+    if (splitTabId !== null) {
+      void api.cancelSearch(splitTabId)
+      set({ tabs: tabs.filter((t) => t.id !== splitTabId), splitTabId: null, focusedPane: 'primary' })
+      get().syncWatches()
+      return
+    }
+    const primary = tabs.find((t) => t.id === activeTabId) ?? tabs[0]
+    const tab = { ...makeTab(primary.dir), split: true }
+    set({ tabs: [...tabs, tab], splitTabId: tab.id, focusedPane: 'split' })
+    void get().navigate(tab.dir, { tabId: tab.id, record: false })
+  },
+
+  focusPane(pane) {
+    if (pane === 'split' && get().splitTabId === null) return
+    if (get().focusedPane !== pane) set({ focusedPane: pane })
+  },
+
+  async transferToOtherPane(cut) {
+    const { splitTabId, activeTabId, focusedPane, tabs } = get()
+    if (splitTabId === null) return
+    const from = get().activeTab()
+    const otherId = focusedPane === 'split' ? activeTabId : splitTabId
+    const other = tabs.find((t) => t.id === otherId)
+    if (!other || from.selected.length === 0) return
+    await get().startTransfer(from.selected, other.dir, cut)
+  },
+
+  async startTransfer(paths, dest, cut) {
+    if (paths.length === 0) return
+    try {
+      const id = await api.transferPaths(paths, dest, cut)
+      const what = paths.length === 1 ? basename(paths[0]) : `${paths.length} items`
+      set((s) => ({
+        opsMeta: {
+          ...s.opsMeta,
+          [id]: { title: `${cut ? 'Move' : 'Copy'} ${what} to ${basename(dest) || dest}`, started: Date.now() },
+        },
+      }))
+    } catch (e) {
+      reportError(cut ? 'Move failed' : 'Copy failed', e)
+    }
+  },
+
+  clearFinishedOps() {
+    set((s) => {
+      const ops: typeof s.ops = {}
+      for (const [id, op] of Object.entries(s.ops)) if (!op.done) ops[Number(id)] = op
+      return { ops }
+    })
+  },
+
+  updateTab(id, patch) {
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === id ? { ...t, ...(typeof patch === 'function' ? patch(t) : patch) } : t,
+      ),
+    }))
+  },
+
+  newTab(dir) {
+    const tab = makeTab(dir ?? get().activeTab()?.dir ?? get().home)
+    set((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.id }))
+    void get().navigate(tab.dir, { tabId: tab.id, record: false })
+  },
+
+  closeTab(id) {
+    const { activeTabId, tabs } = get()
+    const visible = get().visibleTabs()
+    if (visible.length <= 1 || id === get().splitTabId) return
+    void api.cancelSearch(id)
+    const idx = visible.findIndex((t) => t.id === id)
+    const rest = visible.filter((t) => t.id !== id)
+    const nextActive =
+      activeTabId === id ? rest[Math.min(idx, rest.length - 1)].id : activeTabId
+    set({ tabs: tabs.filter((t) => t.id !== id), activeTabId: nextActive, focusedPane: 'primary' })
+    get().syncWatches()
+  },
+
+  setActiveTab(id) {
+    set({ activeTabId: id, focusedPane: 'primary' })
+  },
+
+  switchToTabIndex(i) {
+    const tab = get().visibleTabs()[i]
+    if (tab) set({ activeTabId: tab.id, focusedPane: 'primary' })
+  },
+
+  async navigate(path, opts = {}) {
+    const tabId = opts.tabId ?? get().focusedTabId()
+    const record = opts.record ?? true
+    void api.cancelSearch(tabId)
+    get().updateTab(tabId, (t) => {
+      let history = t.history
+      let historyIndex = t.historyIndex
+      if (record && t.history[t.historyIndex] !== path) {
+        history = [...t.history.slice(0, t.historyIndex + 1), path]
+        historyIndex = history.length - 1
+      }
+      return {
+        dir: path,
+        history,
+        historyIndex,
+        loading: true,
+        listingError: null,
+        query: '',
+        activeQuery: null,
+        results: [],
+        searching: false,
+        searchError: null,
+        interpretedAs: null,
+        queryErrors: [],
+        selected: [],
+        anchor: null,
+        cursor: null,
+      }
+    })
+    get().syncWatches()
+    void get().refreshGit(tabId)
+    await get().refresh(tabId)
+  },
+
+  goBack() {
+    const t = get().activeTab()
+    if (t.historyIndex <= 0) return
+    const historyIndex = t.historyIndex - 1
+    get().updateTab(t.id, { historyIndex })
+    void get().navigate(t.history[historyIndex], { record: false })
+  },
+
+  goForward() {
+    const t = get().activeTab()
+    if (t.historyIndex >= t.history.length - 1) return
+    const historyIndex = t.historyIndex + 1
+    get().updateTab(t.id, { historyIndex })
+    void get().navigate(t.history[historyIndex], { record: false })
+  },
+
+  goUp() {
+    const t = get().activeTab()
+    const parent = parentOf(t.dir)
+    if (parent) {
+      const from = t.dir
+      void get()
+        .navigate(parent)
+        .then(() => get().setSelection([from], from, from))
+    }
+  },
+
+  async refresh(tabId) {
+    const id = tabId ?? get().focusedTabId()
+    const tab = get().tabs.find((t) => t.id === id)
+    if (!tab) return
+    const dir = tab.dir
+    get().updateTab(id, { loading: true })
+    try {
+      const items = await api.listDir(dir)
+      get().updateTab(id, (t) => {
+        if (t.dir !== dir) return {}
+        const alive = new Set(items.map((n) => n.path))
+        return {
+          items,
+          loading: false,
+          listingError: null,
+          selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
+        }
+      })
+      // Fill in folder sizes without being asked. This folder's own total is
+      // only shown when the index can answer it: walking all of it (say, the
+      // home folder) on every visit would be far too slow.
+      const known = get().dirSizes
+      const self = get().index.exists ? [dir] : []
+      const wanted = [...self, ...items.filter((n) => n.is_dir).map((n) => n.path)].filter(
+        (p) => typeof known[p] !== 'number' && known[p] !== 'pending',
+      )
+      get().calculateDirSizes(wanted)
+    } catch (e) {
+      get().updateTab(id, (t) =>
+        t.dir === dir ? { items: [], loading: false, listingError: errorText(e) } : {},
+      )
+    }
+  },
+
+  async openNode(node) {
+    const navigable = node.is_dir || (node.is_symlink && (await api.isNavigable(node.path)))
+    if (navigable) {
+      await get().navigate(node.path)
+    } else {
+      api.openPath(node.path).catch((e) => reportError('Could not open file', e))
+    }
+  },
+
+  async openSelection() {
+    const t = get().activeTab()
+    const pool = t.activeQuery ? t.results : t.items
+    const nodes = pool.filter((n) => t.selected.includes(n.path))
+    if (nodes.length === 1) return get().openNode(nodes[0])
+    for (const n of nodes) {
+      if (!n.is_dir) api.openPath(n.path).catch((e) => reportError('Could not open file', e))
+    }
+  },
+
+  setQuery(q) {
+    const t = get().activeTab()
+    get().updateTab(t.id, { query: q })
+    if (!q.trim() && t.activeQuery) get().clearSearch()
+  },
+
+  async runSearch(query) {
+    const t = get().activeTab()
+    const q = (query ?? t.query).trim()
+    if (!q) {
+      get().clearSearch()
+      return
+    }
+    get().updateTab(t.id, {
+      query: q,
+      activeQuery: q,
+      searching: true,
+      results: [],
+      searchError: null,
+      selected: [],
+      anchor: null,
+      cursor: null,
+    })
+    try {
+      const started = await api.startSearch(t.id, q, t.dir)
+      get().updateTab(t.id, {
+        interpretedAs: started.interpreted_as,
+        queryErrors: started.errors,
+      })
+      api.pushHistory(q).then((history) => set({ history }))
+    } catch (e) {
+      get().updateTab(t.id, { searching: false, searchError: errorText(e) })
+    }
+  },
+
+  clearSearch() {
+    const t = get().activeTab()
+    void api.cancelSearch(t.id)
+    get().updateTab(t.id, {
+      query: '',
+      activeQuery: null,
+      results: [],
+      searching: false,
+      searchError: null,
+      interpretedAs: null,
+      queryErrors: [],
+      selected: [],
+    })
+  },
+
+  onSearchEvent(e) {
+    get().updateTab(e.tab, (t) => {
+      if (t.activeQuery !== e.query) return {}
+      return {
+        results: e.results,
+        searching: !e.complete,
+        searchError: e.error,
+      }
+    })
+  },
+
+  setSelection(paths, anchor, cursor) {
+    const t = get().activeTab()
+    get().updateTab(t.id, {
+      selected: paths,
+      anchor: anchor === undefined ? t.anchor : anchor,
+      cursor: cursor === undefined ? (paths[paths.length - 1] ?? null) : cursor,
+    })
+  },
+
+  setSort(col) {
+    const t = get().activeTab()
+    const dir: SortDir = t.sort.col === col && t.sort.dir === 'asc' ? 'desc' : 'asc'
+    get().updateTab(t.id, { sort: { col, dir } })
+  },
+
+  requestFocus(target) {
+    set((s) => ({ focusRequest: { target, n: s.focusRequest.n + 1 } }))
+  },
+
+  set(patch) {
+    set(patch)
+  },
+
+  copySelection(cut) {
+    const paths = get().activeTab().selected
+    if (paths.length === 0) return
+    set({ clipboard: { cut, paths } })
+    toast(`${cut ? 'Cut' : 'Copied'} ${paths.length} item${paths.length === 1 ? '' : 's'}`)
+  },
+
+  async paste() {
+    const clip = get().clipboard
+    if (!clip) return
+    await get().startTransfer(clip.paths, get().activeTab().dir, clip.cut)
+    if (clip.cut) set({ clipboard: null })
+  },
+
+  async duplicateSelection() {
+    const paths = get().activeTab().selected
+    if (paths.length) await api.duplicatePaths(paths).catch((e) => reportError('Duplicate failed', e))
+  },
+
+  async compressSelection() {
+    const first = get().activeTab().selected[0]
+    if (first) await api.compressPath(first).catch((e) => reportError('Compress failed', e))
+  },
+
+  async deletePaths(paths) {
+    try {
+      const failures = await api.deletePaths(paths)
+      if (failures.length) {
+        toast.error(`Could not delete ${failures.length} item${failures.length === 1 ? '' : 's'}`, {
+          description: failures.map(([p, err]) => `${basename(p)}: ${err}`).join('\n'),
+        })
+      }
+    } catch (e) {
+      reportError('Delete failed', e)
+    }
+    const t = get().activeTab()
+    get().updateTab(t.id, { selected: [], anchor: null })
+    await get().refresh(t.id)
+    if (t.activeQuery) void get().runSearch(t.activeQuery)
+  },
+
+  async submitPrompt(value) {
+    const prompt = get().prompt
+    set({ prompt: null })
+    if (!prompt) return
+    const t = get().activeTab()
+    try {
+      switch (prompt.kind) {
+        case 'rename': {
+          if (!value.trim() || value === basename(prompt.path)) return
+          const dest = await api.renamePath(prompt.path, value)
+          await get().refresh(t.id)
+          get().setSelection([dest], dest, dest)
+          break
+        }
+        case 'newFolder': {
+          if (!value.trim()) return
+          const dest = await api.createFolder(t.dir, value)
+          await get().refresh(t.id)
+          get().setSelection([dest], dest, dest)
+          break
+        }
+        case 'moveTo': {
+          const dest = await api.resolveLocation(value)
+          await get().startTransfer(t.selected, dest, true)
+          break
+        }
+        case 'saveSearch': {
+          const query = t.activeQuery ?? t.query
+          get().saveSearch(value.trim() || query, query)
+          break
+        }
+      }
+    } catch (e) {
+      reportError(
+        { rename: 'Rename failed', newFolder: 'New folder failed', moveTo: 'Move failed', saveSearch: 'Save failed' }[
+          prompt.kind
+        ],
+        e,
+      )
+    }
+  },
+
+  addFavorite(path) {
+    const favorites = get().favorites
+    if (favorites.includes(path)) return
+    const next = [...favorites, path]
+    set({ favorites: next })
+    void api.saveFavorites(next)
+  },
+
+  removeFavorite(path) {
+    const next = get().favorites.filter((p) => p !== path)
+    set({ favorites: next })
+    void api.saveFavorites(next)
+  },
+
+  saveSearch(name, query) {
+    if (!query) return
+    const list = get().savedSearches
+    const next = list.some((s) => s.name === name)
+      ? list.map((s) => (s.name === name ? { name, query } : s))
+      : [...list, { name, query }]
+    set({ savedSearches: next })
+    void api.saveSearches(next)
+    toast(`Saved search “${name}”`)
+  },
+
+  removeSavedSearch(name) {
+    const next = get().savedSearches.filter((s) => s.name !== name)
+    set({ savedSearches: next })
+    void api.saveSearches(next)
+  },
+
+  calculateDirSizes(paths, fresh = false) {
+    if (!paths.length) return
+    set((s) => {
+      let dirSizes = { ...s.dirSizes }
+      for (const p of paths) dirSizes[p] = 'pending'
+      if (Object.keys(dirSizes).length > DIR_SIZE_CAP) dirSizes = pruneSizes(dirSizes, s.tabs)
+      return { dirSizes }
+    })
+    api
+      .folderSizes(paths, fresh)
+      .then((known) => {
+        if (!known.length) return
+        set((s) => {
+          const dirSizes = { ...s.dirSizes }
+          for (const [p, size] of known) dirSizes[p] = size
+          return { dirSizes }
+        })
+      })
+      .catch(() => {
+        set((s) => {
+          const dirSizes = { ...s.dirSizes }
+          for (const p of paths) if (dirSizes[p] === 'pending') dirSizes[p] = 'failed'
+          return { dirSizes }
+        })
+      })
+  },
+
+  openWindow(dir) {
+    api.openWindow(dir ?? get().activeTab().dir).catch((e) => reportError('Could not open a window', e))
+  },
+
+  moveTab(id, to) {
+    const visible = get().visibleTabs()
+    const from = visible.findIndex((t) => t.id === id)
+    if (from < 0) return
+    const next = [...visible]
+    const [tab] = next.splice(from, 1)
+    next.splice(to > from ? to - 1 : to, 0, tab)
+    set({ tabs: [...next, ...get().tabs.filter((t) => t.split)] })
+  },
+
+  moveTabToWindow(id) {
+    const tab = get().tabs.find((t) => t.id === (id ?? get().activeTabId))
+    if (!tab || tab.split) return
+    get().openWindow(tab.dir)
+    if (get().visibleTabs().length > 1) get().closeTab(tab.id)
+  },
+
+  onDirSize(path, size) {
+    set((s) => ({ dirSizes: { ...s.dirSizes, [path]: size ?? 'failed' } }))
+  },
+
+  onDirChanged(dir) {
+    const norm = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase()
+    set((s) => {
+      if (!(dir in s.dirSizes)) return {}
+      const dirSizes = { ...s.dirSizes }
+      delete dirSizes[dir]
+      return { dirSizes }
+    })
+    for (const t of get().tabs) {
+      if (norm(t.dir) === norm(dir)) {
+        void get().refresh(t.id)
+        void get().refreshGit(t.id)
+      }
+    }
+  },
+
+  onOpProgress(p) {
+    set((s) => ({ ops: { ...s.ops, [p.id]: p } }))
+    if (!p.done) return
+    // Every window hears every operation; only the one that started it reports.
+    const mine = p.id in get().opsMeta
+    for (const t of get().tabs) void get().refresh(t.id)
+    if (!mine) return
+    const title = get().opsMeta[p.id]?.title
+    if (p.error === 'cancelled') {
+      toast(title ? `Cancelled: ${title}` : 'Cancelled')
+    } else if (p.error) {
+      toast.error(p.message, { description: p.error })
+    } else {
+      toast.success(p.message, title ? { description: title } : undefined)
+    }
+  },
+
+  setIndex(index) {
+    const before = get().index
+    set({ index })
+    // Sizes read while the index was building are wrong: drop them, and ask
+    // again for what the open tabs show.
+    if (before.indexing && !index.indexing) {
+      set({ dirSizes: {} })
+      for (const t of get().tabs) void get().refresh(t.id)
+    }
+  },
+
+  async refreshGit(tabId) {
+    const id = tabId ?? get().focusedTabId()
+    const tab = get().tabs.find((t) => t.id === id)
+    if (!tab) return
+    const dir = tab.dir
+    const git = await api.gitStatus(dir).catch(() => null)
+    get().updateTab(id, (t) => (t.dir === dir ? { git } : {}))
+  },
+
+  syncWatches() {
+    void api.watchDirs(get().tabs.map((t) => t.dir))
+  },
+}))
+
+/** Keep sizes for folders some open tab is showing; drop the rest. */
+function pruneSizes(sizes: Record<string, DirSize>, tabs: Tab[]): Record<string, DirSize> {
+  const live = new Set<string>()
+  for (const t of tabs) {
+    live.add(t.dir)
+    for (const n of t.items) if (n.is_dir) live.add(n.path)
+    for (const n of t.results) if (n.is_dir) live.add(n.path)
+  }
+  const out: Record<string, DirSize> = {}
+  for (const [p, v] of Object.entries(sizes)) if (live.has(p)) out[p] = v
+  return out
+}
+
+/** Rows a tab should show: search results in rank order, or the sorted listing. */
+export function displayItems(
+  tab: Tab,
+  showHidden: boolean,
+  dirSizes: Record<string, DirSize>,
+): VNode[] {
+  if (tab.activeQuery !== null) return tab.results
+  const visible = showHidden ? tab.items : tab.items.filter((n) => !n.hidden)
+  const sizeOf = (n: VNode) => {
+    const d = n.is_dir ? dirSizes[n.path] : undefined
+    return typeof d === 'number' ? d : n.is_dir ? -1 : n.size
+  }
+  const { col, dir } = tab.sort
+  const sign = dir === 'asc' ? 1 : -1
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+  const kindKey = (n: VNode) => (n.is_dir ? '' : n.name.split('.').pop()?.toLowerCase() ?? '')
+  return [...visible].sort((a, b) => {
+    // Folders stay above files whichever way the column is sorted.
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1
+    let c = 0
+    if (col === 'name') c = collator.compare(a.name, b.name)
+    else if (col === 'size') c = sizeOf(a) - sizeOf(b)
+    else if (col === 'modified') c = a.modified_at - b.modified_at
+    else c = collator.compare(kindKey(a), kindKey(b)) || collator.compare(a.name, b.name)
+    return c * sign
+  })
+}
