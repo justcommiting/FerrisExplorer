@@ -259,6 +259,13 @@ export function RefinePanel({ tab }: { tab: Tab }) {
       >
         Save this search
       </button>
+      <button
+        onClick={() => useExplorer.getState().set({ prompt: { kind: 'saveSmart', initial: query, query } })}
+        disabled={!query.trim()}
+        className="h-8 rounded-md border border-input bg-accent text-[13px] hover:bg-[#2c2c29] disabled:opacity-50"
+      >
+        Save as smart folder
+      </button>
     </aside>
   )
 }

@@ -34,6 +34,14 @@ import { isRedoable, PartialChangeError, reverseChange, replayChange, type UndoE
 export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
 export type SortDir = 'asc' | 'desc'
 
+/** A saved search opened as a folder. It stays live while it is open. */
+export interface SmartFolder {
+  name: string
+  query: string
+  /** The folder it was opened from: the scope for free-text queries, and Up. */
+  dir: string
+}
+
 export interface Tab {
   id: number
   /** The right-hand pane of a split; not shown in the tab bar. */
@@ -62,6 +70,8 @@ export interface Tab {
   git: GitStatus | null
   /** Set while `dir` is inside an archive (or is its root). Archives are read-only. */
   archive: ArchiveLocation | null
+  /** Set while the tab shows a smart folder rather than a search or a listing. */
+  smart: SmartFolder | null
 }
 
 export type Prompt =
@@ -70,6 +80,9 @@ export type Prompt =
   | { kind: 'moveTo'; initial: string }
   | { kind: 'saveSearch'; initial: string }
   | { kind: 'extractTo'; archive: string; initial: string }
+  | { kind: 'saveSmart'; initial: string; query: string }
+  | { kind: 'renameSmart'; name: string; initial: string }
+  | { kind: 'editSmartQuery'; name: string; initial: string }
 
 export type DirSize = number | 'pending' | 'failed'
 export type Pane = 'primary' | 'split'
@@ -84,6 +97,8 @@ interface State {
 
   favorites: string[]
   savedSearches: SavedSearch[]
+  /** Bumped after each live refresh of the open smart folders. */
+  smartTick: number
   history: string[]
   index: IndexState
   ops: Record<number, OpProgress>
@@ -206,6 +221,14 @@ interface Actions {
   removeFavorite(path: string): void
   saveSearch(name: string, query: string): void
   removeSavedSearch(name: string): void
+  saveSmartFolder(name: string, query: string): void
+  /** Pin a saved search with this name, or save it pinned if there is none. */
+  pinSmartFolder(name: string, query: string): void
+  setSmartPinned(name: string, pinned: boolean): void
+  renameSmartFolder(name: string, to: string): void
+  editSmartQuery(name: string, query: string): void
+  openSmartFolder(search: SavedSearch): Promise<void>
+  onIndexChanged(): void
 
   calculateDirSizes(paths: string[], fresh?: boolean): void
   openWindow(dir?: string): void
@@ -261,6 +284,43 @@ const DIR_SIZE_CAP = 5000
 const UNDO_LIMIT = 100
 /** Serialises undo and redo: each one reads and rewrites the stacks. */
 let undoBusy = false
+/** Smart folders re-run this long after the last index change, so a burst of changes costs one search. */
+const SMART_REFRESH_MS = 500
+let smartTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * Run a tab's smart folder query. `reset` clears the list first; a live
+ * refresh keeps the old results on screen until new ones arrive.
+ */
+async function runSmart(id: number, reset: boolean) {
+  const st = useExplorer.getState()
+  const t = st.tabs.find((x) => x.id === id)
+  if (!t?.smart) return
+  const q = t.smart.query
+  st.updateTab(
+    id,
+    reset
+      ? {
+          query: q,
+          activeQuery: q,
+          results: [],
+          searching: true,
+          searchError: null,
+          loading: false,
+          listingError: null,
+          selected: [],
+          anchor: null,
+          cursor: null,
+        }
+      : { searching: true },
+  )
+  try {
+    const started = await api.startSearch(id, q, t.dir)
+    useExplorer.getState().updateTab(id, { interpretedAs: started.interpreted_as, queryErrors: started.errors })
+  } catch (e) {
+    useExplorer.getState().updateTab(id, { searching: false, searchError: errorText(e) })
+  }
+}
 
 function makeTab(dir: string): Tab {
   return {
@@ -284,6 +344,26 @@ function makeTab(dir: string): Tab {
     sort: { col: 'name', dir: 'asc' },
     git: null,
     archive: null,
+    smart: null,
+  }
+}
+
+// A smart folder's history entry is its JSON behind this prefix, so it never
+// reads as a real path.
+const SMART_PREFIX = 'smart:'
+
+function encodeSmart(sf: SmartFolder): string {
+  return SMART_PREFIX + JSON.stringify(sf)
+}
+
+/** The smart folder a history entry or path names, or null for a real folder. */
+function decodeSmart(path: string): SmartFolder | null {
+  if (!path.startsWith(SMART_PREFIX)) return null
+  try {
+    const v = JSON.parse(path.slice(SMART_PREFIX.length)) as SmartFolder
+    return typeof v.name === 'string' && typeof v.query === 'string' && typeof v.dir === 'string' ? v : null
+  } catch {
+    return null
   }
 }
 
@@ -313,6 +393,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   activeTabId: 0,
   favorites: [],
   savedSearches: [],
+  smartTick: 0,
   history: [],
   index: { message: '', indexing: false, syncing: false, exists: false },
   ops: {},
@@ -495,6 +576,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   async navigate(path, opts = {}) {
     const tabId = opts.tabId ?? get().focusedTabId()
     const record = opts.record ?? true
+    const smart = decodeSmart(path)
     void api.cancelSearch(tabId)
     get().updateTab(tabId, (t) => {
       let history = t.history
@@ -504,7 +586,8 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         historyIndex = history.length - 1
       }
       return {
-        dir: path,
+        dir: smart ? smart.dir : path,
+        smart,
         history,
         historyIndex,
         loading: true,
@@ -544,6 +627,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
 
   goUp() {
     const t = get().activeTab()
+    if (t.smart) {
+      void get().navigate(t.smart.dir)
+      return
+    }
     const parent = parentOf(t.dir)
     if (parent) {
       const from = t.dir
@@ -557,6 +644,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     const id = tabId ?? get().focusedTabId()
     const tab = get().tabs.find((t) => t.id === id)
     if (!tab) return
+    if (tab.smart) return runSmart(id, true)
     const dir = tab.dir
     get().updateTab(id, { loading: true })
     const context = api.archiveContext(dir).catch(() => null)
@@ -650,6 +738,8 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       selected: [],
       anchor: null,
       cursor: null,
+      // A typed search replaces the smart folder, so live refreshes stop.
+      smart: null,
     })
     try {
       const started = await api.startSearch(t.id, q, t.dir)
@@ -669,6 +759,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     get().updateTab(t.id, {
       query: '',
       activeQuery: null,
+      smart: null,
       results: [],
       searching: false,
       searchError: null,
@@ -947,6 +1038,18 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           get().saveSearch(value.trim() || query, query)
           break
         }
+        case 'saveSmart': {
+          get().saveSmartFolder(value.trim() || prompt.query, prompt.query)
+          break
+        }
+        case 'renameSmart': {
+          get().renameSmartFolder(prompt.name, value.trim())
+          break
+        }
+        case 'editSmartQuery': {
+          get().editSmartQuery(prompt.name, value.trim())
+          break
+        }
       }
     } catch (e) {
       reportError(
@@ -956,6 +1059,9 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           moveTo: 'Move failed',
           extractTo: 'Extract failed',
           saveSearch: 'Save failed',
+          saveSmart: 'Save failed',
+          renameSmart: 'Rename failed',
+          editSmartQuery: 'Edit failed',
         }[prompt.kind],
         e,
       )
@@ -995,11 +1101,78 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (!query) return
     const list = get().savedSearches
     const next = list.some((s) => s.name === name)
-      ? list.map((s) => (s.name === name ? { name, query } : s))
-      : [...list, { name, query }]
+      ? list.map((s) => (s.name === name ? { ...s, query } : s))
+      : [...list, { name, query, pinned: false }]
     set({ savedSearches: next })
     void api.saveSearches(next)
     toast(`Saved search “${name}”`)
+  },
+
+  saveSmartFolder(name, query) {
+    if (!query) return
+    const list = get().savedSearches
+    const entry = { name, query, pinned: true }
+    const next = list.some((s) => s.name === name)
+      ? list.map((s) => (s.name === name ? entry : s))
+      : [...list, entry]
+    set({ savedSearches: next })
+    void api.saveSearches(next)
+    toast(`Smart folder “${name}” pinned to the sidebar`)
+  },
+
+  pinSmartFolder(name, query) {
+    if (get().savedSearches.some((s) => s.name === name)) get().setSmartPinned(name, true)
+    else get().saveSmartFolder(name, query)
+  },
+
+  setSmartPinned(name, pinned) {
+    const next = get().savedSearches.map((s) => (s.name === name ? { ...s, pinned } : s))
+    set({ savedSearches: next })
+    void api.saveSearches(next)
+  },
+
+  renameSmartFolder(name, to) {
+    if (!to || to === name) return
+    if (get().savedSearches.some((s) => s.name === to)) {
+      toast.error('A saved search already has that name')
+      return
+    }
+    const next = get().savedSearches.map((s) => (s.name === name ? { ...s, name: to } : s))
+    set({
+      savedSearches: next,
+      tabs: get().tabs.map((t) => (t.smart?.name === name ? { ...t, smart: { ...t.smart, name: to } } : t)),
+    })
+    void api.saveSearches(next)
+  },
+
+  editSmartQuery(name, query) {
+    if (!query) return
+    const next = get().savedSearches.map((s) => (s.name === name ? { ...s, query } : s))
+    set({
+      savedSearches: next,
+      tabs: get().tabs.map((t) => (t.smart?.name === name ? { ...t, smart: { ...t.smart, query } } : t)),
+    })
+    void api.saveSearches(next)
+    for (const t of get().tabs) if (t.smart?.name === name) void runSmart(t.id, true)
+  },
+
+  async openSmartFolder(search) {
+    const t = get().activeTab()
+    if (t.archive) {
+      toast.error("Smart folders aren't available inside an archive")
+      return
+    }
+    await get().navigate(encodeSmart({ name: search.name, query: search.query, dir: t.dir }))
+  },
+
+  onIndexChanged() {
+    if (!get().tabs.some((t) => t.smart)) return
+    if (smartTimer !== null) clearTimeout(smartTimer)
+    smartTimer = setTimeout(() => {
+      smartTimer = null
+      for (const t of get().tabs) if (t.smart) void runSmart(t.id, false)
+      set((s) => ({ smartTick: s.smartTick + 1 }))
+    }, SMART_REFRESH_MS)
   },
 
   removeSavedSearch(name) {
@@ -1069,7 +1242,8 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       return { dirSizes }
     })
     for (const t of get().tabs) {
-      if (norm(t.dir) === norm(dir)) {
+      // A smart folder re-runs on index changes instead, see onIndexChanged.
+      if (!t.smart && norm(t.dir) === norm(dir)) {
         void get().refresh(t.id)
         void get().refreshGit(t.id)
       }

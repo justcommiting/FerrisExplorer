@@ -248,6 +248,35 @@ pub async fn quick_search(query: String) -> CmdResult<Vec<VNode>> {
     .await
 }
 
+#[derive(serde::Serialize)]
+pub struct SmartCount {
+    count: usize,
+    /// The index returns at most `INDEX_CANDIDATE_LIMIT` rows per table, so
+    /// a count at that limit is a lower bound.
+    capped: bool,
+}
+
+/// Match count for a smart folder's sidebar badge. None when the query
+/// needs a folder walk, or there is no index to count from.
+#[tauri::command]
+pub async fn count_smart_folder(query: String) -> CmdResult<Option<SmartCount>> {
+    blocking(move || {
+        let parsed = ParsedQuery::parse(&query);
+        let db = IndexStatus::db_path();
+        if !parsed.is_index_wide() || !db.exists() {
+            return Ok(None);
+        }
+        let res =
+            crate::db::DbManager::query_disk_index(&db, &parsed).map_err(|e| e.to_string())?;
+        let limit = crate::db::DbManager::INDEX_CANDIDATE_LIMIT as usize;
+        Ok(Some(SmartCount {
+            count: res.len(),
+            capped: res.len() >= limit,
+        }))
+    })
+    .await
+}
+
 // ── Index ─────────────────────────────────────────────────────────────────
 
 #[tauri::command]

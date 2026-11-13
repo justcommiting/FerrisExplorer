@@ -138,7 +138,13 @@ function LocationBar() {
           archive
         </span>
       )}
-      {parts.map(([label, path], i) => (
+      {tab.smart ? (
+        <span className="flex min-w-0 items-center gap-2 px-1.5 font-sans text-[12.5px]" title={tab.smart.query}>
+          <Search className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.6} />
+          <span className="truncate font-medium">{tab.smart.name}</span>
+          <span className="truncate font-mono text-[11.5px] text-muted-foreground">{tab.smart.query}</span>
+        </span>
+      ) : parts.map(([label, path], i) => (
         <div key={path} className="flex min-w-0 shrink items-center">
           {i > 1 && <span aria-hidden className="px-0.5 text-dim">{sep}</span>}
           <button
@@ -301,7 +307,7 @@ export function Toolbar() {
         >
           <ArrowRight className="size-4" strokeWidth={1.6} />
         </NavButton>
-        <NavButton label="Up one folder" shortcut="Alt+↑" disabled={!parentOf(tab.dir)} onClick={goUp}>
+        <NavButton label="Up one folder" shortcut="Alt+↑" disabled={!tab.smart && !parentOf(tab.dir)} onClick={goUp}>
           <ArrowUp className="size-4" strokeWidth={1.6} />
         </NavButton>
         <NavButton label="Refresh" shortcut={`${mod}R`} onClick={() => void refresh()}>

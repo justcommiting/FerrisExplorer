@@ -20,6 +20,10 @@ const MAX_SEARCH_HISTORY: usize = 30;
 pub struct SavedSearch {
     pub name: String,
     pub query: String,
+    /// Pinned searches are listed in the sidebar as smart folders.
+    /// Settings written before this field existed load as unpinned.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl SavedSearch {
@@ -27,6 +31,7 @@ impl SavedSearch {
         Self {
             name: name.into(),
             query: query.into(),
+            pinned: false,
         }
     }
 }
@@ -61,10 +66,7 @@ impl SavedSearchesStore {
         if let Ok(v) = serde_json::from_str::<Vec<String>>(&raw) {
             return v
                 .into_iter()
-                .map(|q| SavedSearch {
-                    name: q.clone(),
-                    query: q,
-                })
+                .map(|q| SavedSearch::new(q.clone(), q))
                 .collect();
         }
         Self::defaults()
@@ -172,5 +174,22 @@ mod tests {
         assert!(d.iter().any(|s| s.query == "ext:rs"));
         assert!(d.iter().any(|s| s.query.contains("TODO")));
         assert!(d.iter().any(|s| s.query == "git:modified"));
+    }
+
+    #[test]
+    fn saved_search_from_before_pinning_loads_unpinned() {
+        let old: Vec<SavedSearch> =
+            serde_json::from_str(r#"[{"name":"Rust files","query":"ext:rs"}]"#).unwrap();
+        assert_eq!(old, vec![SavedSearch::new("Rust files", "ext:rs")]);
+        assert!(!old[0].pinned);
+    }
+
+    #[test]
+    fn pinned_saved_search_round_trips() {
+        let mut s = SavedSearch::new("Big", "size:>1gb");
+        s.pinned = true;
+        let json = serde_json::to_string(&[s.clone()]).unwrap();
+        let back: Vec<SavedSearch> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, vec![s]);
     }
 }

@@ -179,6 +179,9 @@ const PROMPT_TEXT = {
   moveTo: { title: 'Move to', action: 'Move', hint: 'Destination folder path. ~ expands to your home folder.' },
   saveSearch: { title: 'Save search', action: 'Save', hint: 'Name shown in the sidebar.' },
   extractTo: { title: 'Extract to', action: 'Extract', hint: 'Folder to extract into. The contents go in a new folder named after the archive.' },
+  saveSmart: { title: 'Save smart folder', action: 'Save', hint: 'Pinned to the sidebar. Its results stay up to date as files change.' },
+  renameSmart: { title: 'Rename smart folder', action: 'Rename', hint: 'Names must be unique among saved searches.' },
+  editSmartQuery: { title: 'Edit query', action: 'Save', hint: 'Filters such as ext:rs or size:>1gb, as in the search box.' },
 } as const
 
 export function PromptDialog() {

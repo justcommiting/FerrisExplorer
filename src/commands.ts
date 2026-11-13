@@ -27,6 +27,15 @@ const single = () => tab().selected.length === 1
 /** Archives are read-only, so anything that changes a file is off inside one. */
 const writable = () => !tab().archive
 const singleArchive = () => single() && !tab().archive && isArchiveName(basename(tab().selected[0]))
+/** Creating or pasting needs a real folder, so it is off in a smart folder too. */
+const inFolder = () => writable() && !tab().smart
+
+/** Presets the user can pin as smart folders. Each uses only filters search.rs supports. */
+const SMART_PRESETS = [
+  { name: 'Large files', query: 'size:>1gb' },
+  { name: 'Recent files', query: 'modified:<7d' },
+  { name: 'Modified today', query: 'modified:today' },
+]
 
 async function copyText(text: string, what: string) {
   if (!text) return
@@ -64,7 +73,7 @@ export const commands: Command[] = [
       s().set({ prompt: { kind: 'rename', path: p, initial: basename(p) } })
     } },
   { id: 'bulk-rename', label: 'Bulk Rename…', keywords: 'rename many batch template regex find replace case', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ bulkRename: [...tab().selected] }) },
-  { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', enabled: writable, run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
+  { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', enabled: inFolder, run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
   { id: 'move-to', label: 'Move to…', keywords: 'move relocate', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ prompt: { kind: 'moveTo', initial: tab().dir } }) },
   { id: 'duplicate', label: 'Duplicate', keywords: 'copy clone', shortcut: `${mod}⇧D`, group: 'File', enabled: () => hasSelection() && writable(), run: () => void s().duplicateSelection() },
   { id: 'compress', label: 'Compress to ZIP', keywords: 'zip archive', group: 'File', enabled: () => single() && writable(), run: () => void s().compressSelection() },
@@ -87,7 +96,7 @@ export const commands: Command[] = [
     } },
   { id: 'copy', label: 'Copy', shortcut: `${mod}C`, group: 'Clipboard', enabled: hasSelection, run: () => s().copySelection(false) },
   { id: 'cut', label: 'Cut', shortcut: `${mod}X`, group: 'Clipboard', enabled: () => hasSelection() && writable(), run: () => s().copySelection(true) },
-  { id: 'paste', label: 'Paste', shortcut: `${mod}V`, group: 'Clipboard', enabled: () => !!s().clipboard && writable(), run: () => void s().paste() },
+  { id: 'paste', label: 'Paste', shortcut: `${mod}V`, group: 'Clipboard', enabled: () => !!s().clipboard && inFolder(), run: () => void s().paste() },
   { id: 'copy-path', label: 'Copy Path', shortcut: `${mod}⇧C`, group: 'Clipboard', run: () => void copyText((hasSelection() ? tab().selected : [tab().dir]).join('\n'), 'path') },
   { id: 'copy-rel', label: 'Copy Relative Path', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map((p) => relativeTo(p, tab().dir)).join('\n'), 'relative path') },
   { id: 'copy-name', label: 'Copy Filename', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map(basename).join('\n'), 'filename') },
@@ -116,6 +125,18 @@ export const commands: Command[] = [
   // Search
   { id: 'search', label: 'Search', keywords: 'find filter query', shortcut: `${mod}F`, group: 'Search', enabled: () => !tab().archive, run: () => s().requestFocus('search') },
   { id: 'save-search', label: 'Save Current Search…', group: 'Search', enabled: () => !!tab().activeQuery, run: () => s().set({ prompt: { kind: 'saveSearch', initial: tab().activeQuery ?? '' } }) },
+  { id: 'save-smart', label: 'Save Search as Smart Folder…', keywords: 'pin sidebar live folder', group: 'Search', enabled: () => !!tab().activeQuery, run: () => {
+      const q = tab().activeQuery ?? ''
+      s().set({ prompt: { kind: 'saveSmart', initial: q, query: q } })
+    } },
+  ...SMART_PRESETS.map((p): Command => ({
+    id: `smart-${p.name.toLowerCase().replace(/\s+/g, '-')}`,
+    label: `Pin Smart Folder: ${p.name}`,
+    keywords: `preset smart folder ${p.query}`,
+    group: 'Search',
+    enabled: () => !s().savedSearches.some((x) => x.name === p.name && x.pinned),
+    run: () => s().pinSmartFolder(p.name, p.query),
+  })),
   { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
   { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true }) },
   { id: 'duplicates', label: 'Find Duplicates…', keywords: 'duplicate copies same identical clean up dedupe', group: 'Search', enabled: () => !tab().archive, run: () => s().openDuplicateFinder() },

@@ -14,6 +14,7 @@ export function useBackendEvents() {
       events.onOpProgress((p) => st().onOpProgress(p)),
       events.onDirSize((e) => st().onDirSize(e.path, e.size)),
       events.onDirChanged((d) => st().onDirChanged(d)),
+      events.onIndexChanged(() => st().onIndexChanged()),
       events.onIndexStatus((s) => st().setIndex(s)),
       events.onDuplicatesProgress((p) => st().onDuplicatesProgress(p)),
       events.onDuplicatesDone((d) => st().onDuplicatesDone(d)),

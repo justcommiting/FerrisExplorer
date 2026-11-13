@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -181,11 +181,47 @@ struct DirSizeEvent {
 pub fn spawn_pump(app: AppHandle, channels: PumpChannels) {
     std::thread::Builder::new()
         .name("event-pump".into())
-        .spawn(move || loop {
-            pump_once(&app, &channels);
-            std::thread::sleep(PUMP_INTERVAL);
+        .spawn(move || {
+            let mut index_notice = IndexChangeNotifier::default();
+            loop {
+                pump_once(&app, &channels);
+                if index_notice.due(crate::db::index_generation(), Instant::now()) {
+                    let _ = app.emit("index-changed", ());
+                }
+                std::thread::sleep(PUMP_INTERVAL);
+            }
         })
         .expect("spawn event pump");
+}
+
+/// Emit `index-changed` at most once per `INDEX_CHANGED_GAP`. A change that
+/// lands inside the gap is announced by a later poll, so the last one is
+/// never dropped.
+const INDEX_CHANGED_GAP: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub struct IndexChangeNotifier {
+    seen: u64,
+    last_emit: Option<Instant>,
+}
+
+impl IndexChangeNotifier {
+    /// True when the index generation has moved since the last announcement
+    /// and the gap since that announcement has passed.
+    pub fn due(&mut self, generation: u64, now: Instant) -> bool {
+        if generation == self.seen {
+            return false;
+        }
+        if self
+            .last_emit
+            .is_some_and(|t| now.duration_since(t) < INDEX_CHANGED_GAP)
+        {
+            return false;
+        }
+        self.seen = generation;
+        self.last_emit = Some(now);
+        true
+    }
 }
 
 fn pump_once(app: &AppHandle, ch: &PumpChannels) {
@@ -307,5 +343,31 @@ fn pump_index(app: &AppHandle, state: &AppState) {
     idx.status.exists = IndexStatus::db_path().exists();
     if idx.status != before {
         let _ = app.emit("index-status", idx.status.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_changes_are_throttled_and_the_last_one_is_announced() {
+        let t0 = Instant::now();
+        let mut n = IndexChangeNotifier::default();
+        assert!(!n.due(0, t0), "no write yet, nothing to announce");
+        assert!(n.due(1, t0), "the first change is announced at once");
+        assert!(!n.due(2, t0 + Duration::from_millis(300)), "inside the gap");
+        assert!(
+            !n.due(3, t0 + Duration::from_millis(600)),
+            "still inside the gap"
+        );
+        assert!(
+            n.due(3, t0 + INDEX_CHANGED_GAP),
+            "trailing change announced after the gap"
+        );
+        assert!(
+            !n.due(3, t0 + INDEX_CHANGED_GAP * 3),
+            "no new write, no new event"
+        );
     }
 }

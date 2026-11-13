@@ -1,5 +1,24 @@
 use rusqlite::{Connection, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Bumped after every index write, so the UI can tell the index changed.
+static INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How many index writes have finished in this process.
+pub fn index_generation() -> u64 {
+    INDEX_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Marks one index write. Declared first in a write function so it drops
+/// last, after the transaction or statements inside it have committed.
+struct IndexWriteMark;
+
+impl Drop for IndexWriteMark {
+    fn drop(&mut self) {
+        INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Open a connection with foreign keys enabled. SQLite keeps them off unless
 /// each connection sets the pragma, so `ON DELETE CASCADE` is otherwise a no-op.
@@ -371,7 +390,7 @@ impl DbManager {
 
     /// Candidate rows pulled from the index before in-process ranking.
     /// Larger than `MAX_VISIBLE_RESULTS` so `filter_and_rank` can pick the best.
-    const INDEX_CANDIDATE_LIMIT: i64 = 2000;
+    pub const INDEX_CANDIDATE_LIMIT: i64 = 2000;
 
     /// Path of every indexed file. Unlike `query_disk_index` this is not capped,
     /// so the duplicate finder sees the whole index.
@@ -588,6 +607,7 @@ impl DbManager {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -740,6 +760,7 @@ impl DbManager {
         db_path: &Path,
         dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if !db_path.exists() {
             return Ok(());
         }
@@ -836,6 +857,7 @@ impl DbManager {
         cancel: &std::sync::atomic::AtomicBool,
         progress_tx: &std::sync::mpsc::Sender<usize>,
     ) -> Result<SyncStats, Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -928,6 +950,7 @@ impl DbManager {
         db_path: &Path,
         path: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if !db_path.exists() || ignored_index_path(path) {
             return Ok(());
         }
@@ -1186,6 +1209,7 @@ impl DbManager {
         db_path: &Path,
         target_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         let conn = open_db(db_path)?;
         Self::delete_from_index_conn(&conn, target_path)?;
         Ok(())

@@ -1,7 +1,14 @@
-import { useEffect, useState } from 'react'
-import { Download, FileText, Folder, Home, Monitor, PieChart, Star, X } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Download, FileText, Folder, Home, Monitor, PieChart, Search, Star, X } from 'lucide-react'
 
-import { api, type DriveUsage } from '@/lib/api'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
+import { api, type DriveUsage, type SmartCount } from '@/lib/api'
 import { basename, formatSize, sepOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
@@ -25,6 +32,7 @@ function Item({
   title,
   active,
   mono,
+  badge,
   onClick,
   onRemove,
 }: {
@@ -33,6 +41,7 @@ function Item({
   title?: string
   active?: boolean
   mono?: boolean
+  badge?: string
   onClick: () => void
   onRemove?: () => void
 }) {
@@ -51,6 +60,7 @@ function Item({
     >
       {icon && <span className="shrink-0 text-muted-foreground">{icon}</span>}
       <span className="truncate">{label}</span>
+      {badge && <span className="ml-auto font-mono text-[11px] text-muted-foreground">{badge}</span>}
       {onRemove && (
         <button
           aria-label={`Remove ${label}`}
@@ -77,8 +87,28 @@ export function Sidebar() {
   const runSearch = useExplorer((s) => s.runSearch)
   const removeFavorite = useExplorer((s) => s.removeFavorite)
   const removeSavedSearch = useExplorer((s) => s.removeSavedSearch)
+  const setSmartPinned = useExplorer((s) => s.setSmartPinned)
+  const openSmartFolder = useExplorer((s) => s.openSmartFolder)
+  const activeSmart = useExplorer((s) => s.activeTab().smart)
+  const smartTick = useExplorer((s) => s.smartTick)
   const set = useExplorer((s) => s.set)
   const [drives, setDrives] = useState<DriveUsage[]>([])
+  const [counts, setCounts] = useState<Record<string, SmartCount | null>>({})
+  const pinned = useMemo(() => saved.filter((s) => s.pinned), [saved])
+  const pinnedQueries = useMemo(() => pinned.map((s) => s.query), [pinned])
+
+  // Match counts come from the index, so they refresh with the open folders.
+  useEffect(() => {
+    let live = true
+    void Promise.all(
+      pinnedQueries.map((q) => api.countSmartFolder(q).catch(() => null).then((c) => [q, c] as const)),
+    ).then((entries) => {
+      if (live) setCounts(Object.fromEntries(entries))
+    })
+    return () => {
+      live = false
+    }
+  }, [pinnedQueries, smartTick])
 
   useEffect(() => {
     const load = () => api.driveUsage().then(setDrives).catch(() => {})
@@ -123,6 +153,42 @@ export function Sidebar() {
             onRemove={() => removeFavorite(f)}
           />
         ))}
+      </Section>
+
+      <Section title="Smart folders">
+        {pinned.length === 0 && (
+          <p className="px-2.5 text-[11.5px] leading-snug text-dim">Pin a saved search to keep it here.</p>
+        )}
+        {pinned.map((s) => {
+          const c = counts[s.query]
+          return (
+            <ContextMenu key={s.name}>
+              <ContextMenuTrigger render={<div />}>
+                <Item
+                  icon={<Search className="size-4" strokeWidth={1.5} />}
+                  label={s.name}
+                  title={s.query}
+                  active={activeSmart?.name === s.name && activeSmart.query === s.query}
+                  badge={c ? `${c.count}${c.capped ? '+' : ''}` : undefined}
+                  onClick={() => void openSmartFolder(s)}
+                />
+              </ContextMenuTrigger>
+              <ContextMenuContent className="w-44">
+                <ContextMenuItem className="text-[12.5px]" onClick={() => set({ prompt: { kind: 'renameSmart', name: s.name, initial: s.name } })}>
+                  Rename…
+                </ContextMenuItem>
+                <ContextMenuItem className="text-[12.5px]" onClick={() => set({ prompt: { kind: 'editSmartQuery', name: s.name, initial: s.query } })}>
+                  Edit Query…
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem className="text-[12.5px]" onClick={() => setSmartPinned(s.name, false)}>Unpin</ContextMenuItem>
+                <ContextMenuItem className="text-[12.5px] text-destructive" onClick={() => removeSavedSearch(s.name)}>
+                  Delete
+                </ContextMenuItem>
+              </ContextMenuContent>
+            </ContextMenu>
+          )
+        })}
       </Section>
 
       <Section title="Saved searches">

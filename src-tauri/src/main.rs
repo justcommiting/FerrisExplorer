@@ -91,6 +91,7 @@ fn main() {
             api::start_search,
             api::cancel_search,
             api::quick_search,
+            api::count_smart_folder,
             api::index_status,
             api::rebuild_index,
             api::space_hoggers,

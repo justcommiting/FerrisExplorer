@@ -36,6 +36,14 @@ export interface DriveUsage {
 export interface SavedSearch {
   name: string
   query: string
+  /** Pinned searches are listed in the sidebar as smart folders. */
+  pinned: boolean
+}
+
+export interface SmartCount {
+  count: number
+  /** True when the index hit its row limit, so `count` is a lower bound. */
+  capped: boolean
 }
 
 export interface Settings {
@@ -360,6 +368,7 @@ export const api = {
   loadSettings: () => invoke<Settings>('load_settings'),
   saveFavorites: (favorites: string[]) => invoke<void>('save_favorites', { favorites }),
   saveSearches: (searches: SavedSearch[]) => invoke<void>('save_searches', { searches }),
+  countSmartFolder: (query: string) => invoke<SmartCount | null>('count_smart_folder', { query }),
   pushHistory: (query: string) => invoke<string[]>('push_history', { query }),
 }
 
@@ -372,6 +381,8 @@ export const events = {
     listen<DirSizeEvent>('dir-size', (e) => cb(e.payload)),
   onDirChanged: (cb: (dir: string) => void): Promise<UnlistenFn> =>
     listen<string>('dir-changed', (e) => cb(e.payload)),
+  /** The index was written to. Throttled on the Rust side. */
+  onIndexChanged: (cb: () => void): Promise<UnlistenFn> => listen('index-changed', () => cb()),
   onIndexStatus: (cb: (s: IndexState) => void): Promise<UnlistenFn> =>
     listen<IndexState>('index-status', (e) => cb(e.payload)),
   onDuplicatesProgress: (cb: (e: DupProgress) => void): Promise<UnlistenFn> =>
