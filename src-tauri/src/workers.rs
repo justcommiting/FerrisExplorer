@@ -52,36 +52,115 @@ fn directory_size(path: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// How urgently a directory should be sized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizePriority {
+    /// A row the user can see, or the folder being shown. Always served first.
+    Visible,
+    /// Speculative work, such as sizing every folder when sorting by size.
+    Background,
+}
+
+/// Directories waiting to be sized: visible rows ahead of background ones.
+///
+/// A path is queued at most once. Asking for a path that is already waiting
+/// as background work moves it to the visible queue.
+#[derive(Default, Debug)]
+pub struct SizeQueue {
+    visible: std::collections::VecDeque<PathBuf>,
+    background: std::collections::VecDeque<PathBuf>,
+    queued: std::collections::HashMap<PathBuf, SizePriority>,
+}
+
+impl SizeQueue {
+    /// Queues `path`. Returns false when it was already waiting at this
+    /// priority or higher.
+    pub fn push(&mut self, path: PathBuf, priority: SizePriority) -> bool {
+        match self.queued.get(&path).copied() {
+            Some(SizePriority::Visible) => return false,
+            Some(SizePriority::Background) if priority == SizePriority::Background => return false,
+            Some(SizePriority::Background) => {
+                // Promote: take it out of the background line first.
+                self.background.retain(|p| p != &path);
+            }
+            None => {}
+        }
+        match priority {
+            SizePriority::Visible => self.visible.push_back(path.clone()),
+            SizePriority::Background => self.background.push_back(path.clone()),
+        }
+        self.queued.insert(path, priority);
+        true
+    }
+
+    /// The next directory to size: visible ones first, then background, in
+    /// the order they were asked for.
+    pub fn pop(&mut self) -> Option<PathBuf> {
+        let path = self
+            .visible
+            .pop_front()
+            .or_else(|| self.background.pop_front())?;
+        self.queued.remove(&path);
+        Some(path)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+}
+
+/// Shared between the pool's handle and its threads.
+struct SizeQueueState {
+    queue: Mutex<(SizeQueue, bool)>,
+    ready: std::sync::Condvar,
+}
+
 /// A fixed pool of threads that compute directory sizes off the UI thread.
 ///
 /// Requests used to get a dedicated `std::thread` each, so opening a folder
 /// containing a thousand subdirectories spawned a thousand threads at once.
 /// Requests are now queued and served by [`DIR_SIZE_WORKERS`] long-lived
-/// threads.
+/// threads, visible rows first (see [`SizeQueue`]).
 pub struct DirSizeWorker {
-    jobs: mpsc::Sender<PathBuf>,
+    shared: Arc<SizeQueueState>,
     pub rx: mpsc::Receiver<(PathBuf, Result<u64, String>)>,
 }
 
 impl DirSizeWorker {
     pub fn new() -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
         let (result_tx, result_rx) = mpsc::channel();
-        let job_rx = Arc::new(Mutex::new(job_rx));
+        let shared = Arc::new(SizeQueueState {
+            queue: Mutex::new((SizeQueue::default(), false)),
+            ready: std::sync::Condvar::new(),
+        });
 
         for _ in 0..DIR_SIZE_WORKERS {
-            let jobs = Arc::clone(&job_rx);
+            let shared = Arc::clone(&shared);
             let results = result_tx.clone();
             std::thread::spawn(move || loop {
-                // Scoped so the queue lock is released before the (slow) walk.
-                let job = {
-                    let Ok(queue) = jobs.lock() else {
+                let path = {
+                    let Ok(mut guard) = shared.queue.lock() else {
                         return; // another worker panicked mid-walk
                     };
-                    queue.recv()
-                };
-                let Ok(path) = job else {
-                    return; // queue closed: the app is shutting down
+                    loop {
+                        let (queue, closed) = &mut *guard;
+                        if let Some(path) = queue.pop() {
+                            break path;
+                        }
+                        if *closed {
+                            return; // the app is shutting down
+                        }
+                        guard = match shared.ready.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
                 };
                 let outcome = directory_size(&path);
                 if results.send((path, outcome)).is_err() {
@@ -91,14 +170,37 @@ impl DirSizeWorker {
         }
 
         Self {
-            jobs: job_tx,
+            shared,
             rx: result_rx,
         }
     }
 
-    /// Queue a directory for sizing. Returns without blocking.
-    pub fn spawn(&self, path: PathBuf) {
-        let _ = self.jobs.send(path);
+    /// Queue a directory the user can see (or is about to). Returns without blocking.
+    pub fn spawn_visible(&self, path: PathBuf) {
+        self.enqueue(path, SizePriority::Visible);
+    }
+
+    /// Queue a directory whose size is only needed eventually, such as every
+    /// folder in a listing when sorting by size.
+    pub fn spawn_background(&self, path: PathBuf) {
+        self.enqueue(path, SizePriority::Background);
+    }
+
+    fn enqueue(&self, path: PathBuf, priority: SizePriority) {
+        if let Ok(mut guard) = self.shared.queue.lock() {
+            if guard.0.push(path, priority) {
+                self.shared.ready.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for DirSizeWorker {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.queue.lock() {
+            guard.1 = true;
+        }
+        self.shared.ready.notify_all();
     }
 }
 
@@ -517,13 +619,77 @@ mod tests {
 
         let worker = DirSizeWorker::new();
         for (dir, _) in &expected {
-            worker.spawn(dir.clone());
+            worker.spawn_visible(dir.clone());
         }
 
         let results = collect(&worker, expected.len());
         for (dir, size) in expected {
             assert_eq!(results.get(&dir), Some(&Ok(size)), "for {}", dir.display());
         }
+    }
+
+    #[test]
+    fn size_queue_serves_visible_rows_before_background_ones() {
+        let mut q = SizeQueue::default();
+        for i in 0..1_000 {
+            q.push(PathBuf::from(format!("bg{i}")), SizePriority::Background);
+        }
+        q.push(PathBuf::from("row"), SizePriority::Visible);
+        assert_eq!(
+            q.pop(),
+            Some(PathBuf::from("row")),
+            "visible jumps the background line"
+        );
+        assert_eq!(
+            q.pop(),
+            Some(PathBuf::from("bg0")),
+            "background is then served in order"
+        );
+    }
+
+    #[test]
+    fn size_queue_queues_each_path_once() {
+        let mut q = SizeQueue::default();
+        assert!(q.push(PathBuf::from("a"), SizePriority::Visible));
+        assert!(!q.push(PathBuf::from("a"), SizePriority::Visible));
+        assert!(
+            !q.push(PathBuf::from("a"), SizePriority::Background),
+            "already waiting"
+        );
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn size_queue_promotes_background_work_when_a_row_becomes_visible() {
+        let mut q = SizeQueue::default();
+        q.push(PathBuf::from("x"), SizePriority::Background);
+        q.push(PathBuf::from("y"), SizePriority::Background);
+        assert!(q.push(PathBuf::from("y"), SizePriority::Visible));
+        assert_eq!(q.pop(), Some(PathBuf::from("y")));
+        assert_eq!(q.pop(), Some(PathBuf::from("x")));
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn size_queue_forgets_a_path_once_served_so_it_can_be_asked_again() {
+        let mut q = SizeQueue::default();
+        q.push(PathBuf::from("a"), SizePriority::Visible);
+        assert_eq!(q.pop(), Some(PathBuf::from("a")));
+        assert!(q.push(PathBuf::from("a"), SizePriority::Background));
+    }
+
+    #[test]
+    fn a_100k_background_queue_does_not_delay_a_visible_request() {
+        // The 100k-entry case from the performance notes: every subfolder queued
+        // as background work, then the one row on screen asked for.
+        let mut q = SizeQueue::default();
+        for i in 0..100_000 {
+            q.push(PathBuf::from(format!("sub{i}")), SizePriority::Background);
+        }
+        q.push(PathBuf::from("on_screen"), SizePriority::Visible);
+        assert_eq!(q.pop(), Some(PathBuf::from("on_screen")));
+        assert_eq!(q.len(), 100_000);
     }
 
     #[test]
@@ -534,8 +700,8 @@ mod tests {
         let missing = tmp.path().join("missing");
 
         let worker = DirSizeWorker::new();
-        worker.spawn(missing.clone());
-        worker.spawn(good.clone());
+        worker.spawn_visible(missing.clone());
+        worker.spawn_visible(good.clone());
 
         let results = collect(&worker, 2);
         assert!(results[&missing].is_err());

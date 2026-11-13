@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Folder, Loader2 } from 'lucide-react'
 
 import { FileIcon } from '@/components/FileIcon'
+import { PluginRequestDialog, PluginsOverlay } from '@/components/PluginsOverlay'
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -24,7 +25,7 @@ import {
 } from '@/components/ui/command'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { commands, runCommand } from '@/commands'
+import { commands, pluginCommands } from '@/commands'
 import { api, errorText, type DeleteSummary, type JumpHit, type VNode } from '@/lib/api'
 import {
   DEFAULT_OPTIONS,
@@ -46,7 +47,9 @@ import { useExplorer } from '@/store/explorer'
 export function CommandPalette() {
   const open = useExplorer((s) => s.paletteOpen)
   const set = useExplorer((s) => s.set)
-  const groups = [...new Set(commands.map((c) => c.group))]
+  const pluginReport = useExplorer((s) => s.pluginReport)
+  const all = useMemo(() => [...commands, ...pluginCommands(pluginReport)], [pluginReport])
+  const groups = [...new Set(all.map((c) => c.group))]
 
   // The jump list and the shortcut help open from the palette's commands, so they mount here.
   return (
@@ -59,7 +62,7 @@ export function CommandPalette() {
         {open &&
           groups.map((g) => (
             <CommandGroup key={g} heading={g}>
-              {commands
+              {all
                 .filter((c) => c.group === g && (!c.enabled || c.enabled()))
                 .map((c) => (
                   <CommandItem
@@ -68,7 +71,7 @@ export function CommandPalette() {
                     onSelect={() => {
                       set({ paletteOpen: false })
                       // Let the dialog close (and release focus) before running.
-                      setTimeout(() => runCommand(c.id), 0)
+                      setTimeout(() => void c.run(), 0)
                     }}
                     className="text-[13px]"
                   >
@@ -95,6 +98,8 @@ export function CommandPalette() {
     </CommandDialog>
     <JumpToFolder />
     <ShortcutsHelp />
+    <PluginsOverlay />
+    <PluginRequestDialog />
     </>
   )
 }

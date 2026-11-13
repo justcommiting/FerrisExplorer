@@ -1,10 +1,10 @@
 // Command catalog shared by the command palette, context menu and shortcuts.
 import { toast } from 'sonner'
 
-import { api } from '@/lib/api'
+import { api, errorText, type PluginPlan, type PluginReport, type PluginWhen, type VNode } from '@/lib/api'
 import { isArchiveName } from '@/lib/archive'
 import { basename, parentOf, relativeTo } from '@/lib/format'
-import { useExplorer } from '@/store/explorer'
+import { type PluginRequest, useExplorer } from '@/store/explorer'
 
 export const isMac = navigator.userAgent.includes('Mac')
 const mod = isMac ? '⌘' : 'Ctrl+'
@@ -14,7 +14,7 @@ export interface Command {
   label: string
   keywords?: string
   shortcut?: string
-  group: 'Navigate' | 'File' | 'Clipboard' | 'View' | 'Search' | 'Index' | 'Git'
+  group: 'Navigate' | 'File' | 'Clipboard' | 'View' | 'Search' | 'Index' | 'Git' | 'Plugins'
   /** Hidden from the palette when false. */
   enabled?: () => boolean
   /** For switches: the palette shows whether this is on. */
@@ -40,6 +40,94 @@ const SMART_PRESETS = [
   { name: 'Recent files', query: 'modified:<7d' },
   { name: 'Modified today', query: 'modified:today' },
 ]
+
+/** Does a plugin's `when` rule fit the selection? Mirrors `When::matches` in plugins.rs. */
+function whenMatches(w: PluginWhen, items: { name: string; is_dir: boolean }[]): boolean {
+  if (items.length < w.min || (w.max !== null && items.length > w.max)) return false
+  if (w.kind === 'files' && items.some((i) => i.is_dir)) return false
+  if (w.kind === 'dirs' && items.some((i) => !i.is_dir)) return false
+  if (w.extensions.length === 0) return true
+  return items.every((i) => {
+    const dot = i.name.lastIndexOf('.')
+    const ext = dot > 0 ? i.name.slice(dot + 1).toLowerCase() : ''
+    return !i.is_dir && w.extensions.includes(ext)
+  })
+}
+
+/** The selection as `whenMatches` sees it. Paths not in the listing count as files. */
+function selectionEntries(): { name: string; is_dir: boolean }[] {
+  const t = tab()
+  const pool: VNode[] = t.activeQuery !== null ? t.results : t.items
+  return t.selected.map((p) => {
+    const node = pool.find((n) => n.path === p)
+    return { name: basename(p), is_dir: node?.is_dir ?? false }
+  })
+}
+
+/** Runs a planned plugin action through the Run Command panel, which streams its output. */
+export function startPluginRun(req: PluginRequest) {
+  const st = s()
+  st.openShell({ tabId: req.tabId, dir: req.dir, paths: req.paths })
+  void st.runShell(req.plan.template, false)
+}
+
+/** Plans an action on the selection. Confirmed actions show their command lines first. */
+export async function runPluginAction(file: string, actionId: string, title: string) {
+  const t = tab()
+  if (t.archive) {
+    toast.error("Commands can't run inside an archive, which is read-only")
+    return
+  }
+  if (t.selected.length === 0) {
+    toast('Select one or more files first')
+    return
+  }
+  const paths = [...t.selected]
+  let plan: PluginPlan
+  try {
+    plan = await api.planPluginAction(file, actionId, paths, t.dir)
+  } catch (e) {
+    toast.error(errorText(e))
+    return
+  }
+  if (plan.confirm) {
+    s().set({ pluginRequest: { title, plan, tabId: t.id, dir: t.dir, paths } })
+    return
+  }
+  startPluginRun({ title, plan, tabId: t.id, dir: t.dir, paths })
+}
+
+/** Re-reads the plugin folder. Invalid files are reported with a toast, never thrown. */
+export async function reloadPlugins(quiet = false) {
+  try {
+    const report: PluginReport = await api.loadPlugins()
+    s().set({ pluginReport: report })
+    if (report.errors.length > 0) {
+      toast.error(`${report.errors.length} plugin file(s) could not load. Open Plugins to see why.`)
+    } else if (!quiet) {
+      toast(`Loaded ${report.plugins.length} plugin file(s)`)
+    }
+  } catch (e) {
+    toast.error(errorText(e))
+  }
+}
+
+/** Palette entries for the enabled plugins' actions, shown only when their `when` fits the selection. */
+export function pluginCommands(report: PluginReport | null): Command[] {
+  if (!report) return []
+  return report.plugins
+    .filter((p) => p.enabled)
+    .flatMap((p) =>
+      p.actions.map((a): Command => ({
+        id: `plugin:${p.file}:${a.id}`,
+        label: `${p.name}: ${a.label}`,
+        keywords: `plugin ${p.name}`,
+        group: 'Plugins',
+        enabled: () => hasSelection() && whenMatches(a.when, selectionEntries()),
+        run: () => runPluginAction(p.file, a.id, a.label),
+      })),
+    )
+}
 
 async function copyText(text: string, what: string) {
   if (!text) return
@@ -185,6 +273,10 @@ export const commands: Command[] = [
   { id: 'git-unstage', label: 'Unstage', keywords: 'git reset index unstaging', group: 'Git', enabled: () => hasSelection() && inRepo(), run: () => void s().gitUnstage(tab().selected) },
   { id: 'git-discard', label: 'Discard Changes…', keywords: 'git revert restore undo working tree reset', group: 'Git', enabled: () => hasSelection() && inRepo(), run: () => s().set({ confirmDiscard: [...tab().selected] }) },
   { id: 'git-commit', label: 'Commit…', keywords: 'git commit staged message record', group: 'Git', enabled: inRepo, run: () => s().set({ commitOpen: true }) },
+
+  // Plugins
+  { id: 'plugins-open', label: 'Plugins…', keywords: 'plugin manifest extension enable trust window', group: 'Plugins', run: () => s().set({ pluginsOpen: true }) },
+  { id: 'plugins-reload', label: 'Reload Plugins', keywords: 'plugin manifest refresh reload scan', group: 'Plugins', run: () => void reloadPlugins() },
 ]
 
 export const commandById = Object.fromEntries(commands.map((c) => [c.id, c]))

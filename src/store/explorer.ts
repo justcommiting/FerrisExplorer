@@ -16,7 +16,10 @@ import {
   type DupScan,
   type GitStatus,
   type IndexState,
+  type ListingChunk,
   type OpProgress,
+  type PluginPlan,
+  type PluginReport,
   type RenameOutcome,
   type SavedSearch,
   type SearchEvent,
@@ -35,6 +38,7 @@ import {
 import { isArchiveName } from '@/lib/archive'
 import { allowedSelection, fullySelectedSets } from '@/lib/duplicates'
 import { basename, parentOf } from '@/lib/format'
+import { activeListings, nextListingRequest, sizeRequests, type ActiveListing } from '@/lib/listing'
 import { isRedoable, PartialChangeError, reverseChange, replayChange, type UndoEntry } from '@/lib/undo'
 
 export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
@@ -57,6 +61,8 @@ export interface Tab {
   dir: string
   items: VNode[]
   loading: boolean
+  /** Entries received so far while the folder is still streaming in; null once it is complete. */
+  listing: number | null
   listingError: string | null
   history: string[]
   historyIndex: number
@@ -115,6 +121,15 @@ export type Pane = 'primary' | 'split'
 export type FocusTarget = 'location' | 'search' | 'list' | 'filter'
 
 /** Run Command on Selection: what the input was opened for. */
+/** A plugin action that asks first. The dialog shows `plan.lines`, then runs them through the shell. */
+export interface PluginRequest {
+  title: string
+  plan: PluginPlan
+  tabId: number
+  dir: string
+  paths: string[]
+}
+
 export interface ShellTarget {
   tabId: number
   dir: string
@@ -176,6 +191,11 @@ interface State {
   vimMode: boolean
   jumpOpen: boolean
   shortcutsOpen: boolean
+  pluginsOpen: boolean
+  /** The last load of the plugin folder. Null until the first load. */
+  pluginReport: PluginReport | null
+  /** A confirmed plugin action, waiting for the user to read its command lines. */
+  pluginRequest: PluginRequest | null
   spaceFinderOpen: boolean
   /** Which view the space finder opens on. */
   spaceFinderView: 'map' | 'changes'
@@ -308,7 +328,11 @@ interface Actions {
   openSmartFolder(search: SavedSearch): Promise<void>
   onIndexChanged(): void
 
-  calculateDirSizes(paths: string[], fresh?: boolean): void
+  calculateDirSizes(paths: string[], fresh?: boolean, background?: boolean): void
+  /** A streamed batch for `tab`. Batches for a superseded request are ignored. */
+  onListingChunk(tab: number, chunk: ListingChunk): void
+  /** Stops waiting for the folder and goes back to where the tab was. */
+  abandonListing(tab: number): void
   openWindow(dir?: string): void
   moveTabToWindow(id?: number): void
   /** Move a tab to insertion point `to` (0..n) among the visible tabs. */
@@ -467,6 +491,7 @@ function makeTab(dir: string): Tab {
     dir,
     items: [],
     loading: true,
+    listing: null,
     listingError: null,
     history: [dir],
     historyIndex: 0,
@@ -727,6 +752,9 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   vimMode: false,
   jumpOpen: false,
   shortcutsOpen: false,
+  pluginsOpen: false,
+  pluginReport: null,
+  pluginRequest: null,
   spaceFinderOpen: false,
   spaceFinderView: 'map',
   duplicateFinderOpen: false,
@@ -947,6 +975,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         history,
         historyIndex,
         loading: true,
+        listing: null,
         listingError: null,
         query: '',
         activeQuery: null,
@@ -1003,45 +1032,78 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     }
   },
 
-  async refresh(tabId) {
+  refresh(tabId) {
     const id = tabId ?? get().focusedTabId()
     const tab = get().tabs.find((t) => t.id === id)
-    if (!tab) return
+    if (!tab) return Promise.resolve()
     if (tab.smart) return runSmart(id, true)
     const dir = tab.dir
-    get().updateTab(id, { loading: true })
-    const context = api.archiveContext(dir).catch(() => null)
-    try {
-      const items = await api.listDir(dir)
-      const archive = await context
-      get().updateTab(id, (t) => {
-        if (t.dir !== dir) return {}
-        const alive = new Set(items.map((n) => n.path))
-        return {
-          items,
-          loading: false,
-          listingError: null,
-          archive,
-          selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
-        }
-      })
-      if (!archive) void get().refreshIgnored(id, items)
-      if (archive) return
-      // Fill in folder sizes without being asked. This folder's own total is
-      // only shown when the index can answer it: walking all of it (say, the
-      // home folder) on every visit would be far too slow.
-      const known = get().dirSizes
-      const self = get().index.exists ? [dir] : []
-      const wanted = [...self, ...items.filter((n) => n.is_dir).map((n) => n.path)].filter(
-        (p) => typeof known[p] !== 'number' && known[p] !== 'pending',
-      )
-      get().calculateDirSizes(wanted)
-    } catch (e) {
-      const archive = await context
-      get().updateTab(id, (t) =>
-        t.dir === dir ? { items: [], loading: false, listingError: errorText(e), archive } : {},
-      )
+    const request = nextListingRequest()
+    // A new listing supersedes the tab's previous one: that one is cancelled
+    // on the Rust side and its waiters are released now, not left hanging.
+    const previous = activeListings.get(id)
+    if (previous) {
+      void api.cancelListing(id, previous.request).catch(() => {})
+      previous.finish()
     }
+    const done = new Promise<void>((finish) => {
+      activeListings.set(id, { request, dir, batches: 0, finish, archive: api.archiveContext(dir).catch(() => null) })
+    })
+    get().updateTab(id, { loading: true, listing: null })
+    api
+      .listDirStream(id, request, dir, (chunk) => get().onListingChunk(id, chunk))
+      .catch((e) => get().onListingChunk(id, { tab: id, request, entries: [], done: true, error: errorText(e) }))
+    return done
+  },
+
+  onListingChunk(tabId, chunk) {
+    const active = activeListings.get(tabId)
+    if (!active || active.request !== chunk.request) return
+    const { dir } = active
+    const first = active.batches === 0
+    active.batches += 1
+    if (chunk.error !== null) {
+      activeListings.delete(tabId)
+      const error = chunk.error
+      void active.archive.then((archive) =>
+        get().updateTab(tabId, (t) =>
+          t.dir === dir ? { items: [], loading: false, listing: null, listingError: error, archive } : {},
+        ),
+      )
+      active.finish()
+      return
+    }
+    // Rows keep arriving in folder order while streaming; sorting waits for the end.
+    // The first batch replaces the rows the tab was showing.
+    get().updateTab(tabId, (t) => {
+      if (t.dir !== dir) return {}
+      const items = first ? chunk.entries : t.items.concat(chunk.entries)
+      return chunk.done ? { items } : { items, listing: items.length }
+    })
+    if (chunk.done) void finishListing(tabId, active)
+  },
+
+  abandonListing(tabId) {
+    const active = activeListings.get(tabId)
+    if (active) {
+      activeListings.delete(tabId)
+      void api.cancelListing(tabId, active.request).catch(() => {})
+      active.finish()
+    }
+    const t = get().tabs.find((x) => x.id === tabId)
+    if (!t) return
+    if (t.historyIndex > 0) {
+      const historyIndex = t.historyIndex - 1
+      get().updateTab(tabId, { historyIndex })
+      void get().navigate(t.history[historyIndex], { tabId, record: false })
+      return
+    }
+    const parent = parentOf(t.dir)
+    if (parent) {
+      void get().navigate(parent, { tabId })
+      return
+    }
+    get().updateTab(tabId, { loading: false, listing: null, listingError: 'Stopped waiting for this folder.' })
   },
 
   async openNode(node) {
@@ -1157,6 +1219,12 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     const t = get().activeTab()
     const dir: SortDir = t.sort.col === col && t.sort.dir === 'asc' ? 'desc' : 'asc'
     get().updateTab(t.id, { sort: { col, dir } })
+    // Sorting by size needs every folder's size; the other sorts do not.
+    if (col === 'size' && !t.archive && !t.smart) {
+      const { dirSizes } = get()
+      const wanted = t.items.filter((n) => n.is_dir && typeof dirSizes[n.path] !== 'number' && dirSizes[n.path] !== 'pending').map((n) => n.path)
+      get().calculateDirSizes(wanted, false, true)
+    }
   },
 
   requestFocus(target) {
@@ -1556,7 +1624,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     void api.saveSearches(next)
   },
 
-  calculateDirSizes(paths, fresh = false) {
+  calculateDirSizes(paths, fresh = false, background = false) {
     if (!paths.length) return
     set((s) => {
       let dirSizes = { ...s.dirSizes }
@@ -1565,7 +1633,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       return { dirSizes }
     })
     api
-      .folderSizes(paths, fresh)
+      .folderSizes(paths, fresh, background)
       .then((known) => {
         if (!known.length) return
         set((s) => {
@@ -2238,6 +2306,42 @@ async function runGitAction(
   await get().refresh(t.id)
 }
 
+/**
+ * Completes a streamed listing: the archive check, the selection, git's
+ * ignored marks and folder sizes. Runs once the last batch has arrived.
+ */
+async function finishListing(tabId: number, active: ActiveListing) {
+  const { dir } = active
+  const archive = await active.archive
+  // Superseded while the archive check ran: the newer listing takes over.
+  if (activeListings.get(tabId) !== active) return
+  activeListings.delete(tabId)
+  const store = useExplorer.getState()
+  store.updateTab(tabId, (t) => {
+    if (t.dir !== dir) return {}
+    const alive = new Set(t.items.map((n) => n.path))
+    return {
+      loading: false,
+      listing: null,
+      listingError: null,
+      archive,
+      selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
+    }
+  })
+  active.finish()
+  if (archive) return
+  const tab = useExplorer.getState().tabs.find((t) => t.id === tabId)
+  if (!tab || tab.dir !== dir) return
+  void store.refreshIgnored(tabId, tab.items)
+  // Fill in folder sizes without being asked. This folder's own total is only
+  // shown when the index can answer it: walking all of it (say, the home
+  // folder) on every visit would be far too slow. Subfolder sizes are needed
+  // only to sort by size, and then they queue behind visible rows.
+  const req = sizeRequests(dir, tab.items, tab.sort.col === 'size', store.dirSizes, store.index.exists)
+  if (req.visible.length) store.calculateDirSizes(req.visible)
+  if (req.background.length) store.calculateDirSizes(req.background, false, true)
+}
+
 /** Keep sizes for folders some open tab is showing; drop the rest. */
 function pruneSizes(sizes: Record<string, DirSize>, tabs: Tab[]): Record<string, DirSize> {
   const live = new Set<string>()
@@ -2268,6 +2372,8 @@ export function displayItems(
   const hideGit = (n: VNode) => !(hideIgnored && isIgnored(n))
   if (tab.activeQuery !== null) return tab.results.filter(hideGit)
   const visible = (showHidden ? tab.items : tab.items.filter((n) => !n.hidden)).filter(hideGit)
+  // A folder still streaming in keeps the order it arrived in; it is sorted once complete.
+  if (tab.listing !== null) return visible
   const sizeOf = (n: VNode) => {
     const d = n.is_dir ? dirSizes[n.path] : undefined
     return typeof d === 'number' ? d : n.is_dir ? -1 : n.size

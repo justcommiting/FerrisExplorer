@@ -5,7 +5,7 @@ import type { LanguageFn } from 'highlight.js'
 import { toast } from 'sonner'
 
 import { FileIcon } from '@/components/FileIcon'
-import { api, errorText, type ContentMatches, type GitBlame, type Preview, type VNode } from '@/lib/api'
+import { api, errorText, type ContentMatches, type GitBlame, type Preview, type PluginPreviewResult, type VNode } from '@/lib/api'
 import { basename, formatFullDate, formatSize, kindLabel } from '@/lib/format'
 import { filterValue } from '@/lib/query'
 import { cn } from '@/lib/utils'
@@ -242,22 +242,55 @@ function ActionButton({ primary, onClick, children }: { primary?: boolean; onCli
   )
 }
 
+/** Plugin previews are keyed by request, so the backend can cancel one that is still running. */
+let pluginPreviewSeq = 0
+
+/** A plugin previewer's output, as plain text. React escapes it, so nothing in it runs. */
+function PluginPreviewBox({ box, result }: { box: string; result: PluginPreviewResult }) {
+  return (
+    <div className={cn(box, 'flex flex-col')}>
+      <div className="px-3 pt-2 text-[11px] text-dim">{result.plugin}</div>
+      {result.error && <div className="px-3 pt-1 text-xs text-destructive">{result.error}</div>}
+      <pre className="selectable m-0 p-3 font-mono text-xs leading-[1.6] whitespace-pre-wrap text-[#D8D5CE]">
+        {result.text}
+        {result.truncated && <span className="block text-dim">…</span>}
+      </pre>
+    </div>
+  )
+}
+
 export function PreviewView({ path }: { path: string }) {
   const [state, setState] = useState<{ path: string; preview: Preview | null }>({ path, preview: null })
+  const [plugin, setPlugin] = useState<{ path: string; result: PluginPreviewResult } | null>(null)
 
   useEffect(() => {
     let live = true
+    // An enabled plugin previewer for this file wins; the built-in preview is the fallback.
+    const request = ++pluginPreviewSeq
     api
-      .preview(path)
-      .then((p) => live && setState({ path, preview: p }))
+      .pluginPreview(path, request)
+      .then((r) => {
+        if (!live) return
+        if (r) {
+          setPlugin({ path, result: r })
+          return
+        }
+        return api.preview(path).then((p) => live && setState({ path, preview: p }))
+      })
       .catch(() => live && setState({ path, preview: { kind: 'none' } }))
     return () => {
       live = false
+      // Stops a previewer that is still running once the selection has moved on.
+      void api.cancelPluginPreview(request).catch(() => undefined)
     }
   }, [path])
 
   const p = state.path === path ? state.preview : null
+  const pluginResult = plugin?.path === path ? plugin.result : null
   const box = 'min-h-40 flex-1 overflow-auto rounded-md border bg-field'
+  if (pluginResult) {
+    return <PluginPreviewBox box={box} result={pluginResult} />
+  }
   if (!p) {
     return (
       <div className={cn(box, 'grid place-items-center')}>

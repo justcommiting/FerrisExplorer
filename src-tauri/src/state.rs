@@ -72,10 +72,56 @@ impl IndexWorkers {
     }
 }
 
+/// The folder listing each tab is waiting on, as a request id and its cancel
+/// flag. Starting a listing cancels the tab's previous one, so a folder the
+/// user has navigated away from stops being read.
+#[derive(Default)]
+pub struct ListingRegistry {
+    current: HashMap<TabId, (u64, Arc<AtomicBool>)>,
+}
+
+impl ListingRegistry {
+    /// Registers `request` as the tab's listing and returns its cancel flag.
+    /// Any earlier listing for the tab is cancelled.
+    pub fn begin(&mut self, tab: TabId, request: u64) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Some((_, previous)) = self.current.insert(tab, (request, flag.clone())) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        flag
+    }
+
+    /// Cancels `request` if it is still the tab's current listing. A request
+    /// that has already been superseded or finished is left alone.
+    pub fn cancel(&mut self, tab: TabId, request: u64) -> bool {
+        match self.current.get(&tab) {
+            Some((current, flag)) if *current == request => {
+                flag.store(true, Ordering::Relaxed);
+                self.current.remove(&tab);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forgets `request` once it has completed, if it is still the tab's current listing.
+    pub fn finish(&mut self, tab: TabId, request: u64) {
+        if self
+            .current
+            .get(&tab)
+            .is_some_and(|(current, _)| *current == request)
+        {
+            self.current.remove(&tab);
+        }
+    }
+}
+
 pub struct AppState {
     pub search_tx: Sender<SearchUpdate>,
     pub search_cancels: Mutex<HashMap<TabId, Arc<AtomicBool>>>,
     pub dir_sizes: Mutex<DirSizeWorker>,
+    /// Streamed folder listings in progress, keyed by tab.
+    pub listings: Mutex<ListingRegistry>,
     pub watcher: Mutex<DirWatcher>,
     pub op_tx: Sender<OpProgress>,
     pub op_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -147,6 +193,7 @@ impl AppState {
                 search_tx,
                 search_cancels: Mutex::new(HashMap::new()),
                 dir_sizes: Mutex::new(DirSizeWorker::new()),
+                listings: Mutex::new(ListingRegistry::default()),
                 watcher: Mutex::new(DirWatcher::new()),
                 op_tx,
                 op_cancels: Mutex::new(HashMap::new()),
@@ -402,6 +449,53 @@ fn pump_index(app: &AppHandle, state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_a_listing_cancels_the_tabs_previous_one() {
+        let mut reg = ListingRegistry::default();
+        let first = reg.begin(7, 1);
+        let second = reg.begin(7, 2);
+        assert!(
+            first.load(Ordering::Relaxed),
+            "the superseded listing is cancelled"
+        );
+        assert!(!second.load(Ordering::Relaxed));
+        assert!(
+            reg.cancel(7, 2),
+            "the second request is the one still registered"
+        );
+        assert!(!reg.cancel(7, 1), "the first was superseded");
+    }
+
+    #[test]
+    fn a_stale_cancel_does_not_touch_the_current_listing() {
+        let mut reg = ListingRegistry::default();
+        let _old = reg.begin(7, 1);
+        let current = reg.begin(7, 2);
+        assert!(!reg.cancel(7, 1), "request 1 was already replaced");
+        assert!(!current.load(Ordering::Relaxed));
+        assert!(reg.cancel(7, 2));
+        assert!(current.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn listings_in_other_tabs_are_independent() {
+        let mut reg = ListingRegistry::default();
+        let a = reg.begin(1, 10);
+        let _b = reg.begin(2, 20);
+        assert!(!a.load(Ordering::Relaxed));
+        assert!(reg.cancel(2, 20));
+        assert!(!a.load(Ordering::Relaxed), "tab 1 is unaffected");
+    }
+
+    #[test]
+    fn a_finished_listing_cannot_be_cancelled_later() {
+        let mut reg = ListingRegistry::default();
+        let flag = reg.begin(3, 5);
+        reg.finish(3, 5);
+        assert!(!reg.cancel(3, 5));
+        assert!(!flag.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn index_changes_are_throttled_and_the_last_one_is_announced() {

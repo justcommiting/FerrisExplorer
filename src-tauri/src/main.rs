@@ -15,6 +15,7 @@ mod git;
 mod nl;
 mod ops;
 mod persistence;
+mod plugins;
 mod preview;
 mod recycle;
 mod search;
@@ -84,6 +85,8 @@ fn main() {
             api::places,
             api::drive_usage,
             api::list_dir,
+            api::list_dir_stream,
+            api::cancel_listing,
             api::archive_context,
             api::extract_archive,
             api::resolve_location,
@@ -163,6 +166,11 @@ fn main() {
             api::delete_workspace,
             api::set_restore_on_launch,
             api::resolve_restore_dirs,
+            api::load_plugins,
+            api::set_plugin_enabled,
+            api::plan_plugin_action,
+            api::plugin_preview,
+            api::cancel_plugin_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");

@@ -754,6 +754,139 @@ pub fn execute(
     }));
 }
 
+// ── Capture ───────────────────────────────────────────────────────────────
+
+/// Stderr kept by `capture`. Enough for a short error message.
+const CAPTURE_STDERR: usize = 4 * 1024;
+/// How long `capture` waits after stopping a run before it gives up on the child.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// What `capture` got back. Output is kept up to the caps, and any early stop is reported.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Captured {
+    pub stdout: String,
+    pub stderr: String,
+    /// Stdout was longer than the cap, so the command was stopped.
+    pub overflow: bool,
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    /// Stopped through `ShellRun::cancel` by the caller.
+    pub cancelled: bool,
+}
+
+#[derive(Default)]
+struct Pipe {
+    kept: Vec<u8>,
+    over: bool,
+}
+
+fn drain<R: Read>(mut r: R, cap: usize, sink: Arc<Mutex<Pipe>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut p) = sink.lock() {
+                    let room = cap.saturating_sub(p.kept.len());
+                    if n > room {
+                        p.kept.extend_from_slice(&buf[..room]);
+                        p.over = true;
+                    } else {
+                        p.kept.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Cancelled,
+    Overflow,
+    Timeout,
+}
+
+/// Run one command line in `dir` and return its output, rather than streaming it
+/// as events. Stdout is kept up to `max_stdout` bytes. The run is stopped (its
+/// whole process group is killed) if it outlives `timeout`, writes more than
+/// `max_stdout`, or `run` is cancelled. The caller owns `run`, so it can cancel
+/// from another thread. Blocks until the child has exited, or until the output
+/// has stopped arriving after it exited.
+pub fn capture(
+    run: &ShellRun,
+    line: &str,
+    dir: &Path,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<Captured, String> {
+    let mut child = spawn(line, dir).map_err(|e| format!("Could not start the shell: {e}"))?;
+    run.attach(child.id());
+    let out = Arc::new(Mutex::new(Pipe::default()));
+    let err = Arc::new(Mutex::new(Pipe::default()));
+    let mut readers: Vec<JoinHandle<()>> = Vec::new();
+    if let Some(s) = child.stdout.take() {
+        let sink = out.clone();
+        readers.push(std::thread::spawn(move || drain(s, max_stdout, sink)));
+    }
+    if let Some(s) = child.stderr.take() {
+        let sink = err.clone();
+        readers.push(std::thread::spawn(move || drain(s, CAPTURE_STDERR, sink)));
+    }
+    let started = Instant::now();
+    let mut stop: Option<(Stop, Instant)> = None;
+    let mut code = None;
+    let mut exited_at: Option<Instant> = None;
+    loop {
+        if exited_at.is_none() {
+            if let Some(c) = run.reap(&mut child) {
+                code = c;
+                exited_at = Some(Instant::now());
+            }
+        }
+        if stop.is_none() {
+            let over = out.lock().map(|p| p.over).unwrap_or(false);
+            let reason = if run.is_cancelled() {
+                Some(Stop::Cancelled)
+            } else if over {
+                Some(Stop::Overflow)
+            } else if exited_at.is_none() && started.elapsed() >= timeout {
+                Some(Stop::Timeout)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                run.cancel();
+                stop = Some((reason, Instant::now()));
+            }
+        }
+        if let Some(t) = exited_at {
+            if readers.iter().all(|h| h.is_finished()) || t.elapsed() >= EXIT_GRACE {
+                break;
+            }
+        }
+        // A child that ignores the kill must not hold the caller forever.
+        if stop.is_some_and(|(_, at)| at.elapsed() >= KILL_WAIT) && exited_at.is_none() {
+            break;
+        }
+        std::thread::sleep(REAP_POLL);
+    }
+    let text = |p: &Arc<Mutex<Pipe>>| {
+        p.lock()
+            .map(|p| String::from_utf8_lossy(&p.kept).into_owned())
+            .unwrap_or_default()
+    };
+    let reason = stop.map(|(r, _)| r);
+    Ok(Captured {
+        stdout: text(&out),
+        stderr: text(&err),
+        overflow: out.lock().map(|p| p.over).unwrap_or(false),
+        code,
+        timed_out: reason == Some(Stop::Timeout),
+        cancelled: reason == Some(Stop::Cancelled),
+    })
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────
 
 /// Validate, claim the single run slot, and start the run on a thread. The

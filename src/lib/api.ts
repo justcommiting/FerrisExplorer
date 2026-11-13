@@ -164,6 +164,70 @@ export type Preview =
   /** The first 4 KiB of a binary file. `size` is the whole file's size. */
   | { kind: 'hex'; bytes: number[]; size: number }
 
+/** A user plugin's `when` rule, as the manifest states it. */
+export interface PluginWhen {
+  /** Lowercase, without the dot. Empty means any name. */
+  extensions: string[]
+  kind: 'any' | 'files' | 'dirs'
+  min: number
+  max: number | null
+}
+
+export interface PluginAction {
+  id: string
+  label: string
+  command: string
+  when: PluginWhen
+  confirm: boolean
+  shortcut: string | null
+}
+
+export interface PluginPreviewer {
+  extensions: string[]
+  command: string
+  timeout_ms: number
+  max_output: number
+}
+
+/** One plugin file that loaded. `enabled` holds only while its hash matches the enabled one. */
+export interface PluginView {
+  file: string
+  hash: string
+  enabled: boolean
+  name: string
+  version: string
+  description: string
+  actions: PluginAction[]
+  previewers: PluginPreviewer[]
+}
+
+export interface PluginError {
+  file: string
+  error: string
+}
+
+export interface PluginReport {
+  dir: string
+  plugins: PluginView[]
+  errors: PluginError[]
+}
+
+/** The command lines an action would run, from shell.rs planning. */
+export interface PluginPlan {
+  template: string
+  lines: string[]
+  confirm: boolean
+}
+
+/** Plain text from a plugin previewer. Shown as text, never as HTML. */
+export interface PluginPreviewResult {
+  plugin: string
+  text: string
+  truncated: boolean
+  error: string | null
+  cancelled: boolean
+}
+
 /** One line that matched a `content:` search, split around the match. */
 export interface ContentSnippet {
   line: number
@@ -438,10 +502,56 @@ export interface DirSizeEvent {
   size: number | null
 }
 
+/** One batch of a streamed folder listing. */
+export interface ListingChunk {
+  tab: number
+  request: number
+  entries: VNode[]
+  done: boolean
+  error: string | null
+}
+
+type ChunkHandler = (chunk: ListingChunk) => void
+
+/** Handlers for in-flight listings, keyed by request id. */
+const chunkHandlers = new Map<number, ChunkHandler>()
+let chunkListener: Promise<UnlistenFn> | null = null
+
+/**
+ * One window-wide listener for `listing-chunk`, attached before the first
+ * listing starts so no batch can be missed. Each batch goes to its request's
+ * handler; the last batch of a request removes the handler.
+ */
+function listenForChunks(): Promise<UnlistenFn> {
+  chunkListener ??= listen<ListingChunk>('listing-chunk', (e) => {
+    const handler = chunkHandlers.get(e.payload.request)
+    if (!handler) return
+    if (e.payload.done) chunkHandlers.delete(e.payload.request)
+    handler(e.payload)
+  })
+  return chunkListener
+}
+
 export const api = {
   places: () => invoke<Places>('places'),
   driveUsage: () => invoke<DriveUsage[]>('drive_usage'),
   listDir: (path: string) => invoke<VNode[]>('list_dir', { path }),
+  /** Starts a streamed listing. Batches arrive through `onListingChunk` until one has `done` set. */
+  listDirStream: async (tab: number, request: number, path: string, onChunk: ChunkHandler) => {
+    await listenForChunks()
+    chunkHandlers.set(request, onChunk)
+    try {
+      await invoke<void>('list_dir_stream', { tab, request, path })
+    } catch (e) {
+      chunkHandlers.delete(request)
+      throw e
+    }
+  },
+  /** Stops a streamed listing; a request that is no longer current does nothing. */
+  cancelListing: (tab: number, request: number) => {
+    chunkHandlers.delete(request)
+    return invoke<void>('cancel_listing', { tab, request })
+  },
   archiveContext: (path: string) => invoke<ArchiveLocation | null>('archive_context', { path }),
   extractArchive: (archive: string, destDir: string) => invoke<number>('extract_archive', { archive, destDir }),
   resolveLocation: (raw: string) => invoke<string>('resolve_location', { raw }),
@@ -471,6 +581,16 @@ export const api = {
 
   preview: (path: string) => invoke<Preview>('preview', { path }),
   contentMatches: (path: string, needle: string) => invoke<ContentMatches>('content_matches', { path, needle }),
+
+  loadPlugins: () => invoke<PluginReport>('load_plugins'),
+  setPluginEnabled: (file: string, hash: string, enabled: boolean) =>
+    invoke<PluginReport>('set_plugin_enabled', { file, hash, enabled }),
+  planPluginAction: (file: string, action: string, paths: string[], dir: string) =>
+    invoke<PluginPlan>('plan_plugin_action', { file, action, paths, dir }),
+  /** Null when no enabled previewer matches the file. */
+  pluginPreview: (path: string, request: number) =>
+    invoke<PluginPreviewResult | null>('plugin_preview', { path, request }),
+  cancelPluginPreview: (request: number) => invoke<void>('cancel_plugin_preview', { request }),
 
   openPath: (path: string) => invoke<void>('open_path', { path }),
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
@@ -509,8 +629,9 @@ export const api = {
   planSync: (id: number, picks: [string, ComparePick][]) => invoke<SyncSummary>('plan_sync', { id, picks }),
   runSync: (planId: number) => invoke<number>('run_sync', { planId }),
   cancelSync: () => invoke<void>('cancel_sync'),
-  folderSizes: (paths: string[], fresh: boolean) =>
-    invoke<[string, number][]>('folder_sizes', { paths, fresh }),
+  /** `background` queues the folders behind visible rows (used when sorting by size). */
+  folderSizes: (paths: string[], fresh: boolean, background = false) =>
+    invoke<[string, number][]>('folder_sizes', { paths, fresh, background }),
   openWindow: (dir: string) => invoke<void>('open_window', { dir }),
   dropTab: (dir: string, x: number, y: number, allowNew: boolean) =>
     invoke<'merged' | 'opened' | 'none'>('drop_tab', { dir, x, y, allowNew }),

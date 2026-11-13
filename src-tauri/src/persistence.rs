@@ -542,6 +542,44 @@ impl WorkspacesStore {
 /// The folder to open for a saved path that may have moved or been deleted: the
 /// path itself if it still exists, else its nearest ancestor that does. An
 /// archive path (`archive.zip/inner`) exists while its entry is in the archive.
+/// Plugin manifests the user has enabled: file name to the SHA-256 of the
+/// contents that were enabled. A file whose contents no longer match is
+/// disabled again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginTrust {
+    #[serde(default)]
+    pub enabled: std::collections::BTreeMap<String, String>,
+}
+
+pub struct PluginTrustStore;
+
+impl PluginTrustStore {
+    fn path() -> PathBuf {
+        sys::get_home_dir().join(".ferris_explorer_plugins.json")
+    }
+
+    pub fn load() -> PluginTrust {
+        Self::load_from(&Self::path())
+    }
+
+    /// A missing or unreadable file means nothing is enabled.
+    pub fn load_from(path: &Path) -> PluginTrust {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(trust: &PluginTrust) -> std::io::Result<()> {
+        Self::save_to(&Self::path(), trust)
+    }
+
+    pub fn save_to(path: &Path, trust: &PluginTrust) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(trust).map_err(std::io::Error::other)?;
+        write_atomic(path, json.as_bytes())
+    }
+}
+
 pub fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find(|p| !p.as_os_str().is_empty() && (p.is_dir() || archive_entry_exists(p)))

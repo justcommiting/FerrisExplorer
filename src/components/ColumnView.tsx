@@ -123,6 +123,9 @@ function Column({
   )
 }
 
+/** Stands in for the size map when sizes do not affect the order. */
+const NO_SIZES: Record<string, never> = {}
+
 /**
  * Finder-style columns: one column per open folder, and the selected file's
  * preview as the last column. Keys: ← → move between columns, ↑ ↓ within one,
@@ -180,9 +183,11 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
     }
   }, [setListings])
 
+  // Sizes only change the order when sorting by size; otherwise they are left out of the memo.
+  const sizesInOrder = tab.sort.col === 'size' ? dirSizes : NO_SIZES
   const columns = useMemo(() => {
     const visible = (items: VNode[]) => {
-      const sorted = displayItems({ ...tab, items }, showHidden, dirSizes)
+      const sorted = displayItems({ ...tab, items }, showHidden, sizesInOrder)
       return tab.filter === null ? sorted : sorted.filter((n) => matchesQuickFilter(n.name, tab.filter ?? ''))
     }
     const out: { path: string; items: VNode[] | null; error: string | null }[] = [
@@ -201,7 +206,7 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
     return out
     // `listings` is keyed by folder path, so colKey already names the folders involved.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.dir, tab.items, tab.loading, tab.listingError, tab.sort, tab.filter, colKey, listings, showHidden, dirSizes])
+  }, [tab.dir, tab.items, tab.loading, tab.listing, tab.listingError, tab.sort, tab.filter, colKey, listings, showHidden, sizesInOrder])
 
   // The column holding the cursor. A folder row is in the column it opens from; anything else is in the last column.
   const cursor = tab.cursor

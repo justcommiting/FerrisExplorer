@@ -56,6 +56,8 @@ Everything lives in your home directory:
 | `.ferris_explorer_index.db.corrupt` | a damaged index, moved aside automatically |
 | `.ferris_explorer_saved_searches.json`, favorites, etc. | settings |
 | `.ferris_explorer_crash.log` | panic reports, including backtraces; attach to bug reports |
+| `.ferris_explorer_plugins.json` | which plugin files are enabled, by content hash |
+| `plugins/*.toml` in the same folder | plugin manifests, see [Plugins](#plugins) |
 
 Delete moves items to the system Trash (Shift+Delete, or Shift+⌘⌫ on macOS, deletes permanently
 with a confirmation). Undo (⌘Z / Ctrl+Z) reverses renames, new folders, moves, copies, duplicates
@@ -63,6 +65,63 @@ and trashing; Redo (⇧⌘Z / Ctrl+Y) reapplies them. Undo restores trashed item
 Linux; on macOS it cannot put them back, so restore those from the Trash in Finder. Permanent
 deletes cannot be undone. Renames, moves and undo refuse to overwrite an existing file, and the
 app refuses to delete a filesystem root or your home directory, whether to the Trash or for good.
+
+## Plugins
+
+A plugin is a TOML manifest in `~/.ferris_explorer/plugins/`, one file per plugin. It adds
+commands to the command palette and file previews to the Details panel. A manifest contains no
+code that runs in the window: each command is a shell template that runs through the same
+planning, quoting, cancel and output limits as *Run Command on Selection*. See
+[`docs/plugins/example.toml`](docs/plugins/example.toml) for a complete file.
+
+```toml
+name = "Examples"          # required, up to 80 bytes
+version = "1.0.0"          # required
+description = "..."        # optional, up to 500 bytes
+
+[[action]]
+id = "sha256"              # required: a-z, 0-9, _ or -; unique within the plugin
+label = "SHA-256 checksum" # required, shown in the palette as "Examples: SHA-256 checksum"
+command = "shasum -a 256 {}"
+when = { extensions = [], kind = "files", min = 1 }   # all optional, see below
+confirm = false            # true: show the exact command lines and wait for Run
+shortcut = "Ctrl+Alt+H"    # optional label; keys are not bound yet
+
+[[previewer]]
+extensions = ["json"]      # required, letters and digits, up to 50 entries
+command = "jq . {}"        # required, must contain {}
+timeout_ms = 3000          # optional, 1 to 10000, default 3000
+max_output = 262144        # optional, 1 to 2097152 bytes, default 256 KiB
+```
+
+Command templates use the same placeholders as *Run Command on Selection*: `{}` (each path),
+`{+}` (all paths in one run), `{dir}`, `{name}`, `{stem}` and `{ext}`. Paths are quoted for you,
+so do not put quotes around a placeholder; a manifest that does is rejected. Each command must
+fit on one line.
+
+`when` decides when an action appears and runs:
+
+- `kind`: `"any"` (default), `"files"` or `"dirs"`. Every selected item must be of that kind.
+- `extensions`: when not empty, every selected item must be a file with one of these extensions
+  (case does not matter; the leading dot is optional).
+- `min` (default 1) and `max` (no limit by default): how many items are selected.
+
+**Trust.** A plugin does nothing until you enable it. On first load, every plugin is disabled.
+Open *Plugins* (Ctrl+K, then "Plugins…") to read its commands and enable it. The app stores a
+SHA-256 hash of the enabled file's exact bytes. If the file changes in any way, the plugin is
+disabled again until you review and enable it. Enabling is refused if the file changed after
+the window showed it. Use *Reload Plugins* to pick up new or edited files.
+
+**Limits.** A manifest is at most 64 KiB, and at most 50 plugin files load (any others are listed
+as errors). A manifest that fails to parse or validate is listed in the Plugins window with its
+error and loads nothing; the rest still load. Unknown keys are errors, so typos are caught.
+
+**Previewers.** An enabled previewer whose extensions match the selected file runs in the
+background when you select it, and its output replaces the built-in preview as plain text. A
+selection change cancels a previewer that is still running, and a previewer that runs past
+`timeout_ms` has its process group killed. Archives are not previewed by plugins.
+
+**Not yet.** Actions are not listed in the file context menu, and `shortcut` is not bound to a key.
 
 ## Development
 

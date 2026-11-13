@@ -1037,6 +1037,7 @@ dependencies = [
  "tauri-build",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.2",
  "trash",
  "windows-sys 0.61.2",
  "zip",

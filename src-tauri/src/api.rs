@@ -101,6 +101,90 @@ pub async fn list_dir(path: PathBuf) -> CmdResult<Vec<VNode>> {
     .await
 }
 
+/// Payload of a `listing-chunk` event: one batch of a streamed listing.
+#[derive(Clone, serde::Serialize)]
+struct ListingChunk {
+    tab: TabId,
+    request: u64,
+    /// The next batch of entries, in folder order. Empty on a failed or empty listing.
+    entries: Vec<VNode>,
+    /// True on the last event of the request.
+    done: bool,
+    error: Option<String>,
+}
+
+/// Lists `path` for `tab` in batches, sent to this window as `listing-chunk`
+/// events. The first batch is small so it paints at once; a listing that is
+/// cancelled or superseded sends nothing more. Returns immediately: the
+/// listing runs on the blocking pool.
+#[tauri::command]
+pub async fn list_dir_stream(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    tab: TabId,
+    request: u64,
+    path: PathBuf,
+) -> CmdResult<()> {
+    let cancel = state
+        .listings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .begin(tab, request);
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::{Emitter, Manager};
+        let emit = |entries: Vec<VNode>, done: bool, error: Option<String>| {
+            let _ = window.emit(
+                "listing-chunk",
+                ListingChunk {
+                    tab,
+                    request,
+                    entries,
+                    done,
+                    error,
+                },
+            );
+        };
+        // An archive is read from its index in one go; there is nothing to stream.
+        if !path.is_dir() {
+            if let Some(loc) = crate::archive::locate(&path) {
+                match crate::archive::list(&loc, crate::archive::LIMITS) {
+                    Ok(entries) => emit(entries, true, None),
+                    Err(e) => emit(Vec::new(), true, Some(e)),
+                }
+                return;
+            }
+        }
+        let outcome =
+            crate::core::list_dir_chunked(&path, &cancel, |batch| emit(batch, false, None));
+        match outcome {
+            Ok(crate::core::ListEnd::Complete) => emit(Vec::new(), true, None),
+            // Cancelled: the request is stale, so nothing more is sent.
+            Ok(crate::core::ListEnd::Cancelled) => {}
+            Err(e) => emit(Vec::new(), true, Some(crate::core::describe_list_error(&e))),
+        }
+        // Release the registry entry (a no-op if this request was superseded).
+        let _ = window
+            .app_handle()
+            .state::<AppState>()
+            .listings
+            .lock()
+            .map(|mut reg| reg.finish(tab, request));
+    });
+    Ok(())
+}
+
+/// Stops a streamed listing the UI no longer wants. A request that is no
+/// longer the tab's current one is ignored.
+#[tauri::command]
+pub async fn cancel_listing(state: State<'_, AppState>, tab: TabId, request: u64) -> CmdResult<()> {
+    state
+        .listings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .cancel(tab, request);
+    Ok(())
+}
+
 /// Whether a path is inside an archive, and which one. The archive's own root
 /// counts as inside, with an empty `inner`.
 #[tauri::command]
@@ -136,9 +220,9 @@ pub async fn is_navigable(path: PathBuf) -> CmdResult<bool> {
 }
 
 /// Watch the folders a window's tabs show. Each window reports its own set;
-/// the watcher follows their union.
+/// the watcher follows their union. Async so it never runs on the main thread.
 #[tauri::command]
-pub fn watch_dirs(
+pub async fn watch_dirs(
     state: State<'_, AppState>,
     window: tauri::Window,
     dirs: Vec<PathBuf>,
@@ -152,11 +236,12 @@ pub fn watch_dirs(
     Ok(())
 }
 
+/// Size these folders at visible priority, ahead of any background work.
 #[tauri::command]
-pub fn request_dir_sizes(state: State<'_, AppState>, paths: Vec<PathBuf>) -> CmdResult<()> {
+pub async fn request_dir_sizes(state: State<'_, AppState>, paths: Vec<PathBuf>) -> CmdResult<()> {
     let worker = state.dir_sizes.lock().map_err(|e| e.to_string())?;
     for p in paths {
-        worker.spawn(p);
+        worker.spawn_visible(p);
     }
     Ok(())
 }
@@ -754,12 +839,15 @@ pub fn cancel_sync(state: State<'_, AppState>) {
 
 /// Total size of each folder in `paths`. Folders the index covers are
 /// answered at once from it; the rest (or all, with `fresh`) are measured
-/// on the background pool and arrive later as `dir-size` events.
+/// on the background pool and arrive later as `dir-size` events. With
+/// `background`, the rest queue behind visible rows (used when sorting by
+/// size, where every folder is needed).
 #[tauri::command]
 pub async fn folder_sizes(
     state: State<'_, AppState>,
     paths: Vec<PathBuf>,
     fresh: bool,
+    background: Option<bool>,
 ) -> CmdResult<Vec<(PathBuf, u64)>> {
     let cache = state.space_cache.clone();
     // A half-built index reports zeros, so measure from disk while it builds.
@@ -788,8 +876,13 @@ pub async fn folder_sizes(
     })
     .await?;
     let worker = state.dir_sizes.lock().map_err(|e| e.to_string())?;
+    let background = background.unwrap_or(false);
     for p in unknown {
-        worker.spawn(p);
+        if background {
+            worker.spawn_background(p);
+        } else {
+            worker.spawn_visible(p);
+        }
     }
     Ok(known)
 }
@@ -1680,4 +1773,53 @@ pub async fn resolve_restore_dirs(paths: Vec<PathBuf>) -> CmdResult<Vec<PathBuf>
             .collect())
     })
     .await
+}
+
+// ── Plugins ───────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn load_plugins() -> CmdResult<crate::plugins::PluginReport> {
+    blocking(|| {
+        let trust = crate::persistence::PluginTrustStore::load();
+        Ok(crate::plugins::report(
+            &crate::plugins::plugin_dir(),
+            &trust,
+        ))
+    })
+    .await
+}
+
+/// Enable or disable a plugin file. `hash` is the one the user was shown.
+#[tauri::command]
+pub async fn set_plugin_enabled(
+    file: String,
+    hash: String,
+    enabled: bool,
+) -> CmdResult<crate::plugins::PluginReport> {
+    blocking(move || crate::plugins::set_enabled(&file, &hash, enabled)).await
+}
+
+/// Plan an action of an enabled plugin on the selection, without running it.
+#[tauri::command]
+pub async fn plan_plugin_action(
+    file: String,
+    action: String,
+    paths: Vec<PathBuf>,
+    dir: PathBuf,
+) -> CmdResult<crate::plugins::ActionPlan> {
+    blocking(move || crate::plugins::plan_action(&file, &action, &paths, &dir)).await
+}
+
+/// Run the enabled previewer for `path`, if one matches. `request` lets the UI cancel it.
+#[tauri::command]
+pub async fn plugin_preview(
+    path: PathBuf,
+    request: u64,
+) -> CmdResult<Option<crate::plugins::PluginPreview>> {
+    blocking(move || crate::plugins::preview(&path, request)).await
+}
+
+#[tauri::command]
+pub fn cancel_plugin_preview(request: u64) {
+    crate::plugins::cancel_preview(request);
 }
