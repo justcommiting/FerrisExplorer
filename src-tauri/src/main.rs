@@ -99,6 +99,12 @@ fn main() {
             api::space_hoggers,
             api::git_status,
             api::git_diff,
+            api::git_stage,
+            api::git_unstage,
+            api::git_discard,
+            api::git_commit,
+            api::git_ignored,
+            api::git_blame,
             api::preview,
             api::content_matches,
             api::open_path,
@@ -150,6 +156,13 @@ fn main() {
             api::cancel_shell,
             api::load_shell_history,
             api::push_shell_history,
+            api::load_workspaces,
+            api::load_last_session,
+            api::save_workspace,
+            api::save_last_session,
+            api::delete_workspace,
+            api::set_restore_on_launch,
+            api::resolve_restore_dirs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");

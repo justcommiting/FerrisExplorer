@@ -29,6 +29,8 @@ import {
   type SyncProgress,
   type SyncSummary,
   type VNode,
+  type Workspace,
+  type WorkspaceTab,
 } from '@/lib/api'
 import { isArchiveName } from '@/lib/archive'
 import { allowedSelection, fullySelectedSets } from '@/lib/duplicates'
@@ -74,6 +76,8 @@ export interface Tab {
   cursor: string | null
   sort: { col: SortColumn; dir: SortDir }
   git: GitStatus | null
+  /** Paths in the current listing that git ignores. Refreshed with the listing. */
+  ignored: string[]
   /** Set while `dir` is inside an archive (or is its root). Archives are read-only. */
   archive: ArchiveLocation | null
   /** Set while the tab shows a smart folder rather than a search or a listing. */
@@ -88,6 +92,13 @@ export interface Tab {
    */
   colPath: string[]
 }
+
+/** The workspace dialog's step: a picker, a name to save under, or a confirmation. */
+export type WorkspaceDialog =
+  | { mode: 'save' }
+  | { mode: 'open' }
+  | { mode: 'delete' }
+  | { mode: 'confirmOpen'; name: string }
 
 export type Prompt =
   | { kind: 'rename'; path: string; initial: string }
@@ -209,8 +220,21 @@ interface State {
   shellRun: ShellRunView | null
   prompt: Prompt | null
   confirmDelete: string[] | null
+  /** The files a Discard Changes confirmation is open for. */
+  confirmDiscard: string[] | null
+  /** Commit dialog: open while true. It commits the active repository's index. */
+  commitOpen: boolean
+  /** View toggle: hide git-ignored files. Saved in this browser. */
+  hideIgnored: boolean
   /** The items the bulk rename dialog is open for. */
   bulkRename: string[] | null
+  /** Saved workspaces, without the hidden last session. */
+  workspaces: Workspace[]
+  /** Reopen the last session's tabs at startup, and autosave them as they change. */
+  restoreOnLaunch: boolean
+  /** The workspace last opened or saved in this window, for Update Workspace. */
+  currentWorkspace: string | null
+  workspaceDialog: WorkspaceDialog | null
   focusRequest: { target: FocusTarget; n: number }
   /** The pane and folder row an external drag is over, for the drop highlight. */
   dropHover: { tabId: number; dir: string | null } | null
@@ -327,6 +351,12 @@ interface Actions {
   onShellDone(e: ShellDoneEvent): void
   onSyncDone(d: SyncDone): void
   refreshGit(tabId?: number): Promise<void>
+  refreshIgnored(tabId: number, items: VNode[]): Promise<void>
+  gitStage(paths: string[]): Promise<void>
+  gitUnstage(paths: string[]): Promise<void>
+  gitDiscard(paths: string[]): Promise<void>
+  gitCommit(message: string): Promise<boolean>
+  setHideIgnored(on: boolean): void
   syncWatches(): void
   /** Turn Vim-style keys on or off and save the choice. */
   setVimMode(on: boolean): void
@@ -336,6 +366,16 @@ interface Actions {
   setView(view: ViewMode, tabId?: number): void
   /** Columns view: select a row in column `col`. Opening a folder opens the column after it; a file closes the columns after its own. */
   selectColumnRow(tabId: number, col: number, path: string, isDir: boolean): void
+  /** Save the window's layout under a name, replacing a workspace of that name. */
+  saveWorkspace(name: string): Promise<void>
+  /** Re-save the layout to the workspace last opened or saved in this window. */
+  updateWorkspace(): Promise<void>
+  /** Open a workspace now, or ask first when it would replace more than one tab. */
+  requestOpenWorkspace(name: string): void
+  /** Replace this window's tabs with a workspace's. */
+  openWorkspace(name: string): Promise<void>
+  deleteWorkspace(name: string): Promise<void>
+  setRestoreOnLaunch(on: boolean): void
 }
 
 // Every window has its own store, but search and cancel are keyed by tab id
@@ -364,6 +404,23 @@ function setInvocation(list: ShellInvocation[], inv: number, patch: Partial<Shel
 }
 /** Changes kept for undo. */
 const UNDO_LIMIT = 100
+
+/** The Hide Git-Ignored Files switch. Storage can be blocked, so every access is guarded. */
+const HIDE_IGNORED_KEY = 'ferris.hideIgnored'
+function loadHideIgnored(): boolean {
+  try {
+    return localStorage.getItem(HIDE_IGNORED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+function saveHideIgnored(on: boolean) {
+  try {
+    localStorage.setItem(HIDE_IGNORED_KEY, on ? '1' : '0')
+  } catch {
+    // Not remembered next time; the toggle still works for this session.
+  }
+}
 /** Serialises undo and redo: each one reads and rewrites the stacks. */
 let undoBusy = false
 /** Smart folders re-run this long after the last index change, so a burst of changes costs one search. */
@@ -425,6 +482,7 @@ function makeTab(dir: string): Tab {
     cursor: null,
     sort: { col: 'name', dir: 'asc' },
     git: null,
+    ignored: [],
     archive: null,
     smart: null,
     filter: null,
@@ -468,6 +526,177 @@ function refuseInArchive(t: Tab, what: string): boolean {
 /** "“a.txt”" for one path, "3 items" for several. */
 function describeItems(paths: string[]): string {
   return paths.length === 1 ? `“${basename(paths[0])}”` : `${paths.length} items`
+}
+
+/** Sort columns a saved workspace may name. */
+const SORT_COLS: SortColumn[] = ['name', 'size', 'modified', 'kind']
+/** The hidden workspace behind "Restore tabs on launch". Must match persistence::LAST_SESSION. */
+const LAST_SESSION = '__last__'
+/** A layout change is autosaved this long after the last one. */
+const SESSION_SAVE_MS = 2000
+
+/**
+ * The window's layout as a workspace: tabs in order, the active tab, and the
+ * split pane. Smart folders are saved as their reference, and selections by name.
+ */
+export function captureWorkspace(name: string, s: State = useExplorer.getState()): Workspace {
+  const tabs: WorkspaceTab[] = s.tabs.map((t) => ({
+    path: t.smart ? encodeSmart(t.smart) : t.dir,
+    view: t.view,
+    sort_col: t.sort.col,
+    sort_dir: t.sort.dir,
+    col_path: t.view === 'columns' && !t.smart ? t.colPath : [],
+    selected: t.selected.map(basename),
+    split: !!t.split,
+  }))
+  return {
+    name,
+    tabs,
+    active: Math.max(0, s.tabs.findIndex((t) => t.id === s.activeTabId)),
+    focused_split: s.focusedPane === 'split' && s.splitTabId !== null,
+  }
+}
+
+/** Where a restored tab's state goes once its listing has loaded. */
+interface Restore {
+  colPath: string[]
+  names: string[]
+}
+
+interface Layout {
+  tabs: Tab[]
+  restores: Map<number, Restore>
+  activeId: number
+  splitId: number | null
+  focusedPane: Pane
+  /** Tabs whose folder was gone, so opened somewhere else. */
+  moved: number
+}
+
+/**
+ * Rebuild a workspace's tabs. A path that no longer exists opens in its nearest
+ * existing ancestor, and is counted in `moved`. Returns null when nothing is left to open.
+ */
+async function layoutFrom(ws: Workspace): Promise<Layout | null> {
+  const plan: { wt: WorkspaceTab; smart: SmartFolder | null; dir: string; colPath: string[] }[] = []
+  for (const wt of ws.tabs) {
+    const isRef = wt.path.startsWith(SMART_PREFIX)
+    const smart = isRef ? decodeSmart(wt.path) : null
+    if (isRef && !smart) continue
+    const dir = smart ? smart.dir : wt.path
+    if (!dir) continue
+    const colPath = !smart && wt.view === 'columns' ? wt.col_path.filter(Boolean) : []
+    plan.push({ wt, smart, dir, colPath })
+  }
+  if (plan.length === 0) return null
+
+  const resolved = await api.resolveRestoreDirs(plan.flatMap((p) => [p.dir, ...p.colPath]))
+  let at = 0
+  let moved = 0
+  let splitSeen = false
+  const tabs: Tab[] = []
+  const restores = new Map<number, Restore>()
+  for (const p of plan) {
+    const dir = resolved[at++] ?? p.dir
+    // Column folders are kept only up to the first one that is gone.
+    const colPath: string[] = []
+    let intact = dir === p.dir
+    for (const want of p.colPath) {
+      const got = resolved[at++]
+      if (intact && got === want) colPath.push(want)
+      else intact = false
+    }
+    if (dir !== p.dir || colPath.length !== p.colPath.length) moved++
+    const smart = p.smart ? { ...p.smart, dir } : null
+    const split: boolean = !splitSeen && p.wt.split
+    splitSeen ||= split
+    const tab: Tab = {
+      ...makeTab(dir),
+      history: [smart ? encodeSmart(smart) : dir],
+      smart,
+      sort: {
+        col: SORT_COLS.find((c) => c === p.wt.sort_col) ?? 'name',
+        dir: p.wt.sort_dir === 'desc' ? 'desc' : 'asc',
+      },
+      view: !smart && p.wt.view === 'columns' ? 'columns' : 'list',
+      split,
+    }
+    tabs.push(tab)
+    restores.set(tab.id, { colPath, names: p.wt.selected ?? [] })
+  }
+  // The split pane is never the only tab, and the active one is never the split pane.
+  if (tabs.every((t) => t.split)) tabs[0].split = false
+  const active = tabs[ws.active] && !tabs[ws.active].split ? tabs[ws.active] : tabs.find((t) => !t.split)!
+  const split = tabs.find((t) => t.split) ?? null
+  return {
+    tabs,
+    restores,
+    activeId: active.id,
+    splitId: split?.id ?? null,
+    focusedPane: ws.focused_split && split ? 'split' : 'primary',
+    moved,
+  }
+}
+
+/** Load each restored tab's listing, then put back its column path and selection. */
+async function loadLayout(tabs: Tab[], restores: Map<number, Restore>) {
+  await Promise.all(
+    tabs.map(async (t) => {
+      await useExplorer.getState().navigate(t.smart ? encodeSmart(t.smart) : t.dir, { tabId: t.id, record: false })
+      const r = restores.get(t.id)
+      if (!r) return
+      useExplorer.getState().updateTab(t.id, (cur) => {
+        const picked = cur.smart ? [] : cur.items.filter((n) => r.names.includes(n.name))
+        return {
+          colPath: r.colPath,
+          selected: picked.map((n) => n.path),
+          anchor: picked[0]?.path ?? null,
+          cursor: picked[0]?.path ?? null,
+        }
+      })
+    }),
+  )
+}
+
+function reportMoved(name: string, moved: number) {
+  if (moved === 0) return
+  toast(`Some folders in “${name}” no longer exist`, {
+    description: 'Opened the nearest folder that still exists.',
+  })
+}
+
+let sessionWatching = false
+let sessionTimer: ReturnType<typeof setTimeout> | null = null
+let sessionKey = ''
+
+/**
+ * In the main window, when "Restore tabs on launch" is on, autosave the layout
+ * as the hidden last session `SESSION_SAVE_MS` after it last changed. Windows
+ * opened at a folder don't save, or they would overwrite the main window's session.
+ */
+function watchSession() {
+  if (sessionWatching || window.__FERRIS_START_DIR__ !== undefined) return
+  sessionWatching = true
+  useExplorer.subscribe((s, prev) => {
+    if (!s.restoreOnLaunch) return
+    if (
+      s.restoreOnLaunch === prev.restoreOnLaunch &&
+      s.tabs === prev.tabs &&
+      s.activeTabId === prev.activeTabId &&
+      s.splitTabId === prev.splitTabId &&
+      s.focusedPane === prev.focusedPane
+    ) {
+      return
+    }
+    const key = JSON.stringify(captureWorkspace(LAST_SESSION, s))
+    if (key === sessionKey) return
+    sessionKey = key
+    if (sessionTimer !== null) clearTimeout(sessionTimer)
+    sessionTimer = setTimeout(() => {
+      sessionTimer = null
+      void api.saveLastSession(captureWorkspace(LAST_SESSION)).catch(() => {})
+    }, SESSION_SAVE_MS)
+  })
 }
 
 export const useExplorer = create<State & Actions>()((set, get) => ({
@@ -533,20 +762,27 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   shellRun: null,
   prompt: null,
   confirmDelete: null,
+  confirmDiscard: null,
+  commitOpen: false,
+  hideIgnored: loadHideIgnored(),
   bulkRename: null,
+  workspaces: [],
+  restoreOnLaunch: false,
+  currentWorkspace: null,
+  workspaceDialog: null,
   focusRequest: { target: 'list', n: 0 },
   dropHover: null,
 
   async init() {
-    const [places, settings, index, keys] = await Promise.all([
+    const [places, settings, index, keys, workspaces] = await Promise.all([
       api.places(),
       api.loadSettings(),
       api.indexStatus(),
       api.loadKeyPrefs(),
+      api.loadWorkspaces(),
     ])
     const start = window.__FERRIS_START_DIR__ ?? places.home
-    const tab = makeTab(start)
-    set({
+    const base = {
       ready: true,
       home: places.home,
       drives: places.drives,
@@ -555,10 +791,35 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       history: settings.history,
       vimMode: keys.vim_mode,
       index,
-      tabs: [tab],
-      activeTabId: tab.id,
-    })
-    await get().navigate(start, { tabId: tab.id, record: false })
+      workspaces: workspaces.workspaces,
+      restoreOnLaunch: workspaces.restore_on_launch,
+    }
+    // A window opened at a folder shows that folder; the main window restores the last session.
+    let restored: Layout | null = null
+    if (workspaces.restore_on_launch && window.__FERRIS_START_DIR__ === undefined) {
+      try {
+        const last = await api.loadLastSession()
+        restored = last ? await layoutFrom(last) : null
+      } catch {
+        restored = null
+      }
+    }
+    if (restored) {
+      set({
+        ...base,
+        tabs: restored.tabs,
+        activeTabId: restored.activeId,
+        splitTabId: restored.splitId,
+        focusedPane: restored.focusedPane,
+      })
+      await loadLayout(restored.tabs, restored.restores)
+      reportMoved('your last session', restored.moved)
+    } else {
+      const tab = makeTab(start)
+      set({ ...base, tabs: [tab], activeTabId: tab.id })
+      await get().navigate(start, { tabId: tab.id, record: false })
+    }
+    watchSession()
   },
 
   /** The tab in the focused pane: the active tab, or the split pane's. */
@@ -699,6 +960,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         cursor: null,
         filter: null,
         colPath: [],
+        ignored: [],
       }
     })
     get().syncWatches()
@@ -763,6 +1025,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
         }
       })
+      if (!archive) void get().refreshIgnored(id, items)
       if (archive) return
       // Fill in folder sizes without being asked. This folder's own total is
       // only shown when the index can answer it: walking all of it (say, the
@@ -1341,6 +1604,81 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (get().visibleTabs().length > 1) get().closeTab(tab.id)
   },
 
+  async saveWorkspace(name) {
+    try {
+      const clean = name.trim()
+      await api.saveWorkspace(captureWorkspace(clean))
+      const { workspaces } = await api.loadWorkspaces()
+      set({ workspaces, currentWorkspace: clean, workspaceDialog: null })
+      toast(`Saved workspace “${clean}”`)
+    } catch (e) {
+      reportError('Could not save the workspace', e)
+    }
+  },
+
+  async updateWorkspace() {
+    const name = get().currentWorkspace
+    if (!name) {
+      toast('Open or save a workspace first')
+      return
+    }
+    await get().saveWorkspace(name)
+  },
+
+  requestOpenWorkspace(name) {
+    if (get().visibleTabs().length > 1) set({ workspaceDialog: { mode: 'confirmOpen', name } })
+    else void get().openWorkspace(name)
+  },
+
+  async openWorkspace(name) {
+    const ws = get().workspaces.find((w) => w.name === name)
+    if (!ws) {
+      toast.error(`No workspace named “${name}”`)
+      return
+    }
+    try {
+      const layout = await layoutFrom(ws)
+      if (!layout) {
+        toast.error(`“${name}” has no folders to open`)
+        return
+      }
+      for (const t of get().tabs) void api.cancelSearch(t.id)
+      set({
+        tabs: layout.tabs,
+        activeTabId: layout.activeId,
+        splitTabId: layout.splitId,
+        focusedPane: layout.focusedPane,
+        currentWorkspace: name,
+        workspaceDialog: null,
+      })
+      get().syncWatches()
+      await loadLayout(layout.tabs, layout.restores)
+      reportMoved(name, layout.moved)
+    } catch (e) {
+      reportError('Could not open the workspace', e)
+    }
+  },
+
+  async deleteWorkspace(name) {
+    try {
+      await api.deleteWorkspace(name)
+      const { workspaces } = await api.loadWorkspaces()
+      set({
+        workspaces,
+        workspaceDialog: null,
+        currentWorkspace: get().currentWorkspace === name ? null : get().currentWorkspace,
+      })
+      toast(`Deleted workspace “${name}”`)
+    } catch (e) {
+      reportError('Could not delete the workspace', e)
+    }
+  },
+
+  setRestoreOnLaunch(on) {
+    set({ restoreOnLaunch: on })
+    void api.setRestoreOnLaunch(on).catch((e) => reportError('Could not save the setting', e))
+  },
+
   onDirSize(path, size) {
     set((s) => ({ dirSizes: { ...s.dirSizes, [path]: size ?? 'failed' } }))
   },
@@ -1805,6 +2143,64 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     get().updateTab(id, (t) => (t.dir === dir ? { git } : {}))
   },
 
+  async refreshIgnored(tabId, items) {
+    const tab = get().tabs.find((t) => t.id === tabId)
+    if (!tab || tab.archive) return
+    const dir = tab.dir
+    const ignored = await api.gitIgnored(dir, items.map((n) => n.path)).catch(() => [])
+    // Keep the answer only if the listing it was computed for is still shown.
+    get().updateTab(tabId, (t) => (t.dir === dir && t.items === items ? { ignored } : {}))
+  },
+
+  async gitStage(paths) {
+    await runGitAction(get, paths, api.gitStage, 'Could not stage')
+  },
+
+  async gitUnstage(paths) {
+    await runGitAction(get, paths, api.gitUnstage, 'Could not unstage')
+  },
+
+  async gitDiscard(paths) {
+    const t = get().activeTab()
+    if (refuseInArchive(t, 'Discarding changes')) return
+    try {
+      const out = await api.gitDiscard(paths)
+      if (out.failures.length) {
+        toast.error(`Could not discard ${out.failures.length} file${out.failures.length === 1 ? '' : 's'}`, {
+          description: out.failures.map(([p, err]) => `${basename(p)}: ${err}`).join('\n'),
+        })
+      }
+      if (out.done.length) {
+        toast(`Discarded changes to ${out.done.length === 1 ? basename(out.done[0]) : `${out.done.length} files`}. A copy is in the Trash.`)
+      }
+    } catch (e) {
+      reportError('Could not discard changes', e)
+    }
+    await get().refreshGit(t.id)
+    await get().refresh(t.id)
+  },
+
+  async gitCommit(message) {
+    const t = get().activeTab()
+    const root = t.git?.root
+    if (!root) return false
+    try {
+      const summary = await api.gitCommit(root, message)
+      toast(summary || 'Committed')
+      await get().refreshGit(t.id)
+      await get().refresh(t.id)
+      return true
+    } catch (e) {
+      reportError('Commit failed', e)
+      return false
+    }
+  },
+
+  setHideIgnored(on) {
+    set({ hideIgnored: on })
+    saveHideIgnored(on)
+  },
+
   syncWatches() {
     void api.watchDirs(get().tabs.flatMap((t) => [t.dir, ...(t.view === 'columns' ? t.colPath : [])]))
   },
@@ -1822,6 +2218,25 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     get().syncWatches()
   },
 }))
+
+/** Runs a git path action on the active tab's repository, then refreshes its marks and listing. */
+async function runGitAction(
+  get: () => State & Actions,
+  paths: string[],
+  call: (paths: string[]) => Promise<void>,
+  failure: string,
+) {
+  if (paths.length === 0) return
+  const t = get().activeTab()
+  if (refuseInArchive(t, 'Changing git state')) return
+  try {
+    await call(paths)
+  } catch (e) {
+    reportError(failure, e)
+  }
+  await get().refreshGit(t.id)
+  await get().refresh(t.id)
+}
 
 /** Keep sizes for folders some open tab is showing; drop the rest. */
 function pruneSizes(sizes: Record<string, DirSize>, tabs: Tab[]): Record<string, DirSize> {
@@ -1846,9 +2261,13 @@ export function displayItems(
   tab: Tab,
   showHidden: boolean,
   dirSizes: Record<string, DirSize>,
+  hideIgnored = false,
 ): VNode[] {
-  if (tab.activeQuery !== null) return tab.results
-  const visible = showHidden ? tab.items : tab.items.filter((n) => !n.hidden)
+  const ignored = new Set(tab.ignored)
+  const isIgnored = (n: VNode) => ignored.has(n.path) || tab.git?.marks[n.path] === 'I'
+  const hideGit = (n: VNode) => !(hideIgnored && isIgnored(n))
+  if (tab.activeQuery !== null) return tab.results.filter(hideGit)
+  const visible = (showHidden ? tab.items : tab.items.filter((n) => !n.hidden)).filter(hideGit)
   const sizeOf = (n: VNode) => {
     const d = n.is_dir ? dirSizes[n.path] : undefined
     return typeof d === 'number' ? d : n.is_dir ? -1 : n.size

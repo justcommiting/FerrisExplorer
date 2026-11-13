@@ -31,6 +31,8 @@ const writable = () => !tab().archive
 const singleArchive = () => single() && !tab().archive && isArchiveName(basename(tab().selected[0]))
 /** Creating or pasting needs a real folder, so it is off in a smart folder too. */
 const inFolder = () => writable() && !tab().smart
+/** Git actions need a repository around the active folder, and a writable one. */
+const inRepo = () => !!tab().git && writable()
 
 /** Presets the user can pin as smart folders. Each uses only filters search.rs supports. */
 const SMART_PRESETS = [
@@ -130,6 +132,7 @@ export const commands: Command[] = [
   { id: 'view-list', label: 'Show as List', keywords: 'list view rows table layout', group: 'View', enabled: () => tab().view === 'columns', run: () => s().setView('list') },
   { id: 'view-columns', label: 'Show as Columns', keywords: 'columns miller finder browse layout tree', group: 'View', enabled: () => tab().view !== 'columns' && !tab().smart && tab().activeQuery === null, run: () => s().setView('columns') },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
+  { id: 'hide-ignored', label: 'Hide Git-Ignored Files', keywords: 'gitignore ignored dimmed ignore view', group: 'View', toggled: () => s().hideIgnored, run: () => s().setHideIgnored(!s().hideIgnored) },
   { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },
   { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', enabled: () => !tab().archive, run: () => {
       const t = tab()
@@ -166,6 +169,11 @@ export const commands: Command[] = [
   { id: 'space-changes', label: 'What Grew Recently…', keywords: 'space growth grew changes history week month disk usage snapshot shrank', group: 'Search', run: () => s().set({ spaceFinderOpen: true, spaceFinderView: 'changes' }) },
   { id: 'duplicates', label: 'Find Duplicates…', keywords: 'duplicate copies same identical clean up dedupe', group: 'Search', enabled: () => !tab().archive, run: () => s().openDuplicateFinder() },
   { id: 'compare', label: 'Compare Folders…', keywords: 'compare diff sync mirror update two folders side by side backup', group: 'File', enabled: () => !tab().archive, run: () => s().openCompare() },
+  { id: 'workspace-save', label: 'Save Workspace…', keywords: 'session layout tabs snapshot store remember', group: 'Navigate', run: () => s().set({ workspaceDialog: { mode: 'save' } }) },
+  { id: 'workspace-open', label: 'Open Workspace…', keywords: 'session layout tabs restore load switch', group: 'Navigate', enabled: () => s().workspaces.length > 0, run: () => s().set({ workspaceDialog: { mode: 'open' } }) },
+  { id: 'workspace-update', label: 'Update Workspace', keywords: 'session layout save overwrite current', group: 'Navigate', enabled: () => s().currentWorkspace !== null, run: () => void s().updateWorkspace() },
+  { id: 'workspace-delete', label: 'Delete Workspace…', keywords: 'session layout remove forget', group: 'Navigate', enabled: () => s().workspaces.length > 0, run: () => s().set({ workspaceDialog: { mode: 'delete' } }) },
+  { id: 'restore-on-launch', label: 'Restore Tabs on Launch', keywords: 'session startup remember reopen last workspace', group: 'View', toggled: () => s().restoreOnLaunch, run: () => s().setRestoreOnLaunch(!s().restoreOnLaunch) },
 
   // Index
   { id: 'rebuild-index', label: 'Rebuild Search Index', keywords: 'reindex scan', group: 'Index', run: () => void api.rebuildIndex() },
@@ -173,6 +181,10 @@ export const commands: Command[] = [
   // Git
   { id: 'git-diff', label: 'Git: Show Diff', keywords: 'difftool changes', group: 'Git', enabled: () => single() && !!tab().git, run: () => void api.gitDiff(tab().selected[0]) },
   { id: 'git-refresh', label: 'Git: Refresh Status', group: 'Git', enabled: () => !!tab().git, run: () => void s().refreshGit() },
+  { id: 'git-stage', label: 'Stage', keywords: 'git add index staging', group: 'Git', enabled: () => hasSelection() && inRepo(), run: () => void s().gitStage(tab().selected) },
+  { id: 'git-unstage', label: 'Unstage', keywords: 'git reset index unstaging', group: 'Git', enabled: () => hasSelection() && inRepo(), run: () => void s().gitUnstage(tab().selected) },
+  { id: 'git-discard', label: 'Discard Changes…', keywords: 'git revert restore undo working tree reset', group: 'Git', enabled: () => hasSelection() && inRepo(), run: () => s().set({ confirmDiscard: [...tab().selected] }) },
+  { id: 'git-commit', label: 'Commit…', keywords: 'git commit staged message record', group: 'Git', enabled: inRepo, run: () => s().set({ commitOpen: true }) },
 ]
 
 export const commandById = Object.fromEntries(commands.map((c) => [c.id, c]))

@@ -3,6 +3,7 @@ import { AlertTriangle, GitBranch, ListChecks, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { formatSize } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { CommitDialog, DiscardDialog } from '@/components/CommitDialog'
 import { useExplorer } from '@/store/explorer'
 
 const VERB: Record<string, string> = {
@@ -55,6 +56,12 @@ export function StatusBar() {
         <span className="flex items-center gap-1.5 font-mono text-git-modified" title={tab.git.root}>
           <GitBranch className="size-3" />
           {tab.git.branch}
+          {(tab.git.ahead > 0 || tab.git.behind > 0) && (
+            <span title="Commits ahead of and behind the upstream branch">
+              {tab.git.ahead > 0 && ` ↑${tab.git.ahead}`}
+              {tab.git.behind > 0 && ` ↓${tab.git.behind}`}
+            </span>
+          )}
           {changed > 0 && ` · ${changed} changed`}
         </span>
       )}
@@ -125,6 +132,9 @@ export function StatusBar() {
           )}
         </span>
       </span>
+      {/* The git dialogs portal to the page, so they sit here: this bar is always mounted. */}
+      <CommitDialog />
+      <DiscardDialog />
     </footer>
   )
 }

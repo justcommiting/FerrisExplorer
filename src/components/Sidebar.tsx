@@ -1,5 +1,18 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Download, FileText, Folder, Home, Monitor, PieChart, Search, Star, X } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileText,
+  Folder,
+  Home,
+  LayoutGrid,
+  Monitor,
+  PieChart,
+  Search,
+  Star,
+  X,
+} from 'lucide-react'
 
 import {
   ContextMenu,
@@ -8,10 +21,13 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
-import { api, type DriveUsage, type SmartCount } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { api, type DriveUsage, type SmartCount, type Workspace } from '@/lib/api'
 import { basename, formatSize, sepOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useExplorer } from '@/store/explorer'
+import { useExplorer, type WorkspaceDialog } from '@/store/explorer'
 
 const DRIVE_COLORS = ['bg-primary', 'bg-chart-2', 'bg-chart-3', 'bg-chart-4']
 
@@ -73,6 +89,41 @@ function Item({
           <X className="size-3" />
         </button>
       )}
+    </div>
+  )
+}
+
+/** Saved workspaces. Clicking one opens it; the list folds away with its header. */
+function WorkspacesSection() {
+  const workspaces = useExplorer((s) => s.workspaces)
+  const current = useExplorer((s) => s.currentWorkspace)
+  const requestOpenWorkspace = useExplorer((s) => s.requestOpenWorkspace)
+  const [expanded, setExpanded] = useState(true)
+  return (
+    <div className="flex flex-col gap-0.5">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((e) => !e)}
+        className="flex items-center gap-1 px-2.5 pb-1 text-[11px] tracking-[.08em] text-muted-foreground uppercase hover:text-foreground"
+      >
+        {expanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+        Workspaces
+      </button>
+      {expanded && workspaces.length === 0 && (
+        <p className="px-2.5 text-[11.5px] leading-snug text-dim">Save the open tabs from the command palette.</p>
+      )}
+      {expanded &&
+        workspaces.map((w) => (
+          <Item
+            key={w.name}
+            icon={<LayoutGrid className="size-4" strokeWidth={1.5} />}
+            label={w.name}
+            title={`${w.tabs.length} ${w.tabs.length === 1 ? 'tab' : 'tabs'}`}
+            active={current === w.name}
+            onClick={() => requestOpenWorkspace(w.name)}
+          />
+        ))}
     </div>
   )
 }
@@ -155,6 +206,8 @@ export function Sidebar() {
         ))}
       </Section>
 
+      <WorkspacesSection />
+
       <Section title="Smart folders">
         {pinned.length === 0 && (
           <p className="px-2.5 text-[11.5px] leading-snug text-dim">Pin a saved search to keep it here.</p>
@@ -232,5 +285,151 @@ export function Sidebar() {
         })}
       </Section>
     </nav>
+  )
+}
+
+// ── Workspace dialogs ─────────────────────────────────────────────────────
+
+/** Save, open and delete workspaces, and confirm before a workspace replaces the open tabs. */
+export function WorkspaceDialogs() {
+  const dialog = useExplorer((s) => s.workspaceDialog)
+  const set = useExplorer((s) => s.set)
+  return (
+    <Dialog open={!!dialog} onOpenChange={(o) => !o && set({ workspaceDialog: null })}>
+      <DialogContent className="sm:max-w-md">{dialog && <WorkspaceDialogBody key={JSON.stringify(dialog)} dialog={dialog} />}</DialogContent>
+    </Dialog>
+  )
+}
+
+function WorkspaceDialogBody({ dialog }: { dialog: WorkspaceDialog }) {
+  const workspaces = useExplorer((s) => s.workspaces)
+  const current = useExplorer((s) => s.currentWorkspace)
+  const tabCount = useExplorer((s) => s.tabs.filter((t) => !t.split).length)
+  const set = useExplorer((s) => s.set)
+  const saveWorkspace = useExplorer((s) => s.saveWorkspace)
+  const requestOpenWorkspace = useExplorer((s) => s.requestOpenWorkspace)
+  const openWorkspace = useExplorer((s) => s.openWorkspace)
+  const deleteWorkspace = useExplorer((s) => s.deleteWorkspace)
+  const [name, setName] = useState(current ?? '')
+  /** A name waiting for the user to confirm it: a save that would replace, or a delete. */
+  const [pending, setPending] = useState<string | null>(null)
+  const close = () => set({ workspaceDialog: null })
+
+  if (dialog.mode === 'save') {
+    const clean = name.trim()
+    const exists = workspaces.find((w) => w.name.trim().toLowerCase() === clean.toLowerCase())
+    const submit = () => {
+      if (!clean) return
+      if (exists && pending !== clean) {
+        setPending(clean)
+        return
+      }
+      void saveWorkspace(clean)
+    }
+    return (
+      <>
+        <DialogHeader>
+          <DialogTitle>Save Workspace</DialogTitle>
+          <DialogDescription>Keeps the tabs, the split pane and the selections in each folder.</DialogDescription>
+        </DialogHeader>
+        {pending ? (
+          <>
+            <p className="text-sm">A workspace named “{exists?.name ?? pending}” already exists. Replace it?</p>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setPending(null)}>
+                Back
+              </Button>
+              <Button variant="destructive" onClick={() => void saveWorkspace(clean)}>
+                Replace
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              submit()
+            }}
+            className="grid gap-4"
+          >
+            <Input
+              autoFocus
+              value={name}
+              placeholder="Workspace name"
+              spellCheck={false}
+              aria-label="Workspace name"
+              onChange={(e) => setName(e.target.value)}
+            />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={close}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!clean}>
+                Save
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </>
+    )
+  }
+
+  if (dialog.mode === 'confirmOpen') {
+    return (
+      <>
+        <DialogHeader>
+          <DialogTitle>Open “{dialog.name}”?</DialogTitle>
+          <DialogDescription>
+            This replaces your {tabCount} open {tabCount === 1 ? 'tab' : 'tabs'} in this window.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" onClick={close}>
+            Cancel
+          </Button>
+          <Button onClick={() => void openWorkspace(dialog.name)}>Open</Button>
+        </DialogFooter>
+      </>
+    )
+  }
+
+  // Picker for opening or deleting.
+  const deleting = dialog.mode === 'delete'
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>{deleting ? 'Delete Workspace' : 'Open Workspace'}</DialogTitle>
+        <DialogDescription>{deleting ? 'Choose a workspace to delete.' : 'Choose a workspace to open.'}</DialogDescription>
+      </DialogHeader>
+      {pending ? (
+        <>
+          <p className="text-sm">Delete “{pending}”? This can’t be undone.</p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPending(null)}>
+              Back
+            </Button>
+            <Button variant="destructive" onClick={() => void deleteWorkspace(pending)}>
+              Delete
+            </Button>
+          </DialogFooter>
+        </>
+      ) : workspaces.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No workspaces saved yet.</p>
+      ) : (
+        <div className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
+          {workspaces.map((w: Workspace) => (
+            <Button
+              key={w.name}
+              variant="ghost"
+              className="justify-start font-normal"
+              onClick={() => (deleting ? setPending(w.name) : requestOpenWorkspace(w.name))}
+            >
+              <span className="truncate">{w.name}</span>
+              <span className="ml-auto font-mono text-[11px] text-muted-foreground">{w.tabs.length}</span>
+            </Button>
+          ))}
+        </div>
+      )}
+    </>
   )
 }

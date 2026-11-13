@@ -86,7 +86,7 @@ function EmptyState({ icon, title, detail }: { icon: React.ReactNode; title: str
 
 const MENU: (string | '-')[] = [
   'open', 'editor', 'reveal', '-', 'copy', 'cut', 'paste', '-', 'copy-path', 'copy-name', '-',
-  'rename', 'bulk-rename', 'duplicate', 'move-to', 'compress', 'extract-here', 'extract-to', 'dir-size', 'git-diff', '-', 'new-folder', 'terminal', '-', 'delete',
+  'rename', 'bulk-rename', 'duplicate', 'move-to', 'compress', 'extract-here', 'extract-to', 'dir-size', 'git-diff', 'git-stage', 'git-unstage', 'git-discard', '-', 'new-folder', 'terminal', '-', 'delete',
 ]
 
 function RowMenu() {
@@ -96,7 +96,7 @@ function RowMenu() {
         if (id === '-') return <ContextMenuSeparator key={`sep-${i}`} />
         const cmd = commandById[id]
         const enabled = !cmd.enabled || cmd.enabled()
-        if (!enabled && (id === 'git-diff' || id === 'paste' || id.startsWith('extract-'))) return null
+        if (!enabled && (id.startsWith('git-') || id === 'paste' || id.startsWith('extract-'))) return null
         return (
           <ContextMenuItem
             key={id}
@@ -128,8 +128,13 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
   const setSelection = useExplorer((s) => s.setSelection)
   const openNode = useExplorer((s) => s.openNode)
   const vimMode = useExplorer((s) => s.vimMode)
+  const hideIgnored = useExplorer((s) => s.hideIgnored)
+  const ignoredSet = useMemo(() => new Set(tab.ignored), [tab.ignored])
 
-  const allItems = useMemo(() => displayItems(tab, showHidden, dirSizes), [tab, showHidden, dirSizes])
+  const allItems = useMemo(
+    () => displayItems(tab, showHidden, dirSizes, hideIgnored),
+    [tab, showHidden, dirSizes, hideIgnored],
+  )
   // The quick filter narrows the folder by name while its box is open.
   const items = useMemo(
     () => (tab.filter === null ? allItems : allItems.filter((n) => matchesQuickFilter(n.name, tab.filter ?? ''))),
@@ -447,7 +452,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
                   >
                     <div className="flex min-w-0 items-center gap-2.5 pl-3">
                       <FileIcon node={node} />
-                      <span className={cn('truncate', (node.hidden || mark === 'I') && 'text-dim')}>{node.name}</span>
+                      <span className={cn('truncate', (node.hidden || mark === 'I' || ignoredSet.has(node.path)) && 'text-dim')}>{node.name}</span>
                       {mark && mark !== 'I' && (
                         <span className={cn('shrink-0 font-mono text-[11px] font-medium', GIT_STYLE[mark])} title="git status">
                           {mark}

@@ -56,6 +56,31 @@ export interface KeyPrefs {
   vim_mode: boolean
 }
 
+/** One tab in a saved workspace. Empty strings from older files mean the defaults. */
+export interface WorkspaceTab {
+  /** A folder or archive path, or a smart folder reference (`smart:` then JSON). */
+  path: string
+  view: string
+  sort_col: string
+  sort_dir: string
+  col_path: string[]
+  /** Names of the selected entries in this folder. */
+  selected: string[]
+  split: boolean
+}
+
+export interface Workspace {
+  name: string
+  tabs: WorkspaceTab[]
+  active: number
+  focused_split: boolean
+}
+
+export interface WorkspaceList {
+  restore_on_launch: boolean
+  workspaces: Workspace[]
+}
+
 /** One line of a command's output. `seq` orders lines across the whole run. */
 export interface ShellLine {
   seq: number
@@ -100,7 +125,32 @@ export interface IndexState {
 export interface GitStatus {
   root: string
   branch: string
+  /** Commits the branch has that its upstream lacks, and the reverse. */
+  ahead: number
+  behind: number
   marks: Record<string, string>
+  /** Paths with changes in the index. */
+  staged: string[]
+}
+
+export interface GitDiscard {
+  done: string[]
+  failures: [string, string][]
+}
+
+export interface BlameLine {
+  line: number
+  sha: string
+  author: string
+  /** Author time, Unix seconds. */
+  time: number
+  text: string
+}
+
+export interface GitBlame {
+  lines: BlameLine[]
+  /** The first 2000 lines only. */
+  truncated: boolean
 }
 
 export type Preview =
@@ -410,6 +460,14 @@ export const api = {
 
   gitStatus: (dir: string) => invoke<GitStatus | null>('git_status', { dir }),
   gitDiff: (path: string) => invoke<void>('git_diff', { path }),
+  gitStage: (paths: string[]) => invoke<void>('git_stage', { paths }),
+  gitUnstage: (paths: string[]) => invoke<void>('git_unstage', { paths }),
+  gitDiscard: (paths: string[]) => invoke<GitDiscard>('git_discard', { paths }),
+  /** Resolves to the new commit's summary line. */
+  gitCommit: (dir: string, message: string) => invoke<string>('git_commit', { dir, message }),
+  /** The paths among `paths` that git ignores. */
+  gitIgnored: (dir: string, paths: string[]) => invoke<string[]>('git_ignored', { dir, paths }),
+  gitBlame: (path: string) => invoke<GitBlame>('git_blame', { path }),
 
   preview: (path: string) => invoke<Preview>('preview', { path }),
   contentMatches: (path: string, needle: string) => invoke<ContentMatches>('content_matches', { path, needle }),
@@ -468,6 +526,15 @@ export const api = {
   jumpFolders: (query: string) => invoke<JumpHit[]>('jump_folders', { query }),
   loadKeyPrefs: () => invoke<KeyPrefs>('load_key_prefs'),
   saveKeyPrefs: (prefs: KeyPrefs) => invoke<void>('save_key_prefs', { prefs }),
+
+  loadWorkspaces: () => invoke<WorkspaceList>('load_workspaces'),
+  loadLastSession: () => invoke<Workspace | null>('load_last_session'),
+  /** Resolves true when a workspace of the same name was replaced. */
+  saveWorkspace: (workspace: Workspace) => invoke<boolean>('save_workspace', { workspace }),
+  saveLastSession: (workspace: Workspace) => invoke<void>('save_last_session', { workspace }),
+  deleteWorkspace: (name: string) => invoke<boolean>('delete_workspace', { name }),
+  setRestoreOnLaunch: (on: boolean) => invoke<void>('set_restore_on_launch', { on }),
+  resolveRestoreDirs: (paths: string[]) => invoke<string[]>('resolve_restore_dirs', { paths }),
 
   planShell: (template: string, paths: string[], dir: string) =>
     invoke<string[]>('plan_shell', { template, paths, dir }),

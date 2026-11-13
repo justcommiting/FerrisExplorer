@@ -9,7 +9,7 @@ import { BulkRenameDialog, CommandPalette, DeleteDialog, PromptDialog, QuickOpen
 import { ConflictDialog, OperationsPanel } from '@/components/Operations'
 import { ShellPanel, ShellRunDialog } from '@/components/ShellPanel'
 import { SpaceUsage } from '@/components/SpaceUsage'
-import { Sidebar } from '@/components/Sidebar'
+import { Sidebar, WorkspaceDialogs } from '@/components/Sidebar'
 import { StatusBar } from '@/components/StatusBar'
 import { TabBar } from '@/components/TabBar'
 import { Toolbar } from '@/components/Toolbar'
@@ -72,6 +72,7 @@ export default function App() {
       <DuplicateFinder />
       <CompareFolders />
       <ShellRunDialog />
+      <WorkspaceDialogs />
       <OperationsPanel />
       <ConflictDialog />
       <Toaster position="bottom-right" />

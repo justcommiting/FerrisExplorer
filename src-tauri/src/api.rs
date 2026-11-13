@@ -914,7 +914,13 @@ pub struct GitStatus {
     branch: String,
     /// Path → one-letter badge (M, +, U, I, D).
     marks: HashMap<PathBuf, &'static str>,
+    ahead: u32,
+    behind: u32,
+    /// Paths with changes in the index, for the commit dialog.
+    staged: Vec<PathBuf>,
 }
+
+const GIT_IN_ARCHIVE: &str = "Git actions don't apply inside an archive, which is read-only";
 
 #[tauri::command]
 pub async fn git_status(dir: PathBuf) -> CmdResult<Option<GitStatus>> {
@@ -926,6 +932,9 @@ pub async fn git_status(dir: PathBuf) -> CmdResult<Option<GitStatus>> {
         Ok(crate::git::query(&dir).map(|info| GitStatus {
             root: info.root,
             branch: info.branch,
+            ahead: info.ahead,
+            behind: info.behind,
+            staged: info.staged,
             marks: info
                 .marks
                 .into_iter()
@@ -939,6 +948,75 @@ pub async fn git_status(dir: PathBuf) -> CmdResult<Option<GitStatus>> {
 #[tauri::command]
 pub async fn git_diff(path: PathBuf) -> CmdResult<()> {
     blocking(move || crate::git::open_diff(&path).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn git_stage(paths: Vec<PathBuf>) -> CmdResult<()> {
+    blocking(move || {
+        if crate::archive::any_inside(&paths) {
+            return Err(GIT_IN_ARCHIVE.into());
+        }
+        crate::git::stage(&paths)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn git_unstage(paths: Vec<PathBuf>) -> CmdResult<()> {
+    blocking(move || {
+        if crate::archive::any_inside(&paths) {
+            return Err(GIT_IN_ARCHIVE.into());
+        }
+        crate::git::unstage(&paths)
+    })
+    .await
+}
+
+/// Revert files to their index version. Each file is copied to the Trash first.
+#[tauri::command]
+pub async fn git_discard(paths: Vec<PathBuf>) -> CmdResult<crate::git::Discarded> {
+    blocking(move || {
+        if crate::archive::any_inside(&paths) {
+            return Err(GIT_IN_ARCHIVE.into());
+        }
+        Ok(crate::git::discard(&recycle::OsTrasher, &paths))
+    })
+    .await
+}
+
+/// Commit the index with `message`. This runs the repository's commit hooks. It never pushes or amends.
+#[tauri::command]
+pub async fn git_commit(dir: PathBuf, message: String) -> CmdResult<String> {
+    blocking(move || {
+        if crate::archive::any_inside(std::slice::from_ref(&dir)) {
+            return Err(GIT_IN_ARCHIVE.into());
+        }
+        crate::git::commit(&dir, &message)
+    })
+    .await
+}
+
+/// Which of `paths` git ignores. One call per listing, not one per file.
+#[tauri::command]
+pub async fn git_ignored(dir: PathBuf, paths: Vec<PathBuf>) -> CmdResult<Vec<PathBuf>> {
+    blocking(move || {
+        if crate::archive::any_inside(std::slice::from_ref(&dir)) {
+            return Ok(Vec::new());
+        }
+        crate::git::ignored_among(&dir, &paths)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn git_blame(path: PathBuf) -> CmdResult<crate::git::Blame> {
+    blocking(move || {
+        if crate::archive::any_inside(std::slice::from_ref(&path)) {
+            return Err(GIT_IN_ARCHIVE.into());
+        }
+        crate::git::blame(&path)
+    })
+    .await
 }
 
 // ── Preview ───────────────────────────────────────────────────────────────
@@ -1508,6 +1586,98 @@ pub async fn save_key_prefs(prefs: crate::persistence::KeyPrefs) -> CmdResult<()
     blocking(move || {
         crate::persistence::KeyPrefsStore::save(&prefs);
         Ok(())
+    })
+    .await
+}
+
+// ── Workspaces ────────────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct WorkspaceList {
+    restore_on_launch: bool,
+    workspaces: Vec<crate::persistence::Workspace>,
+}
+
+#[tauri::command]
+pub async fn load_workspaces() -> CmdResult<WorkspaceList> {
+    blocking(|| {
+        let file = crate::persistence::WorkspacesStore::load();
+        Ok(WorkspaceList {
+            restore_on_launch: file.restore_on_launch,
+            workspaces: crate::persistence::listed(&file.workspaces),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_last_session() -> CmdResult<Option<crate::persistence::Workspace>> {
+    blocking(|| {
+        let file = crate::persistence::WorkspacesStore::load();
+        Ok(crate::persistence::last_session(&file.workspaces))
+    })
+    .await
+}
+
+/// Save a named workspace. Returns true when it replaced one of the same name.
+#[tauri::command]
+pub async fn save_workspace(mut workspace: crate::persistence::Workspace) -> CmdResult<bool> {
+    blocking(move || {
+        workspace.name = crate::persistence::checked_name(&workspace.name)?;
+        crate::persistence::WorkspacesStore::modify(|f| {
+            crate::persistence::upsert(&mut f.workspaces, workspace)
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Autosave the current layout as the hidden last session.
+#[tauri::command]
+pub async fn save_last_session(mut workspace: crate::persistence::Workspace) -> CmdResult<()> {
+    blocking(move || {
+        workspace.name = crate::persistence::LAST_SESSION.to_string();
+        crate::persistence::WorkspacesStore::modify(|f| {
+            crate::persistence::upsert(&mut f.workspaces, workspace)
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Delete a named workspace. Returns true when one was removed.
+#[tauri::command]
+pub async fn delete_workspace(name: String) -> CmdResult<bool> {
+    blocking(move || {
+        crate::persistence::WorkspacesStore::modify(|f| {
+            crate::persistence::remove(&mut f.workspaces, &name)
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_restore_on_launch(on: bool) -> CmdResult<()> {
+    blocking(move || {
+        crate::persistence::WorkspacesStore::modify(|f| f.restore_on_launch = on)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// For each saved folder, the folder to open instead when it no longer exists.
+/// Falls back to the home folder when nothing up the path exists.
+#[tauri::command]
+pub async fn resolve_restore_dirs(paths: Vec<PathBuf>) -> CmdResult<Vec<PathBuf>> {
+    blocking(move || {
+        let home = crate::sys::get_home_dir();
+        Ok(paths
+            .iter()
+            .map(|p| crate::persistence::nearest_existing_dir(p).unwrap_or_else(|| home.clone()))
+            .collect())
     })
     .await
 }

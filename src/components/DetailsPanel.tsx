@@ -5,7 +5,7 @@ import type { LanguageFn } from 'highlight.js'
 import { toast } from 'sonner'
 
 import { FileIcon } from '@/components/FileIcon'
-import { api, errorText, type ContentMatches, type Preview, type VNode } from '@/lib/api'
+import { api, errorText, type ContentMatches, type GitBlame, type Preview, type VNode } from '@/lib/api'
 import { basename, formatFullDate, formatSize, kindLabel } from '@/lib/format'
 import { filterValue } from '@/lib/query'
 import { cn } from '@/lib/utils'
@@ -308,10 +308,56 @@ export function PreviewView({ path }: { path: string }) {
   )
 }
 
+/** Blame runs only when asked: it is one git call for the file, not a per-line one. */
+function BlameView({ path }: { path: string }) {
+  const [state, setState] = useState<{ path: string; data: GitBlame | string | null }>({ path, data: null })
+
+  useEffect(() => {
+    let live = true
+    api
+      .gitBlame(path)
+      .then((data) => live && setState({ path, data }))
+      .catch((e) => live && setState({ path, data: errorText(e) }))
+    return () => {
+      live = false
+    }
+  }, [path])
+
+  const box = 'min-h-40 flex-1 overflow-auto rounded-md border bg-field'
+  const cur = state.path === path ? state.data : null
+  if (cur === null) {
+    return (
+      <div className={cn(box, 'grid place-items-center')}>
+        <Loader2 className="size-4 animate-spin text-muted-foreground" />
+      </div>
+    )
+  }
+  if (typeof cur === 'string') {
+    return <div className={cn(box, 'grid place-items-center p-3 text-center text-xs text-dim')}>{cur}</div>
+  }
+  return (
+    <div className={cn(box, 'py-2 font-mono text-[11px] leading-[1.6]')}>
+      {cur.lines.map((l) => (
+        <div key={l.line} className="flex gap-2 px-2 whitespace-pre">
+          <span className="w-8 shrink-0 text-right text-dim">{l.line}</span>
+          <span className="w-16 shrink-0 text-git-modified" title="Commit">{l.sha.slice(0, 8)}</span>
+          <span className="w-24 shrink-0 truncate text-muted-foreground" title={l.author}>{l.author}</span>
+          <span className="w-20 shrink-0 text-muted-foreground" title="Author date">
+            {l.time > 0 ? new Date(l.time * 1000).toISOString().slice(0, 10) : ''}
+          </span>
+          <span className="selectable text-[#D8D5CE]">{l.text}</span>
+        </div>
+      ))}
+      {cur.truncated && <div className="px-2 text-dim">… first 2000 lines only</div>}
+    </div>
+  )
+}
+
 export function DetailsPanel() {
   const tab = useExplorer((s) => s.activeTab())
   const dirSizes = useExplorer((s) => s.dirSizes)
   const calculateDirSizes = useExplorer((s) => s.calculateDirSizes)
+  const [blame, setBlame] = useState(false)
 
   const nodes = useMemo(() => {
     const pool = tab.activeQuery !== null ? tab.results : tab.items
@@ -394,12 +440,15 @@ export function DetailsPanel() {
                 ['Path', <span className="font-mono text-[11.5px]">{n.path}</span>],
               ]}
             />
-            {!n.is_dir && <PreviewView key={n.path} path={n.path} />}
+            {!n.is_dir && (blame && tab.git ? <BlameView key={n.path} path={n.path} /> : <PreviewView key={n.path} path={n.path} />)}
             {!n.is_dir && contentNeedle && <ContentMatchesView path={n.path} needle={contentNeedle} />}
             <div className="flex flex-wrap gap-2">
               <ActionButton primary onClick={() => void st().openNode(n)}>Open</ActionButton>
               <ActionButton onClick={() => void st().duplicateSelection()}>Duplicate</ActionButton>
               <ActionButton onClick={() => void st().compressSelection()}>Compress</ActionButton>
+              {tab.git && !n.is_dir && (
+                <ActionButton onClick={() => setBlame(!blame)}>{blame ? 'Hide blame' : 'Blame'}</ActionButton>
+              )}
             </div>
           </>
         )
