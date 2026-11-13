@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::desktop::rename_without_clobbering;
+use crate::desktop::{is_same_entry, rename_without_clobbering};
 
 /// How a batch ended. After a failure the batch has been rolled back, so
 /// `done` is empty and `stranded` lists anything the rollback could not restore.
@@ -110,20 +110,13 @@ fn check_batch(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let moving: Vec<&(PathBuf, PathBuf)> = pairs.iter().filter(|(f, t)| f != t).collect();
     for (_, to) in &moving {
         if std::fs::symlink_metadata(to).is_ok() {
-            let vacated = moving.iter().any(|(f, _)| same_entry(f, to));
+            let vacated = moving.iter().any(|(f, _)| is_same_entry(f, to));
             if !vacated {
                 return Err(format!("{} already exists", to.display()));
             }
         }
     }
     Ok(())
-}
-
-fn same_entry(a: &Path, b: &Path) -> bool {
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(x), Ok(y)) if x == y
-    )
 }
 
 /// A name in `dir` that nothing occupies yet.
@@ -243,6 +236,47 @@ mod tests {
 
     fn read(p: &Path) -> Vec<u8> {
         std::fs::read(p).unwrap()
+    }
+
+    /// Whether the temp folder ignores case, probed with a real file.
+    fn case_insensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("ci_probe.txt"), b"x").unwrap();
+        dir.join("CI_PROBE.TXT").exists()
+    }
+
+    #[test]
+    fn a_case_only_rename_in_a_batch_works() {
+        let tmp = TempDir::new("bulk_case");
+        if !case_insensitive(tmp.path()) {
+            eprintln!("skipped: temp dir is case-sensitive");
+            return;
+        }
+        let a = tmp.file("a.txt", b"a");
+        let pairs = vec![(a.clone(), tmp.path().join("A.txt"))];
+        run(&pairs).unwrap();
+        assert!(names(tmp.path()).contains(&"A.txt".to_string()));
+        assert_eq!(read(&tmp.path().join("A.txt")), b"a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_renamed_onto_its_target_is_refused_in_a_batch() {
+        let tmp = TempDir::new("bulk_symlink");
+        let t = tmp.file("t.txt", b"precious");
+        let l = tmp.path().join("l");
+        std::os::unix::fs::symlink(&t, &l).unwrap();
+        let x = tmp.file("x.txt", b"x");
+        let pairs = vec![
+            (x.clone(), tmp.path().join("y.txt")),
+            (l.clone(), t.clone()),
+        ];
+        assert!(run(&pairs).is_err());
+        assert_eq!(read(&t), b"precious");
+        assert_eq!(read(&x), b"x");
+        assert!(std::fs::symlink_metadata(&l)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
