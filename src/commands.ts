@@ -49,6 +49,20 @@ async function copyText(text: string, what: string) {
   }
 }
 
+/** Opens Run Command on Selection for the active tab's selection. */
+function openShellInput() {
+  const t = tab()
+  if (t.archive) {
+    toast.error("Commands can't run inside an archive, which is read-only")
+    return
+  }
+  if (t.selected.length === 0) {
+    toast('Select one or more files first')
+    return
+  }
+  s().openShell({ tabId: t.id, dir: t.dir, paths: [...t.selected] })
+}
+
 export const commands: Command[] = [
   // Navigate
   { id: 'location', label: 'Go to Path…', keywords: 'location address bar', shortcut: `${mod}L`, group: 'Navigate', run: () => s().requestFocus('location') },
@@ -87,6 +101,8 @@ export const commands: Command[] = [
   { id: 'reveal', label: isMac ? 'Show in Finder' : 'Show in Explorer', keywords: 'reveal file manager', group: 'File', enabled: writable, run: () => void api.revealPath(tab().selected[0] ?? tab().dir) },
   { id: 'terminal', label: 'Open Terminal Here', keywords: 'shell console', shortcut: `${mod}⇧T`, group: 'File', enabled: writable, run: () => void api.openTerminal(tab().dir) },
   { id: 'editor', label: 'Open in Editor', keywords: 'edit code', group: 'File', enabled: () => single() && writable(), run: () => void api.openInEditor(tab().selected[0]) },
+  { id: 'shell-run', label: 'Run Command on Selection…', keywords: 'shell command script exec execute each file batch xargs pipe', shortcut: `${mod}⇧R`, group: 'File', run: () => openShellInput() },
+  { id: 'shell-output', label: 'Show Command Output', keywords: 'shell command panel log last run', group: 'File', enabled: () => s().shellRun !== null, run: () => s().set({ shellPanelOpen: true }) },
 
   // Clipboard
   { id: 'extract-here', label: 'Extract Here', keywords: 'unzip decompress archive', group: 'File', enabled: singleArchive, run: () => {
@@ -111,6 +127,8 @@ export const commands: Command[] = [
       const pool = t.activeQuery !== null ? t.results : t.items.filter((n) => st.showHidden || !n.hidden)
       st.setSelection(pool.map((n) => n.path), null)
     } },
+  { id: 'view-list', label: 'Show as List', keywords: 'list view rows table layout', group: 'View', enabled: () => tab().view === 'columns', run: () => s().setView('list') },
+  { id: 'view-columns', label: 'Show as Columns', keywords: 'columns miller finder browse layout tree', group: 'View', enabled: () => tab().view !== 'columns' && !tab().smart && tab().activeQuery === null, run: () => s().setView('columns') },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
   { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },
   { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', enabled: () => !tab().archive, run: () => {

@@ -7,6 +7,7 @@ import { DuplicateFinder } from '@/components/DuplicateFinder'
 import { FileList } from '@/components/FileList'
 import { BulkRenameDialog, CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
 import { ConflictDialog, OperationsPanel } from '@/components/Operations'
+import { ShellPanel, ShellRunDialog } from '@/components/ShellPanel'
 import { SpaceUsage } from '@/components/SpaceUsage'
 import { Sidebar } from '@/components/Sidebar'
 import { StatusBar } from '@/components/StatusBar'
@@ -59,6 +60,7 @@ export default function App() {
           </div>
           {showDetails && <DetailsPanel />}
         </div>
+        <ShellPanel />
         <StatusBar />
       </div>
       <CommandPalette />
@@ -69,6 +71,7 @@ export default function App() {
       <SpaceUsage />
       <DuplicateFinder />
       <CompareFolders />
+      <ShellRunDialog />
       <OperationsPanel />
       <ConflictDialog />
       <Toaster position="bottom-right" />

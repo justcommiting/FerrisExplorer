@@ -56,6 +56,34 @@ export interface KeyPrefs {
   vim_mode: boolean
 }
 
+/** One line of a command's output. `seq` orders lines across the whole run. */
+export interface ShellLine {
+  seq: number
+  err: boolean
+  text: string
+}
+
+export interface ShellLinesEvent {
+  run: number
+  inv: number
+  /** Lines below this sequence number were dropped on the Rust side and should be dropped here too. */
+  first_seq: number
+  lines: ShellLine[]
+}
+
+export interface ShellExitEvent {
+  run: number
+  inv: number
+  code: number | null
+  cancelled: boolean
+}
+
+export interface ShellDoneEvent {
+  run: number
+  cancelled: boolean
+  stopped: boolean
+}
+
 export interface Settings {
   favorites: string[]
   saved_searches: SavedSearch[]
@@ -78,7 +106,13 @@ export interface GitStatus {
 export type Preview =
   | { kind: 'none' }
   | { kind: 'text'; lines: string[]; truncated: boolean }
+  | { kind: 'code'; language: string; lines: string[]; truncated: boolean }
+  | { kind: 'markdown'; text: string; truncated: boolean }
   | { kind: 'image'; data_url: string }
+  | { kind: 'video'; data_url: string }
+  | { kind: 'audio'; data_url: string }
+  /** The first 4 KiB of a binary file. `size` is the whole file's size. */
+  | { kind: 'hex'; bytes: number[]; size: number }
 
 /** One line that matched a `content:` search, split around the match. */
 export interface ContentSnippet {
@@ -434,6 +468,15 @@ export const api = {
   jumpFolders: (query: string) => invoke<JumpHit[]>('jump_folders', { query }),
   loadKeyPrefs: () => invoke<KeyPrefs>('load_key_prefs'),
   saveKeyPrefs: (prefs: KeyPrefs) => invoke<void>('save_key_prefs', { prefs }),
+
+  planShell: (template: string, paths: string[], dir: string) =>
+    invoke<string[]>('plan_shell', { template, paths, dir }),
+  /** Starts a run under the id the client picked. Resolves to the command lines that will run. */
+  startShell: (runId: number, template: string, paths: string[], dir: string, stopOnError: boolean) =>
+    invoke<string[]>('start_shell', { runId, template, paths, dir, stopOnError }),
+  cancelShell: () => invoke<void>('cancel_shell'),
+  loadShellHistory: () => invoke<string[]>('load_shell_history'),
+  pushShellHistory: (command: string) => invoke<string[]>('push_shell_history', { command }),
 }
 
 export const events = {
@@ -461,6 +504,12 @@ export const events = {
     listen<SyncProgress>('sync-progress', (e) => cb(e.payload)),
   onSyncDone: (cb: (e: SyncDone) => void): Promise<UnlistenFn> =>
     listen<SyncDone>('sync-done', (e) => cb(e.payload)),
+  onShellLines: (cb: (e: ShellLinesEvent) => void): Promise<UnlistenFn> =>
+    listen<ShellLinesEvent>('shell-lines', (e) => cb(e.payload)),
+  onShellExit: (cb: (e: ShellExitEvent) => void): Promise<UnlistenFn> =>
+    listen<ShellExitEvent>('shell-exit', (e) => cb(e.payload)),
+  onShellDone: (cb: (e: ShellDoneEvent) => void): Promise<UnlistenFn> =>
+    listen<ShellDoneEvent>('shell-done', (e) => cb(e.payload)),
 }
 
 /** Tauri rejects with the command's error string. */

@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { FolderOpen, GitBranch, Loader2 } from 'lucide-react'
+import type { MarkdownIt } from 'markdown-it'
+import type { LanguageFn } from 'highlight.js'
+import { toast } from 'sonner'
 
 import { FileIcon } from '@/components/FileIcon'
-import { api, type ContentMatches, type Preview, type VNode } from '@/lib/api'
+import { api, errorText, type ContentMatches, type Preview, type VNode } from '@/lib/api'
 import { basename, formatFullDate, formatSize, kindLabel } from '@/lib/format'
 import { filterValue } from '@/lib/query'
 import { cn } from '@/lib/utils'
@@ -89,6 +92,142 @@ function ContentMatchesView({ path, needle }: { path: string; needle: string }) 
   )
 }
 
+/**
+ * Each language is its own chunk, fetched the first time a file needs it. The
+ * highlighter and the Markdown renderer are lazy for the same reason.
+ */
+const LANGUAGES: Record<string, () => Promise<{ default: LanguageFn }>> = {
+  rust: () => import('highlight.js/lib/languages/rust'),
+  python: () => import('highlight.js/lib/languages/python'),
+  javascript: () => import('highlight.js/lib/languages/javascript'),
+  typescript: () => import('highlight.js/lib/languages/typescript'),
+  json: () => import('highlight.js/lib/languages/json'),
+  css: () => import('highlight.js/lib/languages/css'),
+  xml: () => import('highlight.js/lib/languages/xml'),
+  yaml: () => import('highlight.js/lib/languages/yaml'),
+  ini: () => import('highlight.js/lib/languages/ini'),
+  bash: () => import('highlight.js/lib/languages/bash'),
+  dos: () => import('highlight.js/lib/languages/dos'),
+  powershell: () => import('highlight.js/lib/languages/powershell'),
+  c: () => import('highlight.js/lib/languages/c'),
+  cpp: () => import('highlight.js/lib/languages/cpp'),
+  go: () => import('highlight.js/lib/languages/go'),
+  java: () => import('highlight.js/lib/languages/java'),
+}
+
+/** HTML with highlight.js classes, or null when the language is not one we ship. Its output escapes the code. */
+async function highlightCode(code: string, language: string): Promise<string | null> {
+  const load = LANGUAGES[language]
+  if (!load) return null
+  const [{ default: hljs }] = await Promise.all([
+    import('highlight.js/lib/core'),
+    import('highlight.js/styles/github-dark.css'),
+  ])
+  if (!hljs.getLanguage(language)) hljs.registerLanguage(language, (await load()).default)
+  return hljs.highlight(code, { language, ignoreIllegals: true }).value
+}
+
+let markdownPromise: Promise<MarkdownIt> | null = null
+
+/** A Markdown renderer with raw HTML off, so the output is text and markup we wrote, never a script. */
+function markdownRenderer() {
+  markdownPromise ??= import('markdown-it').then(({ default: MarkdownIt }) => {
+    const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
+    // The webview cannot load remote or relative images, so an image shows its alt text.
+    md.renderer.rules.image = (tokens, idx) => md.utils.escapeHtml(tokens[idx].content)
+    // Only web and mail links are rendered as links. Anything else stays text.
+    md.validateLink = (url) => /^(https?:|mailto:)/i.test(url.trim())
+    return md
+  })
+  return markdownPromise
+}
+
+function CodeView({ box, language, lines, truncated }: { box: string; language: string; lines: string[]; truncated: boolean }) {
+  const text = lines.join('\n')
+  const [state, setState] = useState<{ text: string; language: string; html: string | null } | null>(null)
+
+  useEffect(() => {
+    let live = true
+    highlightCode(text, language)
+      .then((html) => live && setState({ text, language, html }))
+      .catch(() => live && setState({ text, language, html: null }))
+    return () => {
+      live = false
+    }
+  }, [text, language])
+
+  const html = state && state.text === text && state.language === language ? state.html : null
+  const cls = cn(box, 'selectable m-0 p-3 font-mono text-xs leading-[1.6] whitespace-pre text-[#D8D5CE]')
+  return (
+    <pre className={cls}>
+      {html === null ? <code>{text}</code> : <code dangerouslySetInnerHTML={{ __html: html }} />}
+      {truncated && <span className="block text-dim">…</span>}
+    </pre>
+  )
+}
+
+/** A link click opens in the default app or browser, never inside the webview. */
+function openMarkdownLink(e: React.MouseEvent) {
+  const link = (e.target as HTMLElement).closest('a')
+  if (!link) return
+  e.preventDefault()
+  const href = link.getAttribute('href') ?? ''
+  if (!/^(https?:|mailto:)/i.test(href)) return
+  api.openPath(href).catch((err) => toast.error('Could not open link', { description: errorText(err) }))
+}
+
+function MarkdownView({ box, text, truncated }: { box: string; text: string; truncated: boolean }) {
+  const [state, setState] = useState<{ text: string; html: string } | null>(null)
+
+  useEffect(() => {
+    let live = true
+    markdownRenderer()
+      .then((md) => live && setState({ text, html: md.render(text) }))
+      .catch(() => live && setState({ text, html: '<p>This file could not be rendered.</p>' }))
+    return () => {
+      live = false
+    }
+  }, [text])
+
+  const html = state && state.text === text ? state.html : null
+  return (
+    <div className={cn(box, 'p-3 text-[13px] leading-relaxed text-[#D8D5CE] [&_a]:text-primary [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:pl-3 [&_blockquote]:text-muted-foreground [&_code]:rounded [&_code]:bg-accent [&_code]:px-1 [&_code]:font-mono [&_code]:text-[11.5px] [&_h1]:mb-2 [&_h1]:text-base [&_h1]:font-semibold [&_h2]:mb-2 [&_h2]:text-[14px] [&_h2]:font-semibold [&_h3]:mb-1 [&_h3]:font-semibold [&_li]:ml-4 [&_li]:list-disc [&_ol_li]:list-decimal [&_p]:my-2 [&_pre]:overflow-auto [&_pre]:rounded [&_pre]:bg-accent [&_pre]:p-2 [&_pre]:font-mono [&_pre]:text-[11.5px]')}>
+      {html === null ? (
+        <Loader2 className="size-4 animate-spin text-muted-foreground" />
+      ) : (
+        // Rendered with html:false, so the markup is ours. Links are caught by openMarkdownLink.
+        // eslint-disable-next-line react/no-danger
+        <div onClick={openMarkdownLink} dangerouslySetInnerHTML={{ __html: html }} />
+      )}
+      {truncated && <div className="text-dim">…</div>}
+    </div>
+  )
+}
+
+/** Hex and ASCII side by side, 16 bytes a row. `bytes` is already capped by the backend. */
+function HexView({ box, bytes, size }: { box: string; bytes: number[]; size: number }) {
+  const rows: number[][] = []
+  for (let i = 0; i < bytes.length; i += 16) rows.push(bytes.slice(i, i + 16))
+  return (
+    <div className={cn(box, 'selectable p-3 font-mono text-[11px] leading-[1.6] text-[#D8D5CE]')}>
+      {rows.map((row, i) => {
+        const cells = Array.from({ length: 16 }, (_, k) => (k < row.length ? row[k].toString(16).padStart(2, '0') : '  '))
+        const ascii = row.map((b) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.')).join('')
+        return (
+          <div key={i} className="flex gap-3 whitespace-pre">
+            <span className="text-dim">{(i * 16).toString(16).padStart(8, '0')}</span>
+            <span>{cells.slice(0, 8).join(' ')}  {cells.slice(8).join(' ')}</span>
+            <span className="text-muted-foreground">{ascii}</span>
+          </div>
+        )
+      })}
+      <div className="mt-2 font-sans text-[11px] text-dim">
+        First {bytes.length.toLocaleString()} of {size.toLocaleString()} bytes
+      </div>
+    </div>
+  )
+}
+
 function ActionButton({ primary, onClick, children }: { primary?: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
@@ -103,7 +242,7 @@ function ActionButton({ primary, onClick, children }: { primary?: boolean; onCli
   )
 }
 
-function PreviewView({ path }: { path: string }) {
+export function PreviewView({ path }: { path: string }) {
   const [state, setState] = useState<{ path: string; preview: Preview | null }>({ path, preview: null })
 
   useEffect(() => {
@@ -140,6 +279,29 @@ function PreviewView({ path }: { path: string }) {
         {p.truncated && <span className="block text-dim">…</span>}
       </pre>
     )
+  }
+  if (p.kind === 'code') {
+    return <CodeView box={box} language={p.language} lines={p.lines} truncated={p.truncated} />
+  }
+  if (p.kind === 'markdown') {
+    return <MarkdownView box={box} text={p.text} truncated={p.truncated} />
+  }
+  if (p.kind === 'video') {
+    return (
+      <div className={cn(box, 'grid place-items-center p-2')}>
+        <video controls preload="metadata" src={p.data_url} className="max-h-72 w-full rounded" />
+      </div>
+    )
+  }
+  if (p.kind === 'audio') {
+    return (
+      <div className={cn(box, 'grid place-items-center p-3')}>
+        <audio controls preload="metadata" src={p.data_url} className="w-full" />
+      </div>
+    )
+  }
+  if (p.kind === 'hex') {
+    return <HexView box={box} bytes={p.bytes} size={p.size} />
   }
   return (
     <div className={cn(box, 'grid place-items-center text-xs text-dim')}>No preview for this file type</div>

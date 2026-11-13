@@ -20,6 +20,10 @@ import {
   type RenameOutcome,
   type SavedSearch,
   type SearchEvent,
+  type ShellDoneEvent,
+  type ShellExitEvent,
+  type ShellLine,
+  type ShellLinesEvent,
   type SyncDone,
   type SyncOutcome,
   type SyncProgress,
@@ -33,6 +37,8 @@ import { isRedoable, PartialChangeError, reverseChange, replayChange, type UndoE
 
 export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
 export type SortDir = 'asc' | 'desc'
+/** How a folder's items are laid out: one list, or Finder-style columns. */
+export type ViewMode = 'list' | 'columns'
 
 /** A saved search opened as a folder. It stays live while it is open. */
 export interface SmartFolder {
@@ -74,6 +80,13 @@ export interface Tab {
   smart: SmartFolder | null
   /** The quick filter's text while its box is open, else null. Narrows the listing by name. */
   filter: string | null
+  /** The folder layout. Smart folders and searches always show the list. */
+  view: ViewMode
+  /**
+   * Columns view: the folders opened after `dir`. Column k lists `dir` for k=0,
+   * else `colPath[k-1]`; the row for `colPath[k]` is selected in column k.
+   */
+  colPath: string[]
 }
 
 export type Prompt =
@@ -89,6 +102,34 @@ export type Prompt =
 export type DirSize = number | 'pending' | 'failed'
 export type Pane = 'primary' | 'split'
 export type FocusTarget = 'location' | 'search' | 'list' | 'filter'
+
+/** Run Command on Selection: what the input was opened for. */
+export interface ShellTarget {
+  tabId: number
+  dir: string
+  paths: string[]
+  /** Counts openings, so the dialog starts fresh each time it opens. */
+  opened: number
+}
+
+export interface ShellInvocation {
+  command: string
+  /** 'pending' runs have not started yet; 'skipped' ones never ran. */
+  status: 'pending' | 'running' | 'ok' | 'failed' | 'cancelled' | 'skipped'
+  code: number | null
+}
+
+export interface ShellRunView {
+  id: number
+  tabId: number
+  stopOnError: boolean
+  status: 'running' | 'done' | 'cancelled' | 'stopped'
+  invocations: ShellInvocation[]
+  /** Output in arrival order. `inv` is the invocation index the line came from. */
+  lines: (ShellLine & { inv: number })[]
+  /** Lines below this sequence number were dropped to keep the output small. */
+  firstSeq: number
+}
 
 interface State {
   ready: boolean
@@ -161,6 +202,11 @@ interface State {
   syncProgress: SyncProgress | null
   syncOutcome: SyncOutcome | null
   syncError: string | null
+  /** Run Command on Selection: the target while its input is open, saved commands, and the output panel. */
+  shellTarget: ShellTarget | null
+  shellHistory: string[]
+  shellPanelOpen: boolean
+  shellRun: ShellRunView | null
   prompt: Prompt | null
   confirmDelete: string[] | null
   /** The items the bulk rename dialog is open for. */
@@ -270,6 +316,15 @@ interface Actions {
   runCompareSync(): Promise<void>
   cancelCompareSync(): void
   onSyncProgress(p: SyncProgress): void
+  openShell(target: Omit<ShellTarget, 'opened'>): void
+  closeShell(): void
+  /** Starts the run. Throws, leaving the input open, if the command can't run. */
+  runShell(template: string, stopOnError: boolean): Promise<void>
+  cancelShell(): void
+  closeShellPanel(): void
+  onShellLines(e: ShellLinesEvent): void
+  onShellExit(e: ShellExitEvent): void
+  onShellDone(e: ShellDoneEvent): void
   onSyncDone(d: SyncDone): void
   refreshGit(tabId?: number): Promise<void>
   syncWatches(): void
@@ -277,6 +332,10 @@ interface Actions {
   setVimMode(on: boolean): void
   /** Open the quick filter on the focused folder and move focus into its box. */
   openQuickFilter(): void
+  /** Switch a tab between the list and the columns view. Defaults to the focused tab. */
+  setView(view: ViewMode, tabId?: number): void
+  /** Columns view: select a row in column `col`. Opening a folder opens the column after it; a file closes the columns after its own. */
+  selectColumnRow(tabId: number, col: number, path: string, isDir: boolean): void
 }
 
 // Every window has its own store, but search and cancel are keyed by tab id
@@ -292,6 +351,17 @@ declare global {
 
 /** Folder sizes kept before old entries are dropped. */
 const DIR_SIZE_CAP = 5000
+
+/** Run ids are picked here, so output that arrives before start_shell returns still matches. */
+let shellRunSeq = 0
+let shellOpenSeq = 0
+
+function setInvocation(list: ShellInvocation[], inv: number, patch: Partial<ShellInvocation>): ShellInvocation[] {
+  const next = [...list]
+  while (next.length <= inv) next.push({ command: '', status: 'pending', code: null })
+  next[inv] = { ...next[inv], ...patch }
+  return next
+}
 /** Changes kept for undo. */
 const UNDO_LIMIT = 100
 /** Serialises undo and redo: each one reads and rewrites the stacks. */
@@ -358,6 +428,8 @@ function makeTab(dir: string): Tab {
     archive: null,
     smart: null,
     filter: null,
+    view: 'list',
+    colPath: [],
   }
 }
 
@@ -455,6 +527,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   syncProgress: null,
   syncOutcome: null,
   syncError: null,
+  shellTarget: null,
+  shellHistory: [],
+  shellPanelOpen: false,
+  shellRun: null,
   prompt: null,
   confirmDelete: null,
   bulkRename: null,
@@ -622,6 +698,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         anchor: null,
         cursor: null,
         filter: null,
+        colPath: [],
       }
     })
     get().syncWatches()
@@ -1425,6 +1502,99 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     await get().refresh(t.id)
   },
 
+  openShell(target) {
+    shellOpenSeq += 1
+    set({ shellTarget: { ...target, opened: shellOpenSeq } })
+    api
+      .loadShellHistory()
+      .then((shellHistory) => set({ shellHistory }))
+      .catch(() => undefined)
+  },
+
+  closeShell() {
+    set({ shellTarget: null })
+  },
+
+  async runShell(template, stopOnError) {
+    const target = get().shellTarget
+    if (!target) return
+    const prev = get().shellRun
+    if (prev?.status === 'running') throw new Error('A command is already running. Cancel it first.')
+    shellRunSeq += 1
+    const id = shellRunSeq
+    set({
+      shellRun: { id, tabId: target.tabId, stopOnError, status: 'running', invocations: [], lines: [], firstSeq: 0 },
+      shellPanelOpen: true,
+    })
+    try {
+      const commands = await api.startShell(id, template, target.paths, target.dir, stopOnError)
+      set((st) => {
+        if (st.shellRun?.id !== id) return {}
+        let invocations = st.shellRun.invocations
+        commands.forEach((command, i) => {
+          invocations = setInvocation(invocations, i, { command })
+        })
+        return { shellRun: { ...st.shellRun, invocations } }
+      })
+    } catch (e) {
+      // Nothing started, so the panel goes back to whatever it showed before.
+      set({ shellRun: prev, shellPanelOpen: prev !== null })
+      throw e
+    }
+    set({ shellTarget: null })
+    api
+      .pushShellHistory(template)
+      .then((shellHistory) => set({ shellHistory }))
+      .catch(() => undefined)
+  },
+
+  cancelShell() {
+    void api.cancelShell()
+  },
+
+  closeShellPanel() {
+    set({ shellPanelOpen: false })
+  },
+
+  onShellLines(e) {
+    const run = get().shellRun
+    if (!run || run.id !== e.run) return
+    // Lines below first_seq were dropped on the Rust side; drop them here too.
+    const base = e.first_seq > run.firstSeq ? run.lines.filter((l) => l.seq >= e.first_seq) : run.lines
+    let invocations = run.invocations
+    if (invocations[e.inv]?.status !== 'running' && e.lines.length > 0) {
+      invocations = setInvocation(invocations, e.inv, { status: 'running' })
+    }
+    set({
+      shellRun: {
+        ...run,
+        invocations,
+        firstSeq: Math.max(run.firstSeq, e.first_seq),
+        lines: [...base, ...e.lines.filter((l) => l.seq >= e.first_seq).map((l) => ({ ...l, inv: e.inv }))],
+      },
+    })
+  },
+
+  onShellExit(e) {
+    const run = get().shellRun
+    if (!run || run.id !== e.run) return
+    const status = e.cancelled ? 'cancelled' : e.code === 0 ? 'ok' : 'failed'
+    set({ shellRun: { ...run, invocations: setInvocation(run.invocations, e.inv, { status, code: e.code }) } })
+  },
+
+  onShellDone(e) {
+    const run = get().shellRun
+    if (!run || run.id !== e.run) return
+    const status = e.cancelled ? 'cancelled' : e.stopped ? 'stopped' : 'done'
+    // Commands that never started are marked, so the list doesn't show them as still waiting.
+    const invocations = run.invocations.map((i): ShellInvocation =>
+      i.status === 'pending' ? { ...i, status: 'skipped' } : i,
+    )
+    set({ shellRun: { ...run, status, invocations } })
+    // A command may have changed files, so show the folder as it is now.
+    void get().refresh(run.tabId)
+  },
+
   openCompare() {
     // A sync still running keeps its dialog state; only its result is shown on reopen.
     if (get().syncStatus === 'running') {
@@ -1636,7 +1806,20 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   syncWatches() {
-    void api.watchDirs(get().tabs.map((t) => t.dir))
+    void api.watchDirs(get().tabs.flatMap((t) => [t.dir, ...(t.view === 'columns' ? t.colPath : [])]))
+  },
+
+  setView(view, tabId) {
+    get().updateTab(tabId ?? get().focusedTabId(), { view })
+    get().syncWatches()
+  },
+
+  selectColumnRow(tabId, col, path, isDir) {
+    const t = get().tabs.find((x) => x.id === tabId)
+    if (!t) return
+    const colPath = isDir ? [...t.colPath.slice(0, col), path] : t.colPath.slice(0, col)
+    get().updateTab(tabId, { colPath, selected: [path], anchor: path, cursor: path })
+    get().syncWatches()
   },
 }))
 
@@ -1651,6 +1834,11 @@ function pruneSizes(sizes: Record<string, DirSize>, tabs: Tab[]): Record<string,
   const out: Record<string, DirSize> = {}
   for (const [p, v] of Object.entries(sizes)) if (live.has(p)) out[p] = v
   return out
+}
+
+/** The layout a tab really shows. Smart folders and searches have no columns, so they show the list. */
+export function effectiveView(tab: Tab): ViewMode {
+  return tab.view === 'columns' && !tab.smart && tab.activeQuery === null ? 'columns' : 'list'
 }
 
 /** Rows a tab should show: search results in rank order, or the sorted listing. */

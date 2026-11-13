@@ -1,28 +1,111 @@
 //! File previews for the details panel.
 //!
 //! Text is read line by line with hard caps so a multi-gigabyte log cannot
-//! stall the backend. Images are handed to the webview as a data URL and
-//! decoded there, so the backend no longer needs an image codec.
+//! stall the backend. Images, audio and video are handed to the webview as a
+//! data URL and decoded there, so the backend needs no codecs. Unknown binary
+//! files get a hex dump of their first few bytes.
+//!
+//! Media and images are only read when they fit in `MAX_PREVIEW_BYTES`, so a
+//! data URL never grows past that cap. The webview gets bytes, never a path,
+//! so no file-serving scope is needed.
 
+use std::io::Read;
 use std::path::Path;
 
 use base64::Engine;
 
 pub(crate) const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+/// Bytes shown in the hex view of a binary file. Also the sample used to tell text from binary.
+pub const HEX_PREVIEW_BYTES: usize = 4 * 1024;
 const MAX_PREVIEW_LINES: usize = 30;
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
+/// Most bytes of a Markdown file read for rendering.
+const MAX_MARKDOWN_BYTES: usize = 64 * 1024;
 
-const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "rs", "py", "js", "ts", "tsx", "jsx", "toml", "json", "md", "css", "html", "xml",
-    "yaml", "yml", "sh", "bat", "ps1", "ini", "cfg", "log", "csv", "c", "h", "cpp", "go", "java",
+/// Extensions shown as plain text.
+const PLAIN_EXTENSIONS: &[&str] = &["txt", "log", "csv", "ini", "cfg"];
+
+/// Source files shown with syntax highlighting. The second field is the
+/// language name the webview's highlighter knows.
+const CODE_LANGUAGES: &[(&str, &str)] = &[
+    ("rs", "rust"),
+    ("py", "python"),
+    ("js", "javascript"),
+    ("jsx", "javascript"),
+    ("ts", "typescript"),
+    ("tsx", "typescript"),
+    ("json", "json"),
+    ("css", "css"),
+    ("html", "xml"),
+    ("xml", "xml"),
+    ("yaml", "yaml"),
+    ("yml", "yaml"),
+    ("toml", "ini"),
+    ("sh", "bash"),
+    ("bat", "dos"),
+    ("ps1", "powershell"),
+    ("c", "c"),
+    ("h", "c"),
+    ("cpp", "cpp"),
+    ("go", "go"),
+    ("java", "java"),
+];
+
+/// Video and audio the webview can play, with the MIME type to label the data URL with.
+const MEDIA: &[(&str, &str, bool)] = &[
+    ("mp4", "video/mp4", false),
+    ("m4v", "video/mp4", false),
+    ("webm", "video/webm", false),
+    ("mov", "video/quicktime", false),
+    ("ogv", "video/ogg", false),
+    ("mp3", "audio/mpeg", true),
+    ("m4a", "audio/mp4", true),
+    ("wav", "audio/wav", true),
+    ("ogg", "audio/ogg", true),
+    ("opus", "audio/ogg", true),
+    ("flac", "audio/flac", true),
+    ("aac", "audio/aac", true),
 ];
 
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Preview {
     None,
-    Text { lines: Vec<String>, truncated: bool },
-    Image { data_url: String },
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    Code {
+        language: &'static str,
+        lines: Vec<String>,
+        truncated: bool,
+    },
+    /// Raw Markdown. The webview renders it with raw HTML disabled.
+    Markdown {
+        text: String,
+        truncated: bool,
+    },
+    Image {
+        data_url: String,
+    },
+    Video {
+        data_url: String,
+    },
+    Audio {
+        data_url: String,
+    },
+    /// The first `HEX_PREVIEW_BYTES` of a binary file, out of `size` bytes.
+    Hex {
+        bytes: Vec<u8>,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TextKind {
+    Plain,
+    Code(&'static str),
+    Markdown,
 }
 
 fn image_mime(ext: &str) -> Option<&'static str> {
@@ -45,39 +128,73 @@ fn extension_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
 fn image_preview(mime: &str, bytes: &[u8]) -> Preview {
     Preview::Image {
-        data_url: format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        ),
+        data_url: data_url(mime, bytes),
     }
+}
+
+fn media_preview(mime: &str, audio: bool, bytes: &[u8]) -> Preview {
+    let data_url = data_url(mime, bytes);
+    if audio {
+        Preview::Audio { data_url }
+    } else {
+        Preview::Video { data_url }
+    }
+}
+
+/// The whole file, if it is no bigger than `MAX_PREVIEW_BYTES`.
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    let too_big = std::fs::metadata(path)
+        .map(|m| m.len() > MAX_PREVIEW_BYTES)
+        .unwrap_or(true);
+    if too_big {
+        return None;
+    }
+    std::fs::read(path).ok()
 }
 
 pub fn decode_preview(path: &Path) -> Preview {
     let ext = extension_of(path);
 
     if let Some(mime) = image_mime(&ext) {
-        let too_big = std::fs::metadata(path)
-            .map(|m| m.len() > MAX_PREVIEW_BYTES)
-            .unwrap_or(true);
-        if too_big {
-            return Preview::None;
-        }
-        return match std::fs::read(path) {
-            Ok(bytes) => image_preview(mime, &bytes),
-            Err(_) => Preview::None,
+        return match read_small(path) {
+            Some(bytes) => image_preview(mime, &bytes),
+            None => Preview::None,
         };
     }
-
-    if !TEXT_EXTENSIONS.contains(&ext.as_str()) {
-        return Preview::None;
+    if let Some((mime, audio)) = media_kind(&ext) {
+        return match read_small(path) {
+            Some(bytes) => media_preview(mime, audio, &bytes),
+            None => Preview::None,
+        };
     }
 
     let Ok(file) = std::fs::File::open(path) else {
         return Preview::None;
     };
-    text_preview(std::io::BufReader::new(file))
+    if let Some(kind) = text_kind(&ext) {
+        return text_as(kind, file);
+    }
+
+    // Unknown types: text if the start of the file reads as text, else hex.
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut head = Vec::new();
+    if file
+        .take(HEX_PREVIEW_BYTES as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return Preview::None;
+    }
+    unknown_preview(&head, size)
 }
 
 /// The preview of an entry read out of an archive. `bytes` holds at most the
@@ -90,10 +207,106 @@ pub fn decode_entry_preview(name: &Path, size: u64, bytes: &[u8]) -> Preview {
         }
         return image_preview(mime, bytes);
     }
-    if !TEXT_EXTENSIONS.contains(&ext.as_str()) {
+    if let Some((mime, audio)) = media_kind(&ext) {
+        if size > MAX_PREVIEW_BYTES {
+            return Preview::None;
+        }
+        return media_preview(mime, audio, bytes);
+    }
+    if let Some(kind) = text_kind(&ext) {
+        return text_as(kind, bytes);
+    }
+    unknown_preview(&bytes[..bytes.len().min(HEX_PREVIEW_BYTES)], size)
+}
+
+fn text_kind(ext: &str) -> Option<TextKind> {
+    if ext == "md" || ext == "markdown" {
+        return Some(TextKind::Markdown);
+    }
+    if let Some((_, language)) = CODE_LANGUAGES.iter().find(|(e, _)| *e == ext) {
+        return Some(TextKind::Code(language));
+    }
+    PLAIN_EXTENSIONS.contains(&ext).then_some(TextKind::Plain)
+}
+
+fn media_kind(ext: &str) -> Option<(&'static str, bool)> {
+    MEDIA
+        .iter()
+        .find(|(e, _, _)| *e == ext)
+        .map(|(_, mime, audio)| (*mime, *audio))
+}
+
+fn text_as(kind: TextKind, reader: impl Read) -> Preview {
+    match kind {
+        TextKind::Plain => text_preview(std::io::BufReader::new(reader)),
+        TextKind::Code(language) => match text_preview(std::io::BufReader::new(reader)) {
+            Preview::Text { lines, truncated } => Preview::Code {
+                language,
+                lines,
+                truncated,
+            },
+            other => other,
+        },
+        TextKind::Markdown => {
+            let mut bytes = Vec::new();
+            if reader
+                .take(MAX_MARKDOWN_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return Preview::None;
+            }
+            markdown_preview(bytes)
+        }
+    }
+}
+
+fn markdown_preview(mut bytes: Vec<u8>) -> Preview {
+    let truncated = bytes.len() > MAX_MARKDOWN_BYTES;
+    bytes.truncate(MAX_MARKDOWN_BYTES);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.trim().is_empty() {
+        Preview::None
+    } else {
+        Preview::Markdown { text, truncated }
+    }
+}
+
+/// True when a sample reads as text: no NUL bytes and valid UTF-8. A character
+/// cut off at the end of the sample still counts as text.
+fn looks_like_text(head: &[u8]) -> bool {
+    if head.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// `head` holds the first bytes of a file whose full size is `size`.
+fn unknown_preview(head: &[u8], size: u64) -> Preview {
+    if head.is_empty() {
         return Preview::None;
     }
-    text_preview(bytes)
+    if looks_like_text(head) {
+        return match text_preview(head) {
+            Preview::Text { lines, truncated } => Preview::Text {
+                lines,
+                truncated: truncated || size > head.len() as u64,
+            },
+            other => other,
+        };
+    }
+    hex_preview(head, size)
+}
+
+/// The first `HEX_PREVIEW_BYTES` of `bytes`, whatever the caller passed in.
+fn hex_preview(bytes: &[u8], size: u64) -> Preview {
+    Preview::Hex {
+        bytes: bytes[..bytes.len().min(HEX_PREVIEW_BYTES)].to_vec(),
+        size,
+    }
 }
 
 fn text_preview(reader: impl std::io::BufRead) -> Preview {
@@ -257,9 +470,136 @@ mod tests {
     }
 
     #[test]
-    fn unknown_binary_has_no_preview() {
+    fn unknown_binary_gets_a_hex_preview() {
         let tmp = TempDir::new("preview_bin");
-        let path = tmp.file("a.exe", b"MZ");
+        let path = tmp.file("a.exe", b"MZ\0\x01");
+        match decode_preview(&path) {
+            Preview::Hex { bytes, size } => {
+                assert_eq!(bytes, b"MZ\0\x01");
+                assert_eq!(size, 4);
+            }
+            other => panic!("expected hex preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hex_preview_is_capped_at_four_kib() {
+        let tmp = TempDir::new("preview_hex_cap");
+        let mut body = vec![0u8; 10_000];
+        body[0] = 0xFF;
+        let path = tmp.file("big.bin", &body);
+        match decode_preview(&path) {
+            Preview::Hex { bytes, size } => {
+                assert_eq!(bytes.len(), HEX_PREVIEW_BYTES);
+                assert_eq!(bytes[0], 0xFF);
+                assert_eq!(size, 10_000);
+            }
+            other => panic!("expected hex preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hex_preview_cap_holds_for_archive_entries_too() {
+        let mut bytes = vec![7u8; 9000];
+        bytes[0] = 0;
+        match decode_entry_preview(Path::new("data.bin"), 9000, &bytes) {
+            Preview::Hex { bytes, size } => {
+                assert_eq!(bytes.len(), HEX_PREVIEW_BYTES);
+                assert_eq!(size, 9000);
+            }
+            other => panic!("expected hex preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extensionless_text_is_shown_as_text() {
+        let tmp = TempDir::new("preview_noext");
+        let path = tmp.file("LICENSE", b"line one\nline two\n");
+        match decode_preview(&path) {
+            Preview::Text { lines, truncated } => {
+                assert_eq!(lines, vec!["line one", "line two"]);
+                assert!(!truncated);
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extensionless_text_past_the_sample_is_marked_truncated() {
+        let tmp = TempDir::new("preview_noext_long");
+        let body = "word\n".repeat(2000);
+        let path = tmp.file("notes", body.as_bytes());
+        match decode_preview(&path) {
+            Preview::Text { truncated, .. } => assert!(truncated),
+            other => panic!("expected text preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_files_get_a_language_for_highlighting() {
+        let tmp = TempDir::new("preview_code");
+        let path = tmp.file("main.rs", b"fn main() {}\n");
+        match decode_preview(&path) {
+            Preview::Code {
+                language,
+                lines,
+                truncated,
+            } => {
+                assert_eq!(language, "rust");
+                assert_eq!(lines, vec!["fn main() {}"]);
+                assert!(!truncated);
+            }
+            other => panic!("expected code preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn markdown_is_returned_raw_for_the_webview_to_render() {
+        let tmp = TempDir::new("preview_md");
+        let path = tmp.file("readme.md", b"# Title\n\n<script>x()</script>\n");
+        match decode_preview(&path) {
+            Preview::Markdown { text, truncated } => {
+                assert!(text.starts_with("# Title"));
+                assert!(text.contains("<script>"));
+                assert!(!truncated);
+            }
+            other => panic!("expected markdown preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn markdown_is_capped_and_marked_truncated() {
+        let tmp = TempDir::new("preview_md_cap");
+        let body = "a".repeat(MAX_MARKDOWN_BYTES + 500);
+        let path = tmp.file("long.md", body.as_bytes());
+        match decode_preview(&path) {
+            Preview::Markdown { text, truncated } => {
+                assert!(truncated);
+                assert_eq!(text.len(), MAX_MARKDOWN_BYTES);
+            }
+            other => panic!("expected markdown preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_and_audio_become_data_urls() {
+        let tmp = TempDir::new("preview_media");
+        let video = tmp.file("clip.mp4", b"\0\0\0 ftypisom");
+        let audio = tmp.file("song.mp3", b"ID3");
+        match decode_preview(&video) {
+            Preview::Video { data_url } => assert!(data_url.starts_with("data:video/mp4;base64,")),
+            other => panic!("expected video preview, got {other:?}"),
+        }
+        match decode_preview(&audio) {
+            Preview::Audio { data_url } => assert!(data_url.starts_with("data:audio/mpeg;base64,")),
+            other => panic!("expected audio preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_unknown_file_has_no_preview() {
+        let tmp = TempDir::new("preview_empty_bin");
+        let path = tmp.file("empty.dat", b"");
         assert!(matches!(decode_preview(&path), Preview::None));
     }
 

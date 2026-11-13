@@ -18,6 +18,7 @@ mod persistence;
 mod preview;
 mod recycle;
 mod search;
+mod shell;
 mod space;
 mod state;
 mod sys;
@@ -144,6 +145,11 @@ fn main() {
             api::jump_folders,
             api::load_key_prefs,
             api::save_key_prefs,
+            api::plan_shell,
+            api::start_shell,
+            api::cancel_shell,
+            api::load_shell_history,
+            api::push_shell_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");

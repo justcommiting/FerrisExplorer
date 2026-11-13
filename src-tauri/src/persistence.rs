@@ -137,6 +137,44 @@ impl SearchHistoryStore {
     }
 }
 
+const MAX_SHELL_HISTORY: usize = 20;
+
+/// Commands run with Run Command on Selection, newest first.
+pub struct ShellHistoryStore;
+
+impl ShellHistoryStore {
+    fn path() -> PathBuf {
+        sys::get_home_dir().join(".ferris_explorer_shell_history.json")
+    }
+
+    pub fn load() -> Vec<String> {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn push(history: &mut Vec<String>, command: String) {
+        remember(history, command, MAX_SHELL_HISTORY);
+        if let Ok(json) = serde_json::to_string(history) {
+            if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
+                eprintln!("Failed to save command history: {e}");
+            }
+        }
+    }
+}
+
+/// Put `entry` first, dropping any older copy, and keep at most `max` entries.
+/// Blank entries are ignored.
+fn remember(history: &mut Vec<String>, entry: String, max: usize) {
+    if entry.trim().is_empty() {
+        return;
+    }
+    history.retain(|h| *h != entry);
+    history.insert(0, entry);
+    history.truncate(max);
+}
+
 /// Folders kept in the frecency store. The lowest-scoring ones are dropped first.
 const FRECENCY_CAP: usize = 500;
 /// A visit loses half its weight after this long without a repeat.
@@ -347,6 +385,26 @@ impl IndexStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_history_is_newest_first_unique_and_capped() {
+        let mut h = Vec::new();
+        for i in 0..25 {
+            remember(&mut h, format!("cmd {i}"), MAX_SHELL_HISTORY);
+        }
+        assert_eq!(h.len(), MAX_SHELL_HISTORY);
+        assert_eq!(h[0], "cmd 24");
+        assert_eq!(h[19], "cmd 5");
+
+        // Running an old command again moves it to the front, without a duplicate.
+        remember(&mut h, "cmd 10".into(), MAX_SHELL_HISTORY);
+        assert_eq!(h[0], "cmd 10");
+        assert_eq!(h.iter().filter(|c| *c == "cmd 10").count(), 1);
+        assert_eq!(h.len(), MAX_SHELL_HISTORY);
+
+        remember(&mut h, "   ".into(), MAX_SHELL_HISTORY);
+        assert_eq!(h[0], "cmd 10", "blank entries are ignored");
+    }
 
     #[test]
     fn saved_search_defaults_cover_the_headline_queries() {

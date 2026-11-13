@@ -98,6 +98,8 @@ pub struct AppState {
     pub sync_plan: Mutex<Option<crate::compare::Plan>>,
     /// Folders each window wants watched, keyed by window label.
     pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// The latest command run on the selection, running or finished. One at a time.
+    pub shell_run: Mutex<Option<Arc<crate::shell::ShellRun>>>,
 }
 
 impl AppState {
@@ -159,6 +161,7 @@ impl AppState {
                 sync_cancel: Mutex::new(None),
                 sync_plan: Mutex::new(None),
                 watch_sets: Mutex::new(HashMap::new()),
+                shell_run: Mutex::new(None),
             },
             PumpChannels { search_rx, op_rx },
         )

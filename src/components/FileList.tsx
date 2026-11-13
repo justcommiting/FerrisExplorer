@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { AlertTriangle, ArrowDown, ArrowUp, Filter, Folder, FolderOpen, Loader2, SearchX } from 'lucide-react'
 
+import { ColumnView } from '@/components/ColumnView'
 import { FileIcon } from '@/components/FileIcon'
 import { RefinePanel, SearchHeader } from '@/components/SearchFilters'
 import {
@@ -21,7 +22,7 @@ import { beginRowDrag } from '@/lib/rowDrag'
 import { typeaheadStep, type TypeaheadState } from '@/lib/typeahead'
 import { vimStep, type VimAction } from '@/lib/vim'
 import { cn } from '@/lib/utils'
-import { displayItems, useExplorer, type Pane, type SortColumn, type Tab } from '@/store/explorer'
+import { displayItems, effectiveView, useExplorer, type Pane, type SortColumn, type Tab } from '@/store/explorer'
 
 const ROW = 30
 
@@ -138,6 +139,8 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
   const selected = useMemo(() => new Set(tab.selected), [tab.selected])
   const cutPaths = useMemo(() => new Set(clipboard?.cut ? clipboard.paths : []), [clipboard])
   const searching = tab.activeQuery !== null
+  // Columns view replaces the list body; smart folders and searches always show the list.
+  const columns = effectiveView(tab) === 'columns'
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const filterInput = useRef<HTMLInputElement>(null)
@@ -380,13 +383,16 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
           </span>
         </div>
       )}
+      {!columns && (
       <div className={cn('grid h-7.5 shrink-0 border-b bg-background', cols)}>
         <HeaderCell tab={tab} pane={pane} col="name" label={searching ? 'Name' : 'Name'} sortable={!searching} className="pl-10" />
         <HeaderCell tab={tab} pane={pane} col="size" label="Size" sortable={!searching} className="justify-end" />
         <HeaderCell tab={tab} pane={pane} col="modified" label="Modified" sortable={!searching} className="justify-end" />
         {!isSplit && <HeaderCell tab={tab} pane={pane} col="kind" label={searching ? 'Location' : 'Kind'} sortable={!searching} />}
       </div>
+      )}
 
+      {columns ? <ColumnView tab={tab} pane={pane} /> : (
       <ContextMenu>
         <ContextMenuTrigger
           render={
@@ -471,6 +477,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
         </ContextMenuTrigger>
         <RowMenu />
       </ContextMenu>
+      )}
       {isSplit && focused && (
         <div className="m-3 flex shrink-0 items-center gap-2 rounded-md border border-dashed border-input px-3 py-2 text-xs text-muted-foreground">
           <kbd className="rounded border border-input px-1.5 font-mono text-[11px]">F5</kbd> copy to the other pane

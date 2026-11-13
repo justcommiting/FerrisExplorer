@@ -1426,6 +1426,54 @@ pub async fn push_history(query: String) -> CmdResult<Vec<String>> {
     .await
 }
 
+// ── Run a command on the selection ────────────────────────────────────────
+
+/// The exact command lines a run would execute, for the preview.
+#[tauri::command]
+pub async fn plan_shell(
+    template: String,
+    paths: Vec<PathBuf>,
+    dir: PathBuf,
+) -> CmdResult<Vec<String>> {
+    blocking(move || crate::shell::checked_plan(&template, &paths, &dir)).await
+}
+
+/// Start a run. The client picks `run_id`, so it can match events that arrive
+/// before this returns. Returns the command lines that will run.
+#[tauri::command]
+pub fn start_shell(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    run_id: u64,
+    template: String,
+    paths: Vec<PathBuf>,
+    dir: PathBuf,
+    stop_on_error: bool,
+) -> CmdResult<Vec<String>> {
+    crate::shell::start(app, &state, run_id, &template, &paths, &dir, stop_on_error)
+}
+
+/// Stop the running command, if there is one.
+#[tauri::command]
+pub fn cancel_shell(state: State<'_, AppState>) {
+    crate::shell::cancel(&state);
+}
+
+#[tauri::command]
+pub async fn load_shell_history() -> CmdResult<Vec<String>> {
+    blocking(|| Ok(crate::persistence::ShellHistoryStore::load())).await
+}
+
+#[tauri::command]
+pub async fn push_shell_history(command: String) -> CmdResult<Vec<String>> {
+    blocking(move || {
+        let mut history = crate::persistence::ShellHistoryStore::load();
+        crate::persistence::ShellHistoryStore::push(&mut history, command);
+        Ok(history)
+    })
+    .await
+}
+
 // ── Keyboard layer: folder visits, jump list, key preferences ─────────────
 
 #[tauri::command]
