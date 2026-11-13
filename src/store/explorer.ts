@@ -87,6 +87,8 @@ interface State {
   prompt: Prompt | null
   confirmDelete: string[] | null
   focusRequest: { target: FocusTarget; n: number }
+  /** The pane and folder row an external drag is over, for the drop highlight. */
+  dropHover: { tabId: number; dir: string | null } | null
 }
 
 interface Actions {
@@ -237,6 +239,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   prompt: null,
   confirmDelete: null,
   focusRequest: { target: 'list', n: 0 },
+  dropHover: null,
 
   async init() {
     const [places, settings, index] = await Promise.all([

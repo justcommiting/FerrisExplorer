@@ -369,9 +369,7 @@ pub fn explorer_window(
         tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("index.html".into()))
             .title("FerrisExplorer")
             .inner_size(1180.0, 740.0)
-            .min_inner_size(800.0, 500.0)
-            // The UI drags tabs and folders with HTML drag and drop.
-            .disable_drag_drop_handler();
+            .min_inner_size(800.0, 500.0);
 
     // `shadow` keeps the drop shadow, the 1px system border and (on
     // Windows 11) the rounded corners of an undecorated window.
@@ -640,6 +638,55 @@ pub fn transfer_paths(
         Some(decide_rx),
     );
     Ok(id)
+}
+
+/// Where items dropped from another app land. `hovered` is the folder row
+/// under the pointer, if any; `pane_dir` is the folder the pane shows.
+#[tauri::command]
+pub async fn resolve_drop(
+    sources: Vec<PathBuf>,
+    hovered: Option<PathBuf>,
+    pane_dir: PathBuf,
+) -> CmdResult<ops::DropPlan> {
+    blocking(move || ops::plan_drop(&sources, hovered.as_deref(), &pane_dir)).await
+}
+
+/// Drag `paths` out of the window into another app (Finder, Explorer, a mail
+/// composer). The other app receives the real files and they are copied.
+#[tauri::command]
+pub async fn start_drag(window: tauri::WebviewWindow, paths: Vec<PathBuf>) -> CmdResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (window, paths);
+        Err("dragging files out of FerrisExplorer is not supported on Linux yet".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if paths.is_empty() {
+            return Err("nothing to drag".into());
+        }
+        // The native drag must start on the main thread, and it is reported
+        // back here once it has been handed to the system.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on_main = window.clone();
+        window
+            .run_on_main_thread(move || {
+                // The preview is the app icon: the drag crate needs an image
+                // it can decode, and a folder has no image of its own.
+                let image = drag::Image::Raw(include_bytes!("../icons/32x32.png").to_vec());
+                let result = drag::start_drag(
+                    &on_main,
+                    drag::DragItem::Files(paths),
+                    image,
+                    |_, _| {},
+                    drag::Options::default(),
+                )
+                .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        blocking(move || rx.recv().map_err(|e| e.to_string())?).await
+    }
 }
 
 /// Answer a paused transfer's name clash.

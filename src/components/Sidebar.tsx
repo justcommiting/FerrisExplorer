@@ -77,7 +77,6 @@ export function Sidebar() {
   const runSearch = useExplorer((s) => s.runSearch)
   const removeFavorite = useExplorer((s) => s.removeFavorite)
   const removeSavedSearch = useExplorer((s) => s.removeSavedSearch)
-  const addFavorite = useExplorer((s) => s.addFavorite)
   const set = useExplorer((s) => s.set)
   const [drives, setDrives] = useState<DriveUsage[]>([])
 
@@ -101,12 +100,7 @@ export function Sidebar() {
     <nav
       aria-label="Places"
       className="flex w-56 shrink-0 flex-col gap-4.5 overflow-y-auto border-r bg-sidebar px-2 py-3"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        e.preventDefault()
-        const path = e.dataTransfer.getData('text/x-ferris-path')
-        if (path) addFavorite(path)
-      }}
+      data-pin-zone
     >
       <Section title="Places">
         {places.map((p) => (

@@ -113,6 +113,12 @@ export interface TrashOutcome {
   failures: [string, string][]
 }
 
+/** Where a drop from another app lands and which of its items get copied. */
+export interface DropPlan {
+  dest: string
+  sources: string[]
+}
+
 export interface SearchEvent {
   tab: number
   query: string
@@ -162,6 +168,9 @@ export const api = {
   moveExact: (pairs: [string, string][]) => invoke<void>('move_exact', { pairs }),
   transferPaths: (sources: string[], destDir: string, cut: boolean) =>
     invoke<number>('transfer_paths', { sources, destDir, cut }),
+  resolveDrop: (sources: string[], hovered: string | null, paneDir: string) =>
+    invoke<DropPlan>('resolve_drop', { sources, hovered, paneDir }),
+  startDrag: (paths: string[]) => invoke<void>('start_drag', { paths }),
   cancelOp: (id: number) => invoke<void>('cancel_op', { id }),
   resolveConflict: (id: number, resolution: Resolution, applyToAll: boolean) =>
     invoke<void>('resolve_conflict', { id, resolution, applyToAll }),

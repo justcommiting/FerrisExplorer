@@ -102,6 +102,8 @@ fn main() {
             api::restore_from_trash,
             api::move_exact,
             api::transfer_paths,
+            api::resolve_drop,
+            api::start_drag,
             api::cancel_op,
             api::resolve_conflict,
             api::space_tree,

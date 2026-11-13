@@ -299,6 +299,55 @@ pub fn delete_path(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Where items dropped from another app land, and which of them get copied.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct DropPlan {
+    pub dest: PathBuf,
+    pub sources: Vec<PathBuf>,
+}
+
+/// Work out where a drop from another app goes: into `hovered` when the
+/// pointer was over a folder row, otherwise into the folder the pane shows.
+/// Duplicates and items already in that folder are left out, and a folder
+/// dropped into itself is refused.
+pub fn plan_drop(
+    sources: &[PathBuf],
+    hovered: Option<&Path>,
+    pane_dir: &Path,
+) -> Result<DropPlan, String> {
+    if sources.is_empty() {
+        return Err("nothing to copy".into());
+    }
+    let dest = match hovered {
+        Some(h) if h.is_dir() => h,
+        _ => pane_dir,
+    };
+    if !dest.is_dir() {
+        return Err(format!("{} is not a folder", dest.display()));
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dest_real = real(dest);
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for src in sources {
+        let src_real = real(src);
+        if src_real.is_dir() && dest_real.starts_with(&src_real) {
+            return Err("cannot copy a directory into itself".into());
+        }
+        let already_there = src.parent().map(real).as_deref() == Some(dest_real.as_path());
+        if already_there || kept.contains(src) {
+            continue;
+        }
+        kept.push(src.clone());
+    }
+    if kept.is_empty() {
+        return Err("those items are already in that folder".into());
+    }
+    Ok(DropPlan {
+        dest: dest.to_path_buf(),
+        sources: kept,
+    })
+}
+
 /// Move each `(from, to)` pair, refusing before touching anything if any
 /// destination already exists. Used to undo and redo moves.
 pub fn move_exact(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
@@ -819,6 +868,52 @@ mod tests {
         let last = rx.iter().find(|p| p.done).expect("done message");
         // KeepBoth names the copy differently, so the outcome must say so.
         assert_eq!(last.outcomes, vec![(src, dest_dir.join("a copy.txt"))]);
+    }
+
+    #[test]
+    fn drop_onto_folder_row_targets_that_folder() {
+        let tmp = TempDir::new("ops_drop_row");
+        let outside = tmp.file("outside/x.txt", b"x");
+        let pane = tmp.dir("pane");
+        let row = tmp.dir("pane/folder");
+        let plan = plan_drop(std::slice::from_ref(&outside), Some(&row), &pane).unwrap();
+        assert_eq!(plan.dest, row);
+        assert_eq!(plan.sources, vec![outside]);
+    }
+
+    #[test]
+    fn drop_on_a_file_row_or_empty_space_uses_the_pane_folder() {
+        let tmp = TempDir::new("ops_drop_pane");
+        let outside = tmp.file("outside/x.txt", b"x");
+        let pane = tmp.dir("pane");
+        let file_row = tmp.file("pane/notes.txt", b"n");
+        let on_file = plan_drop(std::slice::from_ref(&outside), Some(&file_row), &pane).unwrap();
+        assert_eq!(on_file.dest, pane);
+        let on_nothing = plan_drop(std::slice::from_ref(&outside), None, &pane).unwrap();
+        assert_eq!(on_nothing.dest, pane);
+    }
+
+    #[test]
+    fn drop_skips_items_already_in_the_folder_and_duplicates() {
+        let tmp = TempDir::new("ops_drop_skip");
+        let pane = tmp.dir("pane");
+        let here = tmp.file("pane/here.txt", b"h");
+        let there = tmp.file("other/there.txt", b"t");
+        let plan = plan_drop(&[here.clone(), there.clone(), there.clone()], None, &pane).unwrap();
+        assert_eq!(plan.sources, vec![there]);
+        assert!(plan_drop(&[here], None, &pane).is_err());
+    }
+
+    #[test]
+    fn drop_refuses_a_folder_into_itself_and_missing_targets() {
+        let tmp = TempDir::new("ops_drop_refuse");
+        let folder = tmp.dir("a");
+        let nested = tmp.dir("a/sub");
+        assert!(plan_drop(std::slice::from_ref(&folder), Some(&nested), tmp.path()).is_err());
+        assert!(plan_drop(std::slice::from_ref(&folder), Some(&folder), tmp.path()).is_err());
+        let gone = tmp.path().join("gone");
+        assert!(plan_drop(&[tmp.file("f.txt", b"f")], None, &gone).is_err());
+        assert!(plan_drop(&[], None, tmp.path()).is_err());
     }
 
     #[test]

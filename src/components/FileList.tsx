@@ -15,6 +15,7 @@ import {
 import { commandById, runCommand } from '@/commands'
 import type { VNode } from '@/lib/api'
 import { formatSize, formatTimestamp, kindLabel, parentOf } from '@/lib/format'
+import { beginRowDrag } from '@/lib/rowDrag'
 import { cn } from '@/lib/utils'
 import { displayItems, useExplorer, type Pane, type SortColumn, type Tab } from '@/store/explorer'
 
@@ -109,6 +110,8 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
   const tab = useExplorer((s) => s.tabs.find((t) => t.id === tabId) ?? s.activeTab())
   const focused = useExplorer((s) => s.focusedTabId() === tab.id)
   const isSplit = useExplorer((s) => s.splitTabId !== null)
+  const dropHover = useExplorer((s) => s.dropHover)
+  const dropPane = dropHover?.tabId === tab.id && dropHover.dir === null
   const focusPane = useExplorer((s) => s.focusPane)
   const showHidden = useExplorer((s) => s.showHidden)
   const dirSizes = useExplorer((s) => s.dirSizes)
@@ -252,9 +255,11 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
       aria-label={isSplit ? `${pane === 'split' ? 'Right' : 'Left'} pane` : 'Files'}
       onMouseDownCapture={() => focusPane(pane)}
       onFocusCapture={() => focusPane(pane)}
+      data-drop-tab={tab.id}
       className={cn(
         'flex min-w-0 flex-1 flex-col bg-background',
         isSplit && focused && 'shadow-[inset_0_2px_0_var(--primary)]',
+        dropPane && 'shadow-[inset_0_0_0_2px_var(--primary)]',
       )}
     >
       {isSplit && (
@@ -303,14 +308,16 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
                 const isCursor = tab.cursor === node.path
                 const mark = tab.git?.marks[node.path]
                 const size = node.is_dir ? dirSizes[node.path] : node.size
+                const dropOn = dropHover?.tabId === tab.id && dropHover.dir === node.path
                 return (
                   <div
                     key={node.path}
                     data-index={v.index}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData('text/x-ferris-path', node.is_dir ? node.path : '')
-                      e.dataTransfer.setData('text/plain', node.path)
+                    data-drop-dir={node.is_dir ? node.path : undefined}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return
+                      const paths = selected.has(node.path) ? tab.selected : [node.path]
+                      beginRowDrag(e, paths, node.is_dir && paths.length === 1 ? node.path : null)
                     }}
                     onMouseDown={(e) => {
                       if (e.button === 0) clickRow(e, node)
@@ -328,6 +335,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
                         : 'hover:shadow-[inset_0_0_0_999px_rgb(255_255_255/0.04)]',
                       isCursor && !isSel && 'shadow-[inset_2px_0_0_var(--input)]',
                       cutPaths.has(node.path) && 'opacity-50',
+                      dropOn && 'bg-primary/15',
                     )}
                   >
                     <div className="flex min-w-0 items-center gap-2.5 pl-3">

@@ -13,6 +13,7 @@ import { Toolbar } from '@/components/Toolbar'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useBackendEvents } from '@/hooks/useBackendEvents'
+import { useFileDrop } from '@/hooks/useFileDrop'
 import { useShortcuts } from '@/hooks/useShortcuts'
 import { errorText } from '@/lib/api'
 import { useExplorer } from '@/store/explorer'
@@ -26,6 +27,7 @@ export default function App() {
 
   useBackendEvents()
   useShortcuts()
+  useFileDrop()
 
   useEffect(() => {
     useExplorer
