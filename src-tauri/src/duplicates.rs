@@ -295,10 +295,16 @@ pub struct TrashPlan {
     pub skipped: Vec<(PathBuf, String)>,
 }
 
+/// Why a file is skipped because trashing it would leave its set with no
+/// intact copy.
+const NO_COPY_KEPT: &str = "no unchanged copy would be kept in its set";
+
 /// Decide which requested files may be trashed. `stat` reads a file's size
 /// and modification time on disk now. A file is skipped if it is gone or has
 /// changed since the scan. Refuses, trashing nothing, if the result would
-/// remove every copy in a set.
+/// remove every copy in a set. A set is also skipped, with a reason, unless
+/// some member that is not being trashed still matches the scan: otherwise
+/// trashing its requested members could remove the last copy.
 pub fn plan_trash(
     scan: &Scan,
     requested: &[PathBuf],
@@ -345,6 +351,33 @@ pub fn plan_trash(
                 "Refused: that would remove every copy of {name}. Keep at least one file in each set."
             ));
         }
+    }
+
+    // A set keeps its content only if a member that is not being trashed
+    // still matches the scan. Otherwise its requested members are skipped.
+    let mut unsafe_paths: HashSet<PathBuf> = HashSet::new();
+    for g in &scan.groups {
+        let kept = g.members.iter().any(|m| {
+            !trashing.contains(m.path.as_path())
+                && stat(m.path.as_path()) == Some((m.size, m.mtime_ns))
+        });
+        if kept {
+            continue;
+        }
+        for m in &g.members {
+            if trashing.contains(m.path.as_path()) {
+                unsafe_paths.insert(m.path.clone());
+            }
+        }
+    }
+    if !unsafe_paths.is_empty() {
+        let (keep, skip): (Vec<PathBuf>, Vec<PathBuf>) = plan
+            .to_trash
+            .drain(..)
+            .partition(|p| !unsafe_paths.contains(p));
+        plan.to_trash = keep;
+        plan.skipped
+            .extend(skip.into_iter().map(|p| (p, NO_COPY_KEPT.to_string())));
     }
     Ok(plan)
 }
@@ -537,12 +570,17 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_copy_is_skipped_so_the_guard_counts_it_as_kept() {
-        let scan = scan_of(vec![vec![member("/d/a", 10, 1), member("/d/b", 10, 2)]]);
-        // b was modified after the scan, so it is not trashed and a survives.
+    fn a_changed_copy_is_skipped_and_the_intact_kept_copy_survives() {
+        let scan = scan_of(vec![vec![
+            member("/d/a", 10, 1),
+            member("/d/b", 10, 2),
+            member("/d/c", 10, 3),
+        ]]);
+        // b was modified after the scan, so it is not trashed. c is intact and kept.
         let stat = |p: &Path| match p.to_string_lossy().as_ref() {
             "/d/a" => Some((10, 1)),
             "/d/b" => Some((10, 99)),
+            "/d/c" => Some((10, 3)),
             _ => None,
         };
         let plan = plan_trash(
@@ -558,10 +596,55 @@ mod tests {
     }
 
     #[test]
+    fn a_set_whose_kept_copy_is_gone_is_skipped_not_trashed() {
+        let scan = scan_of(vec![
+            vec![member("/d/a", 10, 1), member("/d/b", 10, 2)],
+            vec![member("/e/x", 5, 1), member("/e/y", 5, 2)],
+        ]);
+        // b, the only copy not requested, was deleted outside the app.
+        let stat = |p: &Path| match p.to_string_lossy().as_ref() {
+            "/d/a" => Some((10, 1)),
+            "/e/x" => Some((5, 1)),
+            "/e/y" => Some((5, 2)),
+            _ => None,
+        };
+        let plan = plan_trash(
+            &scan,
+            &[PathBuf::from("/d/a"), PathBuf::from("/e/y")],
+            &stat,
+        )
+        .unwrap();
+        assert_eq!(plan.to_trash, [PathBuf::from("/e/y")]);
+        assert_eq!(
+            plan.skipped,
+            [(PathBuf::from("/d/a"), NO_COPY_KEPT.to_string())]
+        );
+    }
+
+    #[test]
+    fn a_set_whose_kept_copy_changed_is_skipped_not_trashed() {
+        let scan = scan_of(vec![vec![member("/d/a", 10, 1), member("/d/b", 10, 2)]]);
+        // b is the kept copy, but it was modified after the scan.
+        let stat = |p: &Path| match p.to_string_lossy().as_ref() {
+            "/d/a" => Some((10, 1)),
+            "/d/b" => Some((10, 99)),
+            _ => None,
+        };
+        let plan = plan_trash(&scan, &[PathBuf::from("/d/a")], &stat).unwrap();
+        assert!(plan.to_trash.is_empty());
+        assert_eq!(
+            plan.skipped,
+            [(PathBuf::from("/d/a"), NO_COPY_KEPT.to_string())]
+        );
+    }
+
+    #[test]
     fn changed_on_disk_is_detected_against_a_real_scan() {
         let tmp = TempDir::new("dup_changed");
         let a = tmp.file("a.txt", b"same bytes");
         let b = tmp.file("b.txt", b"same bytes");
+        // c is the intact copy that stays behind.
+        tmp.file("c.txt", b"same bytes");
         let scan = run(tmp.path());
         assert_eq!(scan.groups.len(), 1);
 
@@ -574,8 +657,16 @@ mod tests {
 
     #[test]
     fn unknown_and_missing_paths_are_skipped_not_trashed() {
-        let scan = scan_of(vec![vec![member("/d/a", 10, 1), member("/d/b", 10, 2)]]);
-        let stat = |p: &Path| (p == Path::new("/d/a")).then_some((10, 1));
+        let scan = scan_of(vec![vec![
+            member("/d/a", 10, 1),
+            member("/d/b", 10, 2),
+            member("/d/c", 10, 3),
+        ]]);
+        let stat = |p: &Path| match p.to_string_lossy().as_ref() {
+            "/d/a" => Some((10, 1)),
+            "/d/c" => Some((10, 3)),
+            _ => None,
+        };
         let plan = plan_trash(
             &scan,
             &[

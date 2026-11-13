@@ -36,7 +36,9 @@ enum Place {
 }
 
 /// Check one new name. Refused: empty, `.`/`..`, path separators, NUL, and on
-/// Windows the characters that name a device or are not allowed in a file name.
+/// Windows: the characters `: * ? " < > |`, control characters, a trailing dot
+/// or space, and the reserved device names (`CON`, `COM1`, ...), with or
+/// without an extension.
 fn check_name_for(name: &str, windows: bool) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("the name is empty".into());
@@ -47,10 +49,41 @@ fn check_name_for(name: &str, windows: bool) -> Result<(), String> {
     if name.contains(['/', '\\', '\0']) {
         return Err("a name cannot contain / or \\".into());
     }
-    if windows && name.chars().any(|c| ":*?\"<>|".contains(c) || c < ' ') {
-        return Err("a name cannot contain any of : * ? \" < > | on Windows".into());
+    if windows {
+        if name.chars().any(|c| ":*?\"<>|".contains(c) || c < ' ') {
+            return Err(
+                "a name cannot contain any of : * ? \" < > | or control characters on Windows"
+                    .into(),
+            );
+        }
+        if name.ends_with('.') || name.ends_with(' ') {
+            return Err("a name cannot end with a dot or a space on Windows".into());
+        }
+        if is_windows_reserved(name) {
+            return Err(format!("'{name}' is a reserved device name on Windows"));
+        }
     }
     Ok(())
+}
+
+/// True for the names Windows reserves for devices: `CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`-`COM9` and `LPT1`-`LPT9`, case-insensitively. The part before
+/// the first dot counts, so `nul.txt` is reserved too.
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let numbered = upper
+                .strip_prefix("COM")
+                .or_else(|| upper.strip_prefix("LPT"));
+            matches!(
+                numbered,
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+            )
+        }
+    }
 }
 
 fn check_name(name: &str) -> Result<(), String> {
@@ -397,6 +430,60 @@ mod tests {
         assert!(check_name_for("a:b", false).is_ok());
         assert_eq!(read(&a), b"a");
         assert_eq!(names(tmp.path()), vec!["a.txt"]);
+    }
+
+    /// The default check, on the platform the tests run on.
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_are_refused_by_default_on_windows() {
+        assert!(check_name("CON.txt").is_err());
+        assert!(check_name("draft.").is_err());
+        assert!(check_name("draft").is_ok());
+    }
+
+    #[test]
+    fn windows_only_names_are_refused_on_windows_and_allowed_elsewhere() {
+        for bad in [
+            "file.",
+            "file ",
+            "CON",
+            "con.txt",
+            "Nul",
+            "aux.tar.gz",
+            "PRN",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt5.txt",
+            "a\u{1}b",
+            "tab\there",
+        ] {
+            assert!(
+                check_name_for(bad, true).is_err(),
+                "{bad:?} should be refused on Windows"
+            );
+        }
+        for ok in [
+            "console.txt",
+            "CONSOLE",
+            "COM10",
+            "LPT0",
+            "com1x",
+            "my nul",
+            "a.con",
+            "file.txt",
+        ] {
+            assert!(
+                check_name_for(ok, true).is_ok(),
+                "{ok:?} should be allowed on Windows"
+            );
+        }
+        for elsewhere in ["CON", "file.", "file "] {
+            assert!(
+                check_name_for(elsewhere, false).is_ok(),
+                "{elsewhere:?} is fine off Windows"
+            );
+        }
     }
 
     #[test]

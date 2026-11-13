@@ -30,6 +30,14 @@ lzma-rust2 = "0.25.0"
 bzip2 = "0.5.2"
 sha2 = "0.10"
 
+# Atomic no-replace rename (see desktop::rename_noreplace). Versions match the
+# lockfile, which already resolves them through Tauri.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.186"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

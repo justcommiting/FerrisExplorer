@@ -1,5 +1,6 @@
 //! Small filesystem and OS helpers that used to live on the egui app struct.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Expand a leading `~` to the home directory.
@@ -68,17 +69,154 @@ pub(crate) fn is_same_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `fs::rename` replaces an existing file on Unix, so a rename onto another
-/// file's name would silently destroy it. A case-only rename of the same file
-/// (`a.txt` -> `A.txt` on a case-insensitive disk) is still allowed.
+/// Rename `from` to `to`, never replacing anything at `to`. If `to` exists the
+/// call fails with `AlreadyExists` and both entries are left as they were.
+///
+/// The check and the rename are one atomic step where the OS has a no-replace
+/// rename: `renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on
+/// glibc Linux, and `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on
+/// Windows. Elsewhere, or where the filesystem refuses the flag, see
+/// `rename_excl_fallback`.
+///
+/// A case-only rename of one entry (`a.txt` -> `A.txt`) on a case-insensitive
+/// disk also reports `AlreadyExists`, because `to` names `from`. That is
+/// retried as a plain rename when `is_same_entry` holds.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_excl(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_same_entry(from, to) => {
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
+/// `rename_noreplace` for callers that report errors as text. A refused
+/// rename gets the message the user has always seen.
 pub fn rename_without_clobbering(from: &Path, to: &Path) -> Result<(), String> {
     if from == to {
         return Ok(());
     }
-    if std::fs::symlink_metadata(to).is_ok() && !is_same_entry(from, to) {
-        return Err("a file with that name already exists".into());
+    rename_noreplace(from, to).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            "a file with that name already exists".into()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn c_paths(from: &Path, to: &Path) -> io::Result<(std::ffi::CString, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+    };
+    Ok((c(from)?, c(to)?))
+}
+
+#[cfg(target_os = "macos")]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    let (c_from, c_to) = c_paths(from, to)?;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let r = unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 {
+        return Ok(());
     }
-    std::fs::rename(from, to).map_err(|e| e.to_string())
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // Some volumes (FAT, exFAT, certain network mounts) lack RENAME_EXCL.
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) => rename_excl_fallback(from, to),
+        _ => Err(err),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    let (c_from, c_to) = c_paths(from, to)?;
+    // SAFETY: both strings are NUL-terminated and outlive the call. AT_FDCWD
+    // resolves relative paths against the working directory, as `rename` does.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // EINVAL: the filesystem does not support RENAME_NOREPLACE.
+        // ENOSYS: the kernel has no renameat2.
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => rename_excl_fallback(from, to),
+        _ => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (w_from, w_to) = (wide(from), wide(to));
+    // SAFETY: both buffers are NUL-terminated and outlive the call. Without
+    // MOVEFILE_REPLACE_EXISTING the call fails if `to` exists.
+    let ok = unsafe { MoveFileExW(w_from.as_ptr(), w_to.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+)))]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
+    rename_excl_fallback(from, to)
+}
+
+/// Used where the no-replace rename is unavailable. A file is hard-linked to
+/// `to` first: `link` fails with `AlreadyExists` if `to` exists, so the name is
+/// claimed atomically, and then `from` is unlinked. A directory cannot be
+/// hard-linked, and a filesystem without hard links fails `link` too; both use
+/// `check_then_rename`, which can lose a race with a file created in between.
+#[cfg(not(windows))]
+fn rename_excl_fallback(from: &Path, to: &Path) -> io::Result<()> {
+    let is_dir = std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_dir());
+    if is_dir {
+        return check_then_rename(from, to);
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => return check_then_rename(from, to),
+    }
+    if let Err(e) = std::fs::remove_file(from) {
+        // Drop the new name, so the file is not left under two names.
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_then_rename(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -110,6 +248,48 @@ mod tests {
         let a = tmp.file("a.txt", b"a");
         let c = tmp.path().join("c.txt");
         rename_without_clobbering(&a, &c).unwrap();
+        assert!(!a.exists() && c.exists());
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_an_existing_file_and_dir() {
+        let tmp = TempDir::new("rename_noreplace");
+        let a = tmp.file("a.txt", b"a");
+        let b = tmp.file("b.txt", b"b");
+        let err = rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+
+        let d1 = tmp.dir("d1");
+        let d2 = tmp.dir("d2");
+        std::fs::write(d1.join("inner.txt"), b"one").unwrap();
+        std::fs::write(d2.join("inner.txt"), b"two").unwrap();
+        let err = rename_noreplace(&d1, &d2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(d1.join("inner.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(d2.join("inner.txt")).unwrap(), b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_refuses_an_existing_file_and_dir_and_moves_a_free_one() {
+        let tmp = TempDir::new("rename_fallback");
+        let a = tmp.file("a.txt", b"a");
+        let b = tmp.file("b.txt", b"b");
+        let err = rename_excl_fallback(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+
+        let d1 = tmp.dir("d1");
+        let d2 = tmp.dir("d2");
+        let err = rename_excl_fallback(&d1, &d2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(d1.is_dir() && d2.is_dir());
+
+        let c = tmp.path().join("c.txt");
+        rename_excl_fallback(&a, &c).unwrap();
         assert!(!a.exists() && c.exists());
     }
 

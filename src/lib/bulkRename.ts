@@ -225,7 +225,19 @@ export function nameError(name: string, platform: Platform): string | null {
   if (/[/\\]/.test(name)) return 'Names cannot contain / or \\'
   if (platform.windows && /[:*?"<>|]/.test(name)) return 'Contains a character Windows does not allow: : * ? " < > |'
   if (platform.windows && [...name].some((c) => c.charCodeAt(0) < 32)) return 'Contains a control character'
+  if (platform.windows && /[. ]$/.test(name)) return 'Windows does not allow a name to end with a dot or a space'
+  if (platform.windows && isWindowsReserved(name)) return `"${name}" is a reserved device name on Windows`
   return null
+}
+
+/**
+ * True for the names Windows reserves for devices: CON, PRN, AUX, NUL,
+ * COM1-COM9 and LPT1-LPT9, case-insensitively. The part before the first dot
+ * counts, so `nul.txt` is reserved too. Mirrors `is_windows_reserved` in bulk_rename.rs.
+ */
+export function isWindowsReserved(name: string): boolean {
+  const stem = (name.split('.')[0] ?? '').replace(/ +$/, '').toUpperCase()
+  return /^(CON|PRN|AUX|NUL|(COM|LPT)[1-9])$/.test(stem)
 }
 
 /**

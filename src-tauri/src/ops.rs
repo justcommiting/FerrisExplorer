@@ -249,15 +249,15 @@ pub fn move_path(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), Stri
         return Err("cancelled".into());
     }
     // Look at the link itself: `exists` follows symlinks, so a dangling one at
-    // `dst` would pass, and `rename` would replace it. This runs before both
-    // the rename and the cross-device copy, so neither can clobber. It is the
-    // rule of `desktop::rename_without_clobbering`, which is not called here
-    // because it flattens the error to a string and the fallback needs the
+    // `dst` would pass. This early check gives a clear message; the rename
+    // below refuses an existing `dst` atomically, so a file created after the
+    // check still cannot be replaced. `rename_noreplace` is used rather than
+    // `rename_without_clobbering` because the cross-device fallback needs the
     // io::Error kind.
     if std::fs::symlink_metadata(dst).is_ok() {
         return Err(format!("{} already exists", dst.display()));
     }
-    match std::fs::rename(src, dst) {
+    match crate::desktop::rename_noreplace(src, dst) {
         Ok(()) => Ok(()),
         // Only a cross-device move may fall back to copy + delete. Any other
         // failure (permissions, bad name, ...) must not delete the source.

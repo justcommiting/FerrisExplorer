@@ -913,6 +913,7 @@ dependencies = [
  "drag",
  "flate2",
  "fs4",
+ "libc",
  "lzma-rust2",
  "notify",
  "rusqlite",
@@ -925,6 +926,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "trash",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
