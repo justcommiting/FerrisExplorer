@@ -2,7 +2,8 @@
 import { toast } from 'sonner'
 
 import { api } from '@/lib/api'
-import { basename, relativeTo } from '@/lib/format'
+import { isArchiveName } from '@/lib/archive'
+import { basename, parentOf, relativeTo } from '@/lib/format'
 import { useExplorer } from '@/store/explorer'
 
 export const isMac = navigator.userAgent.includes('Mac')
@@ -23,6 +24,9 @@ const s = () => useExplorer.getState()
 const tab = () => s().activeTab()
 const hasSelection = () => tab().selected.length > 0
 const single = () => tab().selected.length === 1
+/** Archives are read-only, so anything that changes a file is off inside one. */
+const writable = () => !tab().archive
+const singleArchive = () => single() && !tab().archive && isArchiveName(basename(tab().selected[0]))
 
 async function copyText(text: string, what: string) {
   if (!text) return
@@ -55,26 +59,34 @@ export const commands: Command[] = [
 
   // File
   { id: 'open', label: 'Open', shortcut: 'Enter', group: 'File', enabled: hasSelection, run: () => void s().openSelection() },
-  { id: 'rename', label: 'Rename…', shortcut: 'F2', group: 'File', enabled: single, run: () => {
+  { id: 'rename', label: 'Rename…', shortcut: 'F2', group: 'File', enabled: () => single() && writable(), run: () => {
       const p = tab().selected[0]
       s().set({ prompt: { kind: 'rename', path: p, initial: basename(p) } })
     } },
-  { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
-  { id: 'move-to', label: 'Move to…', keywords: 'move relocate', group: 'File', enabled: hasSelection, run: () => s().set({ prompt: { kind: 'moveTo', initial: tab().dir } }) },
-  { id: 'duplicate', label: 'Duplicate', keywords: 'copy clone', shortcut: `${mod}⇧D`, group: 'File', enabled: hasSelection, run: () => void s().duplicateSelection() },
-  { id: 'compress', label: 'Compress to ZIP', keywords: 'zip archive', group: 'File', enabled: single, run: () => void s().compressSelection() },
+  { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', enabled: writable, run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
+  { id: 'move-to', label: 'Move to…', keywords: 'move relocate', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ prompt: { kind: 'moveTo', initial: tab().dir } }) },
+  { id: 'duplicate', label: 'Duplicate', keywords: 'copy clone', shortcut: `${mod}⇧D`, group: 'File', enabled: () => hasSelection() && writable(), run: () => void s().duplicateSelection() },
+  { id: 'compress', label: 'Compress to ZIP', keywords: 'zip archive', group: 'File', enabled: () => single() && writable(), run: () => void s().compressSelection() },
   { id: 'undo', label: 'Undo', keywords: 'revert reverse back take back', shortcut: `${mod}Z`, group: 'File', enabled: () => s().undoStack.length > 0, run: () => void s().undo() },
   { id: 'redo', label: 'Redo', keywords: 'reapply again', shortcut: isMac ? '⇧⌘Z' : 'Ctrl+Y', group: 'File', enabled: () => s().redoStack.length > 0, run: () => void s().redo() },
-  { id: 'delete', label: 'Move to Trash', keywords: 'remove delete recycle bin', shortcut: 'Del', group: 'File', enabled: hasSelection, run: () => void s().trashPaths(tab().selected) },
-  { id: 'delete-permanently', label: 'Delete Permanently…', keywords: 'remove forever erase no trash', shortcut: isMac ? '⇧⌘⌫' : 'Shift+Del', group: 'File', enabled: hasSelection, run: () => s().set({ confirmDelete: tab().selected }) },
-  { id: 'reveal', label: isMac ? 'Show in Finder' : 'Show in Explorer', keywords: 'reveal file manager', group: 'File', run: () => void api.revealPath(tab().selected[0] ?? tab().dir) },
-  { id: 'terminal', label: 'Open Terminal Here', keywords: 'shell console', shortcut: `${mod}⇧T`, group: 'File', run: () => void api.openTerminal(tab().dir) },
-  { id: 'editor', label: 'Open in Editor', keywords: 'edit code', group: 'File', enabled: single, run: () => void api.openInEditor(tab().selected[0]) },
+  { id: 'delete', label: 'Move to Trash', keywords: 'remove delete recycle bin', shortcut: 'Del', group: 'File', enabled: () => hasSelection() && writable(), run: () => void s().trashPaths(tab().selected) },
+  { id: 'delete-permanently', label: 'Delete Permanently…', keywords: 'remove forever erase no trash', shortcut: isMac ? '⇧⌘⌫' : 'Shift+Del', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ confirmDelete: tab().selected }) },
+  { id: 'reveal', label: isMac ? 'Show in Finder' : 'Show in Explorer', keywords: 'reveal file manager', group: 'File', enabled: writable, run: () => void api.revealPath(tab().selected[0] ?? tab().dir) },
+  { id: 'terminal', label: 'Open Terminal Here', keywords: 'shell console', shortcut: `${mod}⇧T`, group: 'File', enabled: writable, run: () => void api.openTerminal(tab().dir) },
+  { id: 'editor', label: 'Open in Editor', keywords: 'edit code', group: 'File', enabled: () => single() && writable(), run: () => void api.openInEditor(tab().selected[0]) },
 
   // Clipboard
+  { id: 'extract-here', label: 'Extract Here', keywords: 'unzip decompress archive', group: 'File', enabled: singleArchive, run: () => {
+      const p = tab().selected[0]
+      void s().extractArchive(p, parentOf(p) ?? tab().dir)
+    } },
+  { id: 'extract-to', label: 'Extract To…', keywords: 'unzip decompress archive folder', group: 'File', enabled: singleArchive, run: () => {
+      const p = tab().selected[0]
+      s().set({ prompt: { kind: 'extractTo', archive: p, initial: parentOf(p) ?? tab().dir } })
+    } },
   { id: 'copy', label: 'Copy', shortcut: `${mod}C`, group: 'Clipboard', enabled: hasSelection, run: () => s().copySelection(false) },
-  { id: 'cut', label: 'Cut', shortcut: `${mod}X`, group: 'Clipboard', enabled: hasSelection, run: () => s().copySelection(true) },
-  { id: 'paste', label: 'Paste', shortcut: `${mod}V`, group: 'Clipboard', enabled: () => !!s().clipboard, run: () => void s().paste() },
+  { id: 'cut', label: 'Cut', shortcut: `${mod}X`, group: 'Clipboard', enabled: () => hasSelection() && writable(), run: () => s().copySelection(true) },
+  { id: 'paste', label: 'Paste', shortcut: `${mod}V`, group: 'Clipboard', enabled: () => !!s().clipboard && writable(), run: () => void s().paste() },
   { id: 'copy-path', label: 'Copy Path', shortcut: `${mod}⇧C`, group: 'Clipboard', run: () => void copyText((hasSelection() ? tab().selected : [tab().dir]).join('\n'), 'path') },
   { id: 'copy-rel', label: 'Copy Relative Path', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map((p) => relativeTo(p, tab().dir)).join('\n'), 'relative path') },
   { id: 'copy-name', label: 'Copy Filename', group: 'Clipboard', enabled: hasSelection, run: () => void copyText(tab().selected.map(basename).join('\n'), 'filename') },
@@ -88,7 +100,7 @@ export const commands: Command[] = [
     } },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
   { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },
-  { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', run: () => {
+  { id: 'dir-size', label: 'Recalculate Folder Sizes', keywords: 'size disk usage refresh fresh', group: 'View', enabled: () => !tab().archive, run: () => {
       const t = tab()
       const pool = t.activeQuery !== null ? t.results : t.items
       const sel = new Set(t.selected)
@@ -101,7 +113,7 @@ export const commands: Command[] = [
   { id: 'sort-kind', label: 'Sort by Kind', group: 'View', run: () => s().setSort('kind') },
 
   // Search
-  { id: 'search', label: 'Search', keywords: 'find filter query', shortcut: `${mod}F`, group: 'Search', run: () => s().requestFocus('search') },
+  { id: 'search', label: 'Search', keywords: 'find filter query', shortcut: `${mod}F`, group: 'Search', enabled: () => !tab().archive, run: () => s().requestFocus('search') },
   { id: 'save-search', label: 'Save Current Search…', group: 'Search', enabled: () => !!tab().activeQuery, run: () => s().set({ prompt: { kind: 'saveSearch', initial: tab().activeQuery ?? '' } }) },
   { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
   { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true }) },

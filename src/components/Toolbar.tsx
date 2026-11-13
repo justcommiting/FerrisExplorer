@@ -130,6 +130,14 @@ function LocationBar() {
       title="Click empty space to type a path"
       className="flex h-8 min-w-0 flex-1 cursor-text items-center overflow-hidden rounded-md border bg-field px-1.5 font-mono text-[12.5px] hover:border-input"
     >
+      {tab.archive && (
+        <span
+          className="mr-1 shrink-0 rounded border border-input px-1.5 font-sans text-[10.5px] tracking-wide text-muted-foreground uppercase"
+          title="Read-only archive"
+        >
+          archive
+        </span>
+      )}
       {parts.map(([label, path], i) => (
         <div key={path} className="flex min-w-0 shrink items-center">
           {i > 1 && <span aria-hidden className="px-0.5 text-dim">{sep}</span>}

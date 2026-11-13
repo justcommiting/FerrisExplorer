@@ -39,7 +39,7 @@ pub trait FileProvider: Send + Sync {
 }
 
 /// Best-effort MIME type from the file extension.
-fn mime_for(path: &Path, is_dir: bool) -> &'static str {
+pub(crate) fn mime_for(path: &Path, is_dir: bool) -> &'static str {
     if is_dir {
         return "inode/directory";
     }

@@ -16,6 +16,7 @@ pub enum OpKind {
     Delete,
     Duplicate,
     Compress,
+    Extract,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

@@ -11,6 +11,7 @@ const VERB: Record<string, string> = {
   delete: 'Deleting',
   duplicate: 'Duplicating',
   compress: 'Compressing',
+  extract: 'Extracting',
 }
 
 export function StatusBar() {

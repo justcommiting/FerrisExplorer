@@ -8,7 +8,7 @@ use std::path::Path;
 
 use base64::Engine;
 
-const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PREVIEW_LINES: usize = 30;
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
 
@@ -38,12 +38,24 @@ fn image_mime(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub fn decode_preview(path: &Path) -> Preview {
-    let ext = path
-        .extension()
+fn extension_of(path: &Path) -> String {
+    path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn image_preview(mime: &str, bytes: &[u8]) -> Preview {
+    Preview::Image {
+        data_url: format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ),
+    }
+}
+
+pub fn decode_preview(path: &Path) -> Preview {
+    let ext = extension_of(path);
 
     if let Some(mime) = image_mime(&ext) {
         let too_big = std::fs::metadata(path)
@@ -53,12 +65,7 @@ pub fn decode_preview(path: &Path) -> Preview {
             return Preview::None;
         }
         return match std::fs::read(path) {
-            Ok(bytes) => Preview::Image {
-                data_url: format!(
-                    "data:{mime};base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                ),
-            },
+            Ok(bytes) => image_preview(mime, &bytes),
             Err(_) => Preview::None,
         };
     }
@@ -70,7 +77,26 @@ pub fn decode_preview(path: &Path) -> Preview {
     let Ok(file) = std::fs::File::open(path) else {
         return Preview::None;
     };
-    let reader = std::io::BufReader::new(file);
+    text_preview(std::io::BufReader::new(file))
+}
+
+/// The preview of an entry read out of an archive. `bytes` holds at most the
+/// first `MAX_PREVIEW_BYTES` of the entry, whose full size is `size`.
+pub fn decode_entry_preview(name: &Path, size: u64, bytes: &[u8]) -> Preview {
+    let ext = extension_of(name);
+    if let Some(mime) = image_mime(&ext) {
+        if size > MAX_PREVIEW_BYTES {
+            return Preview::None;
+        }
+        return image_preview(mime, bytes);
+    }
+    if !TEXT_EXTENSIONS.contains(&ext.as_str()) {
+        return Preview::None;
+    }
+    text_preview(bytes)
+}
+
+fn text_preview(reader: impl std::io::BufRead) -> Preview {
     let mut lines = Vec::new();
     let mut bytes = 0usize;
     let mut truncated = false;

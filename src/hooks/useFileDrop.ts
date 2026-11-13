@@ -50,6 +50,10 @@ export function useFileDrop() {
       const t = targetAt(p.position.x, p.position.y)
       const st = useExplorer.getState()
       const pane = st.tabs.find((tab) => tab.id === (t.tabId ?? st.activeTabId)) ?? st.activeTab()
+      if (pane.archive) {
+        toast.error("Can't copy into an archive", { description: 'Archives are read-only. Drop onto a folder outside it.' })
+        return
+      }
       void api
         .resolveDrop(p.paths, t.dir, pane.dir)
         .then((plan) => st.startTransfer(plan.sources, plan.dest, false))

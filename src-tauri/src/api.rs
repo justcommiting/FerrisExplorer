@@ -89,8 +89,23 @@ pub async fn drive_usage() -> CmdResult<Vec<DriveUsage>> {
 
 #[tauri::command]
 pub async fn list_dir(path: PathBuf) -> CmdResult<Vec<VNode>> {
-    blocking(move || crate::core::list_dir(&path).map_err(|e| crate::core::describe_list_error(&e)))
-        .await
+    blocking(move || {
+        // An archive (or a folder inside one) is listed from its index instead.
+        if !path.is_dir() {
+            if let Some(loc) = crate::archive::locate(&path) {
+                return crate::archive::list(&loc, crate::archive::LIMITS);
+            }
+        }
+        crate::core::list_dir(&path).map_err(|e| crate::core::describe_list_error(&e))
+    })
+    .await
+}
+
+/// Whether a path is inside an archive, and which one. The archive's own root
+/// counts as inside, with an empty `inner`.
+#[tauri::command]
+pub async fn archive_context(path: PathBuf) -> CmdResult<Option<crate::archive::Location>> {
+    blocking(move || Ok(crate::archive::locate(&path))).await
 }
 
 /// Resolve what the user typed in the location bar to an existing folder.
@@ -481,6 +496,10 @@ pub struct GitStatus {
 #[tauri::command]
 pub async fn git_status(dir: PathBuf) -> CmdResult<Option<GitStatus>> {
     blocking(move || {
+        // A folder inside an archive is not part of the repository around the archive.
+        if crate::archive::any_inside(std::slice::from_ref(&dir)) {
+            return Ok(None);
+        }
         Ok(crate::git::query(&dir).map(|info| GitStatus {
             root: info.root,
             branch: info.branch,
@@ -503,7 +522,11 @@ pub async fn git_diff(path: PathBuf) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn preview(path: PathBuf) -> CmdResult<crate::preview::Preview> {
-    blocking(move || Ok(crate::preview::decode_preview(&path))).await
+    blocking(move || match crate::archive::locate(&path) {
+        Some(loc) if !loc.inner.is_empty() => Ok(crate::archive::preview(&loc)),
+        _ => Ok(crate::preview::decode_preview(&path)),
+    })
+    .await
 }
 
 // ── Launching ─────────────────────────────────────────────────────────────
@@ -541,6 +564,7 @@ pub async fn open_in_editor(path: PathBuf) -> CmdResult<()> {
 #[tauri::command]
 pub async fn rename_path(path: PathBuf, new_name: String) -> CmdResult<PathBuf> {
     blocking(move || {
+        crate::archive::ensure_writable(&[&path])?;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let dest = ops::safe_child(parent, &new_name)?;
         crate::desktop::rename_without_clobbering(&path, &dest)?;
@@ -552,6 +576,7 @@ pub async fn rename_path(path: PathBuf, new_name: String) -> CmdResult<PathBuf> 
 #[tauri::command]
 pub async fn create_folder(dir: PathBuf, name: String) -> CmdResult<PathBuf> {
     blocking(move || {
+        crate::archive::ensure_writable(&[&dir])?;
         let dest = ops::safe_child(&dir, &name)?;
         std::fs::create_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         Ok(dest)
@@ -584,6 +609,7 @@ fn forget_in_index(paths: &[PathBuf]) {
 /// Move to the OS trash. Undo puts the items back with `restore_from_trash`.
 #[tauri::command]
 pub async fn trash_paths(paths: Vec<PathBuf>) -> CmdResult<recycle::Removed> {
+    crate::archive::ensure_writable(&paths)?;
     blocking(move || {
         let removed = recycle::delete_items(&recycle::OsTrasher, recycle::Mode::Trash, &paths);
         forget_in_index(&removed.done);
@@ -595,6 +621,7 @@ pub async fn trash_paths(paths: Vec<PathBuf>) -> CmdResult<recycle::Removed> {
 /// Permanently delete, with no way back. Returns the paths that could not be removed.
 #[tauri::command]
 pub async fn delete_permanently(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, String)>> {
+    crate::archive::ensure_writable(&paths)?;
     blocking(move || {
         let removed = recycle::delete_items(&recycle::OsTrasher, recycle::Mode::Permanent, &paths);
         forget_in_index(&removed.done);
@@ -614,10 +641,16 @@ pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<recycle::Resto
 /// Reports the pairs that moved, so the caller can keep the rest.
 #[tauri::command]
 pub async fn move_exact(pairs: Vec<(PathBuf, PathBuf)>) -> CmdResult<ops::MoveOutcome> {
+    let both: Vec<PathBuf> = pairs
+        .iter()
+        .flat_map(|(a, b)| [a.clone(), b.clone()])
+        .collect();
+    crate::archive::ensure_writable(&both)?;
     blocking(move || Ok(ops::move_exact(&pairs))).await
 }
 
 /// Copy or move `sources` into `dest_dir`. Progress arrives as `op-progress`.
+/// Items inside an archive are extracted into `dest_dir`; they can only be copied.
 #[tauri::command]
 pub fn transfer_paths(
     state: State<'_, AppState>,
@@ -630,6 +663,27 @@ pub fn transfer_paths(
     }
     let id = ops::next_id();
     let cancel = Arc::new(AtomicBool::new(false));
+    if let Some((archive, selections)) = crate::archive::copy_out_request(&sources)? {
+        if cut {
+            return Err("items inside an archive can only be copied, not moved".into());
+        }
+        state
+            .op_cancels
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(id, cancel.clone());
+        crate::archive::spawn_extract(
+            id,
+            OpKind::Copy,
+            archive,
+            selections,
+            dest_dir,
+            cancel,
+            state.op_tx.clone(),
+        );
+        return Ok(id);
+    }
+    crate::archive::ensure_writable(&[&dest_dir])?;
     state
         .op_cancels
         .lock()
@@ -661,13 +715,54 @@ pub async fn resolve_drop(
     hovered: Option<PathBuf>,
     pane_dir: PathBuf,
 ) -> CmdResult<ops::DropPlan> {
-    blocking(move || ops::plan_drop(&sources, hovered.as_deref(), &pane_dir)).await
+    blocking(move || {
+        let mut targets = vec![pane_dir.clone()];
+        targets.extend(hovered.clone());
+        crate::archive::ensure_writable(&targets)?;
+        ops::plan_drop(&sources, hovered.as_deref(), &pane_dir)
+    })
+    .await
+}
+
+/// Extract a whole archive into `dest_dir`, as a folder named after the archive.
+#[tauri::command]
+pub fn extract_archive(
+    state: State<'_, AppState>,
+    archive: PathBuf,
+    dest_dir: PathBuf,
+) -> CmdResult<u64> {
+    let selection = crate::archive::whole_archive(&archive)?;
+    if !dest_dir.is_dir() {
+        return Err(format!("{} is not a folder", dest_dir.display()));
+    }
+    let id = ops::next_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .op_cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, cancel.clone());
+    crate::archive::spawn_extract(
+        id,
+        OpKind::Extract,
+        archive,
+        vec![selection],
+        dest_dir,
+        cancel,
+        state.op_tx.clone(),
+    );
+    Ok(id)
 }
 
 /// Drag `paths` out of the window into another app (Finder, Explorer, a mail
 /// composer). The other app receives the real files and they are copied.
 #[tauri::command]
 pub async fn start_drag(window: tauri::WebviewWindow, paths: Vec<PathBuf>) -> CmdResult<()> {
+    if crate::archive::any_inside(&paths) {
+        return Err(
+            "dragging items out of an archive isn't supported yet; copy them instead".into(),
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         let _ = (window, paths);
@@ -758,6 +853,7 @@ fn finished(
 
 #[tauri::command]
 pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> CmdResult<u64> {
+    crate::archive::ensure_writable(&sources)?;
     let id = ops::next_id();
     let tx = state.op_tx.clone();
     std::thread::spawn(move || {
@@ -788,6 +884,7 @@ pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> Cmd
 
 #[tauri::command]
 pub fn compress_path(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64> {
+    crate::archive::ensure_writable(&[&path])?;
     let id = ops::next_id();
     let tx = state.op_tx.clone();
     std::thread::spawn(move || {

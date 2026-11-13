@@ -23,6 +23,11 @@ base64 = "0.22"
 fs4 = { version = "1.1.0", features = ["sync"] }
 trash = "5"
 drag = "2.1.1"
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
+tar = { version = "0.4.46", default-features = false }
+flate2 = "1.1.11"
+lzma-rust2 = "0.25.0"
+bzip2 = "0.5.2"
 
 [profile.release]
 opt-level = 3

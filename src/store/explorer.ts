@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import {
   api,
   errorText,
+  type ArchiveLocation,
   type GitStatus,
   type IndexState,
   type OpProgress,
@@ -11,6 +12,7 @@ import {
   type SearchEvent,
   type VNode,
 } from '@/lib/api'
+import { isArchiveName } from '@/lib/archive'
 import { basename, parentOf } from '@/lib/format'
 import { isRedoable, PartialChangeError, reverseChange, replayChange, type UndoEntry } from '@/lib/undo'
 
@@ -43,6 +45,8 @@ export interface Tab {
   cursor: string | null
   sort: { col: SortColumn; dir: SortDir }
   git: GitStatus | null
+  /** Set while `dir` is inside an archive (or is its root). Archives are read-only. */
+  archive: ArchiveLocation | null
 }
 
 export type Prompt =
@@ -50,6 +54,7 @@ export type Prompt =
   | { kind: 'newFolder'; initial: string }
   | { kind: 'moveTo'; initial: string }
   | { kind: 'saveSearch'; initial: string }
+  | { kind: 'extractTo'; archive: string; initial: string }
 
 export type DirSize = number | 'pending' | 'failed'
 export type Pane = 'primary' | 'split'
@@ -131,6 +136,8 @@ interface Actions {
   paste(): Promise<void>
   duplicateSelection(): Promise<void>
   compressSelection(): Promise<void>
+  /** Extract a whole archive into `destDir`, as a folder named after it. */
+  extractArchive(archive: string, destDir: string): Promise<void>
   trashPaths(paths: string[]): Promise<void>
   deletePermanently(paths: string[]): Promise<void>
   submitPrompt(value: string): Promise<void>
@@ -199,11 +206,21 @@ function makeTab(dir: string): Tab {
     cursor: null,
     sort: { col: 'name', dir: 'asc' },
     git: null,
+    archive: null,
   }
 }
 
 function reportError(title: string, e: unknown) {
   toast.error(title, { description: errorText(e) })
+}
+
+/** Archives are read-only: say so and stop the change before it is asked of the backend. */
+function refuseInArchive(t: Tab, what: string): boolean {
+  if (!t.archive) return false
+  toast.error(`${what} isn't available inside an archive`, {
+    description: 'Archives are read-only. Copy the items out to change them.',
+  })
+  return true
 }
 
 /** "“a.txt”" for one path, "3 items" for several. */
@@ -304,11 +321,13 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     const otherId = focusedPane === 'split' ? activeTabId : splitTabId
     const other = tabs.find((t) => t.id === otherId)
     if (!other || from.selected.length === 0) return
+    if (refuseInArchive(other, cut ? 'Moving into it' : 'Copying into it')) return
     await get().startTransfer(from.selected, other.dir, cut)
   },
 
   async startTransfer(paths, dest, cut) {
     if (paths.length === 0) return
+    if (cut && refuseInArchive(get().activeTab(), 'Moving')) return
     try {
       const id = await api.transferPaths(paths, dest, cut)
       const what = paths.length === 1 ? basename(paths[0]) : `${paths.length} items`
@@ -435,8 +454,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (!tab) return
     const dir = tab.dir
     get().updateTab(id, { loading: true })
+    const context = api.archiveContext(dir).catch(() => null)
     try {
       const items = await api.listDir(dir)
+      const archive = await context
       get().updateTab(id, (t) => {
         if (t.dir !== dir) return {}
         const alive = new Set(items.map((n) => n.path))
@@ -444,9 +465,11 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           items,
           loading: false,
           listingError: null,
+          archive,
           selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
         }
       })
+      if (archive) return
       // Fill in folder sizes without being asked. This folder's own total is
       // only shown when the index can answer it: walking all of it (say, the
       // home folder) on every visit would be far too slow.
@@ -457,15 +480,25 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       )
       get().calculateDirSizes(wanted)
     } catch (e) {
+      const archive = await context
       get().updateTab(id, (t) =>
-        t.dir === dir ? { items: [], loading: false, listingError: errorText(e) } : {},
+        t.dir === dir ? { items: [], loading: false, listingError: errorText(e), archive } : {},
       )
     }
   },
 
   async openNode(node) {
+    if (get().activeTab().archive) {
+      // Entries inside an archive are not files on disk; folders still open.
+      if (node.is_dir) return get().navigate(node.path)
+      toast('Copy it out of the archive to open it')
+      return
+    }
     const navigable = node.is_dir || (node.is_symlink && (await api.isNavigable(node.path)))
     if (navigable) {
+      await get().navigate(node.path)
+    } else if (!node.is_symlink && isArchiveName(node.name)) {
+      // An archive opens as a folder; its contents are read in place.
       await get().navigate(node.path)
     } else {
       api.openPath(node.path).catch((e) => reportError('Could not open file', e))
@@ -477,6 +510,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     const pool = t.activeQuery ? t.results : t.items
     const nodes = pool.filter((n) => t.selected.includes(n.path))
     if (nodes.length === 1) return get().openNode(nodes[0])
+    if (t.archive) {
+      toast('Copy items out of the archive to open them')
+      return
+    }
     for (const n of nodes) {
       if (!n.is_dir) api.openPath(n.path).catch((e) => reportError('Could not open file', e))
     }
@@ -490,6 +527,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
 
   async runSearch(query) {
     const t = get().activeTab()
+    if (t.archive) {
+      toast.error("Search isn't available inside an archive")
+      return
+    }
     const q = (query ?? t.query).trim()
     if (!q) {
       get().clearSearch()
@@ -567,8 +608,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   copySelection(cut) {
-    const paths = get().activeTab().selected
+    const t = get().activeTab()
+    const paths = t.selected
     if (paths.length === 0) return
+    if (cut && refuseInArchive(t, 'Cutting')) return
     set({ clipboard: { cut, paths } })
     toast(`${cut ? 'Cut' : 'Copied'} ${paths.length} item${paths.length === 1 ? '' : 's'}`)
   },
@@ -576,6 +619,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   async paste() {
     const clip = get().clipboard
     if (!clip) return
+    if (refuseInArchive(get().activeTab(), 'Pasting')) return
     await get().startTransfer(clip.paths, get().activeTab().dir, clip.cut)
     if (clip.cut) set({ clipboard: null })
   },
@@ -583,6 +627,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   async duplicateSelection() {
     const paths = get().activeTab().selected
     if (!paths.length) return
+    if (refuseInArchive(get().activeTab(), 'Duplicating')) return
     try {
       const id = await api.duplicatePaths(paths)
       set((s) => ({
@@ -595,13 +640,16 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   async compressSelection() {
-    const first = get().activeTab().selected[0]
+    const t = get().activeTab()
+    if (refuseInArchive(t, 'Compressing')) return
+    const first = t.selected[0]
     if (first) await api.compressPath(first).catch((e) => reportError('Compress failed', e))
   },
 
   async trashPaths(paths) {
     if (paths.length === 0) return
     const t = get().activeTab()
+    if (refuseInArchive(t, 'Deleting')) return
     try {
       const out = await api.trashPaths(paths)
       if (out.failures.length) {
@@ -689,7 +737,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (p.kind === 'move') {
       get().pushUndo({ label: `move ${describeItems(sources)}`, change: { kind: 'move', pairs: p.outcomes } })
     } else {
-      const verb = p.kind === 'duplicate' ? 'duplicate' : 'copy'
+      const verb = p.kind === 'duplicate' ? 'duplicate' : p.kind === 'extract' ? 'extract' : 'copy'
       get().pushUndo({
         label: `${verb} ${describeItems(sources)}`,
         change: { kind: 'copy', created: p.outcomes.map(([, dest]) => dest) },
@@ -709,6 +757,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   async deletePermanently(paths) {
+    if (refuseInArchive(get().activeTab(), 'Deleting')) return
     try {
       const failures = await api.deletePermanently(paths)
       if (failures.length) {
@@ -733,6 +782,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     try {
       switch (prompt.kind) {
         case 'rename': {
+          if (refuseInArchive(t, 'Renaming')) return
           if (!value.trim() || value === basename(prompt.path)) return
           const dest = await api.renamePath(prompt.path, value)
           get().pushUndo({ label: `rename to “${basename(dest)}”`, change: { kind: 'rename', from: prompt.path, to: dest } })
@@ -741,6 +791,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           break
         }
         case 'newFolder': {
+          if (refuseInArchive(t, 'Creating a folder')) return
           if (!value.trim()) return
           const dest = await api.createFolder(t.dir, value)
           get().pushUndo({ label: `create “${basename(dest)}”`, change: { kind: 'createFolder', path: dest } })
@@ -753,6 +804,11 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           await get().startTransfer(t.selected, dest, true)
           break
         }
+        case 'extractTo': {
+          const dest = await api.resolveLocation(value)
+          await get().extractArchive(prompt.archive, dest)
+          break
+        }
         case 'saveSearch': {
           const query = t.activeQuery ?? t.query
           get().saveSearch(value.trim() || query, query)
@@ -761,11 +817,30 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       }
     } catch (e) {
       reportError(
-        { rename: 'Rename failed', newFolder: 'New folder failed', moveTo: 'Move failed', saveSearch: 'Save failed' }[
-          prompt.kind
-        ],
+        {
+          rename: 'Rename failed',
+          newFolder: 'New folder failed',
+          moveTo: 'Move failed',
+          extractTo: 'Extract failed',
+          saveSearch: 'Save failed',
+        }[prompt.kind],
         e,
       )
+    }
+  },
+
+  async extractArchive(archive, destDir) {
+    try {
+      const id = await api.extractArchive(archive, destDir)
+      set((s) => ({
+        opsMeta: {
+          ...s.opsMeta,
+          [id]: { title: `Extract ${basename(archive)} to ${basename(destDir) || destDir}`, started: Date.now() },
+        },
+      }))
+      get().claimOp(id)
+    } catch (e) {
+      reportError('Extract failed', e)
     }
   },
 

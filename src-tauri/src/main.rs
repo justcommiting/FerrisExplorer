@@ -3,6 +3,7 @@
 
 mod analyzer;
 mod api;
+mod archive;
 mod core;
 mod db;
 mod desktop;
@@ -78,6 +79,8 @@ fn main() {
             api::places,
             api::drive_usage,
             api::list_dir,
+            api::archive_context,
+            api::extract_archive,
             api::resolve_location,
             api::is_navigable,
             api::watch_dirs,

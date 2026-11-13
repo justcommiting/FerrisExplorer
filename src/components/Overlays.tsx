@@ -167,6 +167,7 @@ const PROMPT_TEXT = {
   newFolder: { title: 'New folder', action: 'Create', hint: 'Created in the current folder.' },
   moveTo: { title: 'Move to', action: 'Move', hint: 'Destination folder path. ~ expands to your home folder.' },
   saveSearch: { title: 'Save search', action: 'Save', hint: 'Name shown in the sidebar.' },
+  extractTo: { title: 'Extract to', action: 'Extract', hint: 'Folder to extract into. The contents go in a new folder named after the archive.' },
 } as const
 
 export function PromptDialog() {

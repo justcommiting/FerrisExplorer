@@ -78,7 +78,7 @@ function EmptyState({ icon, title, detail }: { icon: React.ReactNode; title: str
 
 const MENU: (string | '-')[] = [
   'open', 'editor', 'reveal', '-', 'copy', 'cut', 'paste', '-', 'copy-path', 'copy-name', '-',
-  'rename', 'duplicate', 'move-to', 'compress', 'dir-size', 'git-diff', '-', 'new-folder', 'terminal', '-', 'delete',
+  'rename', 'duplicate', 'move-to', 'compress', 'extract-here', 'extract-to', 'dir-size', 'git-diff', '-', 'new-folder', 'terminal', '-', 'delete',
 ]
 
 function RowMenu() {
@@ -88,7 +88,7 @@ function RowMenu() {
         if (id === '-') return <ContextMenuSeparator key={`sep-${i}`} />
         const cmd = commandById[id]
         const enabled = !cmd.enabled || cmd.enabled()
-        if (!enabled && (id === 'git-diff' || id === 'paste')) return null
+        if (!enabled && (id === 'git-diff' || id === 'paste' || id.startsWith('extract-'))) return null
         return (
           <ContextMenuItem
             key={id}
@@ -313,7 +313,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
                   <div
                     key={node.path}
                     data-index={v.index}
-                    data-drop-dir={node.is_dir ? node.path : undefined}
+                    data-drop-dir={node.is_dir && !tab.archive ? node.path : undefined}
                     onPointerDown={(e) => {
                       if (e.button !== 0) return
                       const paths = selected.has(node.path) ? tab.selected : [node.path]

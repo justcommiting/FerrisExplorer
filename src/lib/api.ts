@@ -15,6 +15,12 @@ export interface VNode {
   mime_type: string
 }
 
+/** A path inside an archive: the archive file and the path inside it ("" for its root). */
+export interface ArchiveLocation {
+  archive: string
+  inner: string
+}
+
 export interface Places {
   home: string
   drives: string[]
@@ -63,7 +69,7 @@ export interface SearchStarted {
 
 export interface OpProgress {
   id: number
-  kind: 'copy' | 'move' | 'delete' | 'duplicate' | 'compress'
+  kind: 'copy' | 'move' | 'delete' | 'duplicate' | 'compress' | 'extract'
   message: string
   bytes_done: number
   bytes_total: number
@@ -147,6 +153,8 @@ export const api = {
   places: () => invoke<Places>('places'),
   driveUsage: () => invoke<DriveUsage[]>('drive_usage'),
   listDir: (path: string) => invoke<VNode[]>('list_dir', { path }),
+  archiveContext: (path: string) => invoke<ArchiveLocation | null>('archive_context', { path }),
+  extractArchive: (archive: string, destDir: string) => invoke<number>('extract_archive', { archive, destDir }),
   resolveLocation: (raw: string) => invoke<string>('resolve_location', { raw }),
   isNavigable: (path: string) => invoke<boolean>('is_navigable', { path }),
   watchDirs: (dirs: string[]) => invoke<void>('watch_dirs', { dirs }),
