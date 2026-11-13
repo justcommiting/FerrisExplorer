@@ -2,8 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, ChevronRight, ExternalLink, Loader2, PieChart, RotateCw } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { api, errorText, type SpaceNode } from '@/lib/api'
-import { formatSize } from '@/lib/format'
+import {
+  api,
+  errorText,
+  spaceHistory,
+  type SpaceChange,
+  type SpaceChanges,
+  type SpaceNode,
+  type SpacePeriod,
+} from '@/lib/api'
+import { basename, formatSize } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
 
@@ -175,10 +183,144 @@ function Treemap({
   )
 }
 
+// ── What changed ──────────────────────────────────────────────────────────
+
+const PERIODS: { value: SpacePeriod; label: string }[] = [
+  { value: 'day', label: 'Day' },
+  { value: 'week', label: 'Week' },
+  { value: 'month', label: 'Month' },
+]
+
+const signed = (bytes: number) => `${bytes >= 0 ? '+' : '\u2212'}${formatSize(Math.abs(bytes))}`
+
+function ChangeSection({ title, rows, onOpen }: { title: string; rows: SpaceChange[]; onOpen: (path: string) => void }) {
+  const max = Math.max(1, ...rows.map((r) => Math.abs(r.delta)))
+  return (
+    <section className="flex flex-col gap-1">
+      <h2 className="m-0 mb-1 text-[11px] font-normal tracking-[.08em] text-muted-foreground uppercase">
+        {title} · {rows.length}
+      </h2>
+      <ol className="m-0 flex list-none flex-col gap-0.5 p-0">
+        {rows.map((r) => {
+          const up = r.delta >= 0
+          const gone = r.new_size === 0
+          return (
+            <li key={r.path}>
+              <button
+                onClick={() => onOpen(r.path)}
+                disabled={gone}
+                title={`${r.path}\n${formatSize(r.old_size)} \u2192 ${formatSize(r.new_size)}`}
+                className="flex w-full flex-col gap-1 rounded-md px-2 py-1.5 text-left hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
+              >
+                <span className="flex justify-between gap-3 text-xs">
+                  <span className={cn('truncate', gone && 'text-muted-foreground line-through')}>{basename(r.path) || r.path}</span>
+                  <span className={cn('shrink-0 font-mono', up ? 'text-primary' : 'text-muted-foreground')}>{signed(r.delta)}</span>
+                </span>
+                <span className="h-1 overflow-hidden rounded-sm bg-border">
+                  <span
+                    className={cn('block h-full', up ? 'bg-primary' : 'bg-muted-foreground')}
+                    style={{ width: `${Math.max(2, (Math.abs(r.delta) / max) * 100)}%` }}
+                  />
+                </span>
+              </button>
+            </li>
+          )
+        })}
+      </ol>
+    </section>
+  )
+}
+
+function ChangeLists({ diff, onOpen }: { diff: SpaceChanges['diff']; onOpen: (path: string) => void }) {
+  const sections: [string, SpaceChange[]][] = [
+    ['Grew', diff.grown],
+    ['Shrank', diff.shrunk],
+    ['New folders', diff.new],
+    ['Deleted', diff.deleted],
+  ]
+  const shown = sections.filter(([, rows]) => rows.length > 0)
+  if (shown.length === 0) {
+    return <p className="m-auto text-sm text-muted-foreground">No folder changed noticeably.</p>
+  }
+  return (
+    <>
+      {shown.map(([title, rows]) => (
+        <ChangeSection key={title} title={title} rows={rows} onOpen={onOpen} />
+      ))}
+    </>
+  )
+}
+
+function ChangesView({ onOpen }: { onOpen: (path: string) => void }) {
+  const [period, setPeriod] = useState<SpacePeriod>('week')
+  // Tagged with the period it answers, so a stale result never shows under a new period.
+  const [result, setResult] = useState<{ period: SpacePeriod; data?: SpaceChanges; error?: string } | null>(null)
+
+  useEffect(() => {
+    let current = true
+    spaceHistory.changes(period).then(
+      (data) => {
+        if (current) setResult({ period, data })
+      },
+      (e) => {
+        if (current) setResult({ period, error: errorText(e) })
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [period])
+  const shown = result?.period === period ? result : null
+  const data = shown?.data ?? null
+  const error = shown?.error ?? null
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto">
+      <div className="flex flex-wrap items-center gap-3">
+        <div role="group" aria-label="Compare with" className="flex rounded-md border border-input p-0.5">
+          {PERIODS.map((p) => (
+            <button
+              key={p.value}
+              aria-pressed={period === p.value}
+              onClick={() => setPeriod(p.value)}
+              className={cn(
+                'h-7 rounded px-3 text-[13px]',
+                period === p.value ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent',
+              )}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        {data?.baseline_at != null && (
+          <span className="text-xs text-muted-foreground">
+            Compared with {new Date(data.baseline_at * 1000).toLocaleString()}
+          </span>
+        )}
+      </div>
+      {error && <p className="m-auto text-sm text-muted-foreground">{error}</p>}
+      {!error && !data && (
+        <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" /> Comparing…
+        </div>
+      )}
+      {!error && data && data.baseline_at === null && (
+        <p className="m-auto max-w-md text-center text-sm text-muted-foreground">
+          {data.first_snapshot_at === null
+            ? 'Not enough history yet. The first snapshot is taken after the next index build, or within a day.'
+            : `Not enough history yet. First snapshot taken ${new Date(data.first_snapshot_at * 1000).toLocaleString()}.`}
+        </p>
+      )}
+      {!error && data && data.baseline_at !== null && <ChangeLists diff={data.diff} onOpen={onOpen} />}
+    </div>
+  )
+}
+
 export function SpaceUsage() {
   const open = useExplorer((s) => s.spaceFinderOpen)
   const set = useExplorer((s) => s.set)
   const home = useExplorer((s) => s.home)
+  const view = useExplorer((s) => s.spaceFinderView)
   const [root, setRoot] = useState<string | null>(null)
   const [data, setData] = useState<{ tree: SpaceNode; from_index: boolean } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -224,6 +366,11 @@ export function SpaceUsage() {
       if (parent && parent !== data.tree.path) void load(/^[A-Za-z]:$/.test(parent) ? parent + '\\' : parent)
     }
   }
+  const openChange = (path: string) => {
+    setTrail([])
+    set({ spaceFinderView: 'map' })
+    void load(path)
+  }
   const openInExplorer = (path: string) => {
     set({ spaceFinderOpen: false })
     void useExplorer.getState().navigate(path)
@@ -238,6 +385,7 @@ export function SpaceUsage() {
       <DialogContent
         className="flex h-[86vh] max-w-none flex-col gap-0 p-0 sm:max-w-[min(1200px,94vw)]"
         onKeyDown={(e) => {
+          if (view === 'changes') return
           if (e.key === 'Backspace') {
             e.preventDefault()
             up()
@@ -265,7 +413,22 @@ export function SpaceUsage() {
             </DialogDescription>
           </div>
           <div className="ml-auto flex items-center gap-3 text-xs text-muted-foreground">
-            {data && (data.from_index ? 'From the live index, no rescan needed' : 'Scanned from disk (folder not in the index)')}
+            {view === 'map' && data && (data.from_index ? 'From the live index, no rescan needed' : 'Scanned from disk (folder not in the index)')}
+            <div role="group" aria-label="View" className="flex rounded-md border border-input p-0.5">
+              {(['map', 'changes'] as const).map((v) => (
+                <button
+                  key={v}
+                  aria-pressed={view === v}
+                  onClick={() => set({ spaceFinderView: v })}
+                  className={cn(
+                    'h-7 rounded px-2.5 text-[13px]',
+                    view === v ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-accent',
+                  )}
+                >
+                  {v === 'map' ? 'Map' : 'What changed'}
+                </button>
+              ))}
+            </div>
             <button
               onClick={() => void load(root, true)}
               disabled={loading}
@@ -278,13 +441,14 @@ export function SpaceUsage() {
 
         <div className="flex min-h-0 flex-1">
           <main className="flex min-w-0 flex-1 flex-col gap-2 p-4">
-            {error && <p className="m-auto text-sm text-muted-foreground">{error}</p>}
-            {!error && !tree && (
+            {view === 'changes' && <ChangesView onOpen={openChange} />}
+            {view === 'map' && error && <p className="m-auto text-sm text-muted-foreground">{error}</p>}
+            {view === 'map' && !error && !tree && (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" /> Measuring folders…
               </div>
             )}
-            {!error && tree && (
+            {view === 'map' && !error && tree && (
               <>
                 {tree.size === 0 ? (
                   <p className="m-auto text-sm text-muted-foreground">This folder is empty.</p>
@@ -300,6 +464,7 @@ export function SpaceUsage() {
             )}
           </main>
 
+          {view === 'map' && (
           <aside className="flex w-80 shrink-0 flex-col gap-4 overflow-y-auto border-l bg-card p-4">
             {detail && (
               <div className="flex flex-col gap-1">
@@ -359,6 +524,7 @@ export function SpaceUsage() {
               </ol>
             </div>
           </aside>
+          )}
         </div>
       </DialogContent>
     </Dialog>

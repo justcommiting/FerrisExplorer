@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::archive;
@@ -128,6 +129,9 @@ pub struct Comparison {
     pub by: CompareBy,
     pub entries: Vec<Entry>,
     pub skipped: Vec<Skip>,
+    /// Everything each side held, for checking a folder before it is trashed.
+    #[serde(skip)]
+    trees: Arc<Trees>,
 }
 
 pub fn next_id() -> u64 {
@@ -212,10 +216,27 @@ pub fn classify(left: Stat, right: Stat, same_contents: Option<bool>) -> Status 
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Walked {
     files: BTreeMap<String, Stat>,
     skipped: Vec<Skip>,
+}
+
+/// Both sides as the comparison walked them, so a folder can be checked
+/// against what was seen under it before anything is trashed.
+#[derive(Clone, Debug, Default)]
+struct Trees {
+    left: Walked,
+    right: Walked,
+}
+
+impl Trees {
+    fn of(&self, side: Side) -> &Walked {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
 }
 
 /// Record a problem inside `prefix`. The folder is then left out of the
@@ -381,8 +402,8 @@ pub fn compare(
         return Ok(None);
     };
 
-    let mut skipped = l.skipped;
-    skipped.extend(r.skipped);
+    let mut skipped = l.skipped.clone();
+    skipped.extend(r.skipped.clone());
     let blocked: HashSet<String> = skipped.iter().map(|s| s.rel.clone()).collect();
 
     let all: BTreeSet<&str> = l
@@ -476,6 +497,7 @@ pub fn compare(
         by,
         entries,
         skipped,
+        trees: Arc::new(Trees { left: l, right: r }),
     }))
 }
 
@@ -562,6 +584,7 @@ pub struct Plan {
     pub actions: Vec<Action>,
     /// Picks left out at planning time, with why.
     pub skipped: Vec<(String, String)>,
+    trees: Arc<Trees>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -680,6 +703,7 @@ pub fn plan(c: &Comparison, id: u64, picks: &[(String, Pick)]) -> Result<Plan, S
         right,
         actions,
         skipped,
+        trees: c.trees.clone(),
     })
 }
 
@@ -722,8 +746,13 @@ pub struct Outcome {
     pub removed: u64,
     /// Items this run wrote, deepest first, so undo trashes children before their folders.
     pub created: Vec<PathBuf>,
-    /// Old versions and removed items now in the Trash, under their original paths.
+    /// The same items as they were left, for undo to check before trashing them.
+    pub written: Vec<CreatedItem>,
+    /// Removed items now in the Trash, under their original paths.
     pub trashed: Vec<PathBuf>,
+    /// Old versions overwritten by this run. Each is in the Trash under its `aside`
+    /// name, not its real path, so undo restores it from there and renames it back.
+    pub set_aside: Vec<SetAside>,
     /// Actions that went wrong, with why.
     pub failures: Vec<(String, String)>,
     /// Actions left alone because the item changed since the comparison.
@@ -765,28 +794,132 @@ fn parents_ok(root: &Path, rel: &str) -> Result<(), String> {
 
 /// Move `path` to the Trash and note it for undo.
 fn trash_into(trasher: &dyn Trasher, path: &Path, out: &mut Outcome) -> Result<(), String> {
-    let removed = recycle::delete_items(trasher, Mode::Trash, &[path.to_path_buf()]);
-    if let Some((_, why)) = removed.failures.into_iter().next() {
-        return Err(format!("could not move it to the Trash: {why}"));
-    }
+    trash_one(trasher, path)?;
     out.trashed.push(path.to_path_buf());
     Ok(())
 }
 
-/// A name beside `dst` that nothing uses yet, for the copy to be written to.
-fn temp_beside(dst: &Path, plan_id: u64) -> Result<PathBuf, String> {
+/// Move `path` to the Trash.
+fn trash_one(trasher: &dyn Trasher, path: &Path) -> Result<(), String> {
+    let removed = recycle::delete_items(trasher, Mode::Trash, &[path.to_path_buf()]);
+    if let Some((_, why)) = removed.failures.into_iter().next() {
+        return Err(format!("could not move it to the Trash: {why}"));
+    }
+    Ok(())
+}
+
+/// A name beside `dst` that nothing uses yet. `tag` says what it is for.
+fn beside(dst: &Path, plan_id: u64, tag: &str) -> Result<PathBuf, String> {
     let dir = dst.parent().ok_or("no folder to write into")?;
     let name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or("no file name")?;
     for n in 0..100 {
-        let candidate = dir.join(format!(".{name}.ferris-sync-{plan_id}-{n}.tmp"));
+        let candidate = dir.join(format!(".{name}.ferris-sync-{plan_id}-{tag}{n}.tmp"));
         if fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
     }
     Err("could not pick a temporary name".into())
+}
+
+fn occupied(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Note what was just written at `dst`, as it now is.
+fn record_created(out: &mut Outcome, dst: &Path) {
+    out.created.push(dst.to_path_buf());
+    out.written.extend(CreatedItem::of(dst));
+}
+
+/// Whether the folder at `dst`, relative path `rel`, still holds exactly what
+/// the comparison walked under it. Trashing a folder takes everything inside
+/// it, so anything new, changed, or never judged keeps the folder in place.
+fn subtree_unchanged(
+    dst: &Path,
+    rel: &str,
+    side: Side,
+    walked: &Walked,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    const UNJUDGED: &str = "it holds items the comparison could not judge";
+    let prefix = format!("{rel}/");
+    if walked.skipped.iter().any(|s| s.rel.starts_with(&prefix)) {
+        return Ok(Some(UNJUDGED.into()));
+    }
+    let before: BTreeMap<&str, Stat> = walked
+        .files
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, v)| (&k[prefix.len()..], *v))
+        .collect();
+    let now = walk(dst, side, cancel, &mut |_| {})?.ok_or("cancelled")?;
+    if !now.skipped.is_empty() {
+        return Ok(Some(UNJUDGED.into()));
+    }
+    let after: BTreeMap<&str, Stat> = now.files.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    Ok((before != after).then(|| CHANGED.to_string()))
+}
+
+/// Whether the item at `dst` may be trashed: it is still what the comparison
+/// saw. For a folder, the whole tree under it must also still match.
+fn unchanged_for_trash(
+    plan: &Plan,
+    side: Side,
+    rel: &str,
+    dst: &Path,
+    expected: Option<Stat>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    match expected {
+        Some(s) if s.kind == Kind::Dir => {
+            if !is_real_dir(dst) {
+                return Ok(Some(CHANGED.into()));
+            }
+            subtree_unchanged(dst, rel, side, plan.trees.of(side), cancel)
+        }
+        _ if still(expected, dst) => Ok(None),
+        _ => Ok(Some(CHANGED.into())),
+    }
+}
+
+/// Put something new at `dst` in place of what is there. The old version is
+/// first moved aside, under a unique name in the same folder. `land` places the
+/// new one, and if that fails the old version goes straight back. The old
+/// version is trashed, under its aside name, only after the new one has landed.
+fn swap_in(
+    trasher: &dyn Trasher,
+    dst: &Path,
+    plan_id: u64,
+    out: &mut Outcome,
+    land: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let aside = beside(dst, plan_id, "old")?;
+    desktop::rename_noreplace(dst, &aside)
+        .map_err(|e| format!("could not set the old version aside: {e}"))?;
+    if let Err(e) = land(dst) {
+        return match desktop::rename_noreplace(&aside, dst) {
+            Ok(()) => Err(e),
+            Err(back) => Err(format!(
+                "{e}; the old version could not be put back, and is at {}: {back}",
+                aside.display()
+            )),
+        };
+    }
+    record_created(out, dst);
+    trash_one(trasher, &aside)
+        .map_err(|e| format!("{e}; the old version is still at {}", aside.display()))?;
+    out.set_aside.push(SetAside {
+        path: dst.to_path_buf(),
+        aside,
+    });
+    Ok(())
 }
 
 /// Give `path` the modification time `mtime_ns`, so the copy compares equal.
@@ -806,17 +939,19 @@ fn apply(
     plan: &Plan,
     a: &Action,
     cancel: &AtomicBool,
+    place: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
     out: &mut Outcome,
 ) -> Result<Option<String>, String> {
     validate_rel(&a.rel)?;
     let dst = root_of(plan, a.to).join(&a.rel);
+    let target_ok = || unchanged_for_trash(plan, a.to, &a.rel, &dst, a.to_stat, cancel);
     match a.op {
         Op::Remove => {
             if let Err(reason) = parents_ok(root_of(plan, a.to), &a.rel) {
                 return Ok(Some(reason));
             }
-            if !still(a.to_stat, &dst) {
-                return Ok(Some(CHANGED.into()));
+            if let Some(reason) = target_ok()? {
+                return Ok(Some(reason));
             }
             trash_into(trasher, &dst, out)?;
             Ok(None)
@@ -832,70 +967,93 @@ fn apply(
                 return Ok(Some(CHANGED.into()));
             }
             if replaces {
-                if !still(a.to_stat, &dst) {
-                    return Ok(Some(CHANGED.into()));
+                if let Some(reason) = target_ok()? {
+                    return Ok(Some(reason));
                 }
-            } else if fs::symlink_metadata(&dst).is_ok() {
+            } else if occupied(&dst) {
                 return Ok(Some("something appeared there since the comparison".into()));
             }
 
             if a.is_dir {
                 if replaces {
-                    trash_into(trasher, &dst, out)?;
+                    swap_in(trasher, &dst, plan.id, out, &|at| {
+                        fs::create_dir(at).map_err(|e| e.to_string())
+                    })?;
+                } else {
+                    fs::create_dir(&dst).map_err(|e| e.to_string())?;
+                    record_created(out, &dst);
                 }
-                fs::create_dir(&dst).map_err(|e| e.to_string())?;
-                out.created.push(dst);
                 return Ok(None);
             }
 
-            // Write the new bytes beside the destination first, so a failure
-            // before the swap leaves the old version exactly where it was.
-            let tmp = temp_beside(&dst, plan.id)?;
-            let result = copy_then_swap(trasher, &src, &dst, &tmp, a, cancel, out);
-            match &result {
-                Ok(None) => out.created.push(dst),
-                // Whatever is still at the temporary name was never swapped in.
-                _ => {
-                    let _ = fs::remove_file(&tmp);
-                }
-            }
-            result
+            copy_then_swap(
+                trasher, plan.id, &src, &dst, a, replaces, cancel, place, &target_ok, out,
+            )
         }
     }
 }
 
-/// The file half of a copy: write `tmp`, check the source did not change while
-/// writing, trash any old version, then move `tmp` into place without replacing.
+/// The file half of a copy: write a temporary beside `dst`, check the source did
+/// not change while writing, then place it. A replacement goes through `swap_in`,
+/// so the old version is never trashed before the new one has landed.
+#[allow(clippy::too_many_arguments)]
 fn copy_then_swap(
     trasher: &dyn Trasher,
+    plan_id: u64,
     src: &Path,
     dst: &Path,
-    tmp: &Path,
     a: &Action,
+    replaces: bool,
     cancel: &AtomicBool,
+    place: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    target_ok: &dyn Fn() -> Result<Option<String>, String>,
     out: &mut Outcome,
 ) -> Result<Option<String>, String> {
     let stat = a.from_stat.ok_or("no source to copy")?;
-    ops::copy_recursive(src, tmp, cancel, &mut |_| {})?;
-    set_mtime(tmp, stat.mtime_ns).map_err(|e| e.to_string())?;
+    let tmp = beside(dst, plan_id, "new")?;
+    let written = ops::copy_recursive(src, &tmp, cancel, &mut |_| {})
+        .and_then(|()| set_mtime(&tmp, stat.mtime_ns).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     if !still(a.from_stat, src) {
+        let _ = fs::remove_file(&tmp);
         return Ok(Some("changed while it was being copied".into()));
     }
-    let replaces = matches!(a.op, Op::Copy { replaces: true, .. });
-    if replaces {
-        if !still(a.to_stat, dst) {
-            return Ok(Some(CHANGED.into()));
+
+    let mut left_alone = None;
+    let placed = if replaces {
+        match target_ok() {
+            Ok(None) => swap_in(trasher, dst, plan_id, out, &|at| {
+                place(&tmp, at).map_err(|e| e.to_string())
+            }),
+            Ok(Some(reason)) => {
+                left_alone = Some(reason);
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        trash_into(trasher, dst, out)?;
+    } else {
+        place(&tmp, dst)
+            .map_err(|e| e.to_string())
+            .map(|()| record_created(out, dst))
+    };
+    if let Some(reason) = left_alone {
+        let _ = fs::remove_file(&tmp);
+        return Ok(Some(reason));
     }
-    desktop::rename_noreplace(tmp, dst).map_err(|e| {
-        if replaces {
-            format!("{e}; the old version is in the Trash")
-        } else {
-            e.to_string()
+    match placed {
+        Ok(()) => Ok(None),
+        Err(e) => {
+            // The temporary holds the only copy of the new bytes when the old
+            // version is stranded aside, so it is kept in that case.
+            if !replaces || occupied(dst) {
+                let _ = fs::remove_file(&tmp);
+            }
+            Err(e)
         }
-    })?;
-    Ok(None)
+    }
 }
 
 /// Carry out the plan. Stops between actions when `cancel` is raised. The
@@ -905,6 +1063,18 @@ pub fn execute(
     plan: &Plan,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
+) -> Result<Outcome, String> {
+    execute_with(trasher, plan, cancel, progress, &desktop::rename_noreplace)
+}
+
+/// `execute`, with the step that places a new file as a parameter, so a test
+/// can make that step fail.
+fn execute_with(
+    trasher: &dyn Trasher,
+    plan: &Plan,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+    place: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Outcome, String> {
     check_roots(&plan.left, &plan.right)?;
     let mut out = Outcome {
@@ -920,7 +1090,7 @@ pub fn execute(
             break;
         }
         progress(done, total);
-        match apply(trasher, plan, a, cancel, &mut out) {
+        match apply(trasher, plan, a, cancel, place, &mut out) {
             Ok(None) => match a.op {
                 Op::Copy {
                     replaces: false, ..
@@ -939,7 +1109,144 @@ pub fn execute(
     }
     progress(total, total);
     out.created.sort_by(|a, b| b.cmp(a));
+    out.written.sort_by(|a, b| b.path.cmp(&a.path));
     Ok(out)
+}
+
+/// An item a sync wrote, as it was left. Undo trashes it only while it still matches.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CreatedItem {
+    pub path: PathBuf,
+    pub dir: bool,
+    pub size: u64,
+    /// Full precision, as a string, since a JSON number cannot hold it exactly.
+    pub mtime_ns: String,
+}
+
+impl CreatedItem {
+    fn of(path: &Path) -> Option<CreatedItem> {
+        let stat = Stat::of(&fs::symlink_metadata(path).ok()?)?;
+        Some(CreatedItem {
+            path: path.to_path_buf(),
+            dir: stat.kind == Kind::Dir,
+            size: stat.size,
+            mtime_ns: stat.mtime_ns.to_string(),
+        })
+    }
+}
+
+/// An old version a sync moved aside to overwrite `path`. It sits in the Trash
+/// under `aside`, the name it had when it was trashed.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SetAside {
+    pub path: PathBuf,
+    pub aside: PathBuf,
+}
+
+/// What undoing a sync's writes came to.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct WrittenUndo {
+    /// Written items trashed.
+    pub done: Vec<PathBuf>,
+    /// Old versions put back at their real paths.
+    pub restored: Vec<PathBuf>,
+    pub failures: Vec<(PathBuf, String)>,
+    /// Items left in place, with why. They changed since the sync wrote them.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Whether an item is still as the sync left it. A folder must be empty now,
+/// since its contents were undone first, and not counting them is what
+/// keeps the folder's own time out of the check.
+fn left_as_written(item: &CreatedItem) -> Result<(), String> {
+    let now = fs::symlink_metadata(&item.path).map_err(|_| "is no longer there".to_string())?;
+    if item.dir {
+        if !now.is_dir() {
+            return Err(CHANGED.into());
+        }
+        let mut entries = fs::read_dir(&item.path).map_err(|e| e.to_string())?;
+        return match entries.next() {
+            None => Ok(()),
+            Some(_) => Err("is not empty".into()),
+        };
+    }
+    let want: u128 = item
+        .mtime_ns
+        .parse()
+        .map_err(|_| "has no recorded time".to_string())?;
+    match Stat::of(&now) {
+        Some(s) if s.kind == Kind::File && s.size == item.size && s.mtime_ns == want => Ok(()),
+        _ => Err(CHANGED.into()),
+    }
+}
+
+/// Trash what a sync wrote, but only the items still as the sync left them.
+/// Deepest first, so a folder is trashed after what is inside it.
+pub fn trash_unchanged(trasher: &dyn Trasher, written: &[CreatedItem]) -> WrittenUndo {
+    let mut order: Vec<&CreatedItem> = written.iter().collect();
+    order.sort_by(|a, b| b.path.cmp(&a.path));
+    let mut out = WrittenUndo::default();
+    for item in order {
+        if let Err(why) = left_as_written(item) {
+            out.skipped.push((item.path.clone(), why));
+            continue;
+        }
+        let removed = recycle::delete_items(trasher, Mode::Trash, std::slice::from_ref(&item.path));
+        out.done.extend(removed.done);
+        out.failures.extend(removed.failures);
+    }
+    out
+}
+
+/// Undo a sync's overwrites. Trash each written new version that is still as the
+/// sync left it, then put each old version back: restore it from the Trash to
+/// its aside name, and rename it to the real path. An old version waits in the
+/// Trash while its new version is still there, and is left there when the real
+/// path is occupied. Each item stops only itself, and is reported.
+pub fn undo_sync(
+    trasher: &dyn Trasher,
+    written: &[CreatedItem],
+    set_aside: &[SetAside],
+) -> WrittenUndo {
+    let mut out = trash_unchanged(trasher, written);
+    for pair in set_aside {
+        let stuck = out
+            .failures
+            .iter()
+            .chain(out.skipped.iter())
+            .find(|(p, _)| *p == pair.path)
+            .map(|(_, why)| why.clone());
+        if let Some(why) = stuck {
+            out.skipped.push((
+                pair.path.clone(),
+                format!("its new version was not trashed ({why})"),
+            ));
+            continue;
+        }
+        if occupied(&pair.path) {
+            out.failures
+                .push((pair.path.clone(), "something is there again".into()));
+            continue;
+        }
+        if let Err(e) = trasher.restore(&pair.aside) {
+            out.failures.push((
+                pair.path.clone(),
+                format!(
+                    "{e} (the old version is in the Trash as {})",
+                    pair.aside.display()
+                ),
+            ));
+            continue;
+        }
+        match desktop::rename_noreplace(&pair.aside, &pair.path) {
+            Ok(()) => out.restored.push(pair.path.clone()),
+            Err(e) => out.failures.push((
+                pair.path.clone(),
+                format!("{e} (the old version is at {})", pair.aside.display()),
+            )),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -994,6 +1301,8 @@ mod tests {
         dir: PathBuf,
         seq: RefCell<u32>,
         moved: RefCell<Vec<PathBuf>>,
+        /// Where each trashed item is kept, with the path it came from.
+        kept: RefCell<Vec<(PathBuf, PathBuf)>>,
     }
 
     impl MoveTrash {
@@ -1002,6 +1311,7 @@ mod tests {
                 dir: dir.to_path_buf(),
                 seq: RefCell::new(0),
                 moved: RefCell::new(Vec::new()),
+                kept: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1014,18 +1324,42 @@ mod tests {
                 *s
             };
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            fs::rename(path, self.dir.join(format!("{n}-{name}"))).map_err(|e| e.to_string())?;
+            let kept = self.dir.join(format!("{n}-{name}"));
+            fs::rename(path, &kept).map_err(|e| e.to_string())?;
             self.moved.borrow_mut().push(path.to_path_buf());
+            self.kept.borrow_mut().push((kept, path.to_path_buf()));
             Ok(())
         }
 
-        fn restore(&self, _original: &Path) -> Result<(), String> {
-            Err("the stub does not restore".into())
+        /// Put back the newest item that came from `original`, as the OS does.
+        fn restore(&self, original: &Path) -> Result<(), String> {
+            let mut kept = self.kept.borrow_mut();
+            let at = kept
+                .iter()
+                .rposition(|(_, from)| from == original)
+                .ok_or_else(|| format!("{} is not in the Trash", original.display()))?;
+            let (now, _) = kept.remove(at);
+            fs::rename(&now, original).map_err(|e| e.to_string())
         }
     }
 
     fn no_cancel() -> AtomicBool {
         AtomicBool::new(false)
+    }
+
+    /// The contents of the one item in a stub trash whose name starts with `prefix`.
+    fn trashed_bytes(trash: &Path, prefix: &str) -> Vec<u8> {
+        let found: Vec<PathBuf> = fs::read_dir(trash)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        fs::read(&found[0]).unwrap()
+    }
+
+    fn trash_is_empty(trash: &Path) -> bool {
+        fs::read_dir(trash).unwrap().next().is_none()
     }
 
     /// Plans report canonical roots, so tests compare against those too.
@@ -1237,9 +1571,19 @@ mod tests {
         assert!(out.failures.is_empty(), "{:?}", out.failures);
         assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"new bytes");
         assert_eq!(fs::read(r.join("fresh.txt")).unwrap(), b"brand new");
-        // The old version went to the trash, not to nowhere.
-        assert_eq!(fs::read(trash.path().join("1-a.txt")).unwrap(), b"old");
-        assert_eq!(out.trashed, vec![r.join("a.txt")]);
+        // The old version went to the trash, not to nowhere. It is recorded under
+        // its set-aside name, since that is what the trash holds, and the real path too.
+        assert_eq!(trashed_bytes(trash.path(), "1-"), b"old");
+        assert!(out.trashed.is_empty(), "{:?}", out.trashed);
+        assert_eq!(out.set_aside.len(), 1);
+        assert_eq!(out.set_aside[0].path, r.join("a.txt"));
+        assert_eq!(out.set_aside[0].aside.parent(), Some(r.as_path()));
+        assert!(out.set_aside[0]
+            .aside
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("ferris-sync"));
         assert_eq!(out.created.len(), 2);
         // No temporary file is left behind.
         let names: Vec<String> = fs::read_dir(&r)
@@ -1254,6 +1598,63 @@ mod tests {
         let again = run_compare(&l, &r, CompareBy::Metadata);
         assert_eq!(status_of(&again, "a.txt"), Some(Status::Identical));
         assert_eq!(status_of(&again, "fresh.txt"), Some(Status::Identical));
+    }
+
+    /// Overwrite `a.txt` in the right folder, with the old version going to `stub`'s trash.
+    /// Returns the right folder and the sync's outcome.
+    fn overwrite_a(tmp: &TempDir, stub: &MoveTrash, id: u64) -> (PathBuf, Outcome) {
+        let (l, r) = (canon(tmp.dir("l")), canon(tmp.dir("r")));
+        touch(&l.join("a.txt"), b"new bytes", 200);
+        touch(&r.join("a.txt"), b"old", 100);
+        let c = run_compare(&l, &r, CompareBy::Metadata);
+        let plan = plan(&c, id, &bulk_picks(&c, Bulk::UpdateRight)).unwrap();
+        let out = execute(stub, &plan, &no_cancel(), &mut |_, _| {}).unwrap();
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        (r, out)
+    }
+
+    #[test]
+    fn undo_puts_an_overwritten_version_back_through_its_set_aside_name() {
+        let tmp = TempDir::new("undo_overwrite");
+        let trash = TempDir::new("undo_overwrite_trash");
+        let stub = MoveTrash::new(trash.path());
+        let (r, out) = overwrite_a(&tmp, &stub, 12);
+
+        let undo = undo_sync(&stub, &out.written, &out.set_aside);
+        assert!(
+            undo.failures.is_empty() && undo.skipped.is_empty(),
+            "{:?} {:?}",
+            undo.failures,
+            undo.skipped
+        );
+        assert_eq!(undo.done, vec![r.join("a.txt")]);
+        assert_eq!(undo.restored, vec![r.join("a.txt")]);
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"old");
+        // The new version is in the Trash, and no set-aside name is left in the folder.
+        assert_eq!(trashed_bytes(trash.path(), "2-a.txt"), b"new bytes");
+        let names: Vec<String> = fs::read_dir(&r)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string()]);
+    }
+
+    #[test]
+    fn undo_leaves_an_old_version_in_the_trash_when_its_real_path_is_taken() {
+        let tmp = TempDir::new("undo_occupied");
+        let trash = TempDir::new("undo_occupied_trash");
+        let stub = MoveTrash::new(trash.path());
+        let (r, out) = overwrite_a(&tmp, &stub, 13);
+        // The new version is gone, and something else now sits at the real path.
+        touch(&r.join("a.txt"), b"occupant", 300);
+
+        let undo = undo_sync(&stub, &[], &out.set_aside);
+        assert!(undo.restored.is_empty(), "{:?}", undo.restored);
+        assert_eq!(undo.failures.len(), 1, "{:?}", undo.failures);
+        assert_eq!(undo.failures[0].0, r.join("a.txt"));
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"occupant");
+        // The old version is still in the Trash, where it can be restored by hand.
+        assert_eq!(trashed_bytes(trash.path(), "1-"), b"old");
     }
 
     #[test]
@@ -1382,5 +1783,109 @@ mod tests {
             b"left only"
         );
         assert_eq!(fs::read(l.join("new.txt")).unwrap(), b"right only");
+    }
+
+    #[test]
+    fn a_failed_placement_puts_the_old_version_back_and_trashes_nothing() {
+        let tmp = TempDir::new("place_fail");
+        let trash = TempDir::new("place_fail_trash");
+        let (l, r) = (canon(tmp.dir("l")), canon(tmp.dir("r")));
+        touch(&l.join("a.txt"), b"new bytes", 200);
+        touch(&r.join("a.txt"), b"old", 100);
+
+        let c = run_compare(&l, &r, CompareBy::Metadata);
+        let plan = plan(&c, 15, &[("a.txt".to_string(), Pick::CopyRight)]).unwrap();
+        let stub = MoveTrash::new(trash.path());
+        let failing =
+            |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::Error::other("injected")) };
+        let out = execute_with(&stub, &plan, &no_cancel(), &mut |_, _| {}, &failing).unwrap();
+
+        assert_eq!(out.failures.len(), 1, "{:?}", out.failures);
+        assert!(out.failures[0].1.contains("injected"));
+        assert_eq!(fs::read(r.join("a.txt")).unwrap(), b"old");
+        assert!(out.trashed.is_empty() && out.created.is_empty());
+        assert!(stub.moved.borrow().is_empty());
+        assert!(trash_is_empty(trash.path()));
+        // The temporary copy is removed too, so only the old version is left.
+        let names: Vec<String> = fs::read_dir(&r)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string()]);
+    }
+
+    #[test]
+    fn a_folder_that_gained_a_nested_file_since_the_comparison_is_not_trashed() {
+        let tmp = TempDir::new("nested_new");
+        let trash = TempDir::new("nested_new_trash");
+        let (l, r) = (canon(tmp.dir("l")), canon(tmp.dir("r")));
+        touch(&r.join("old/inner.txt"), b"gone", 100);
+
+        let c = run_compare(&l, &r, CompareBy::Metadata);
+        // A file appears two folders deep, where the folder's own time does not show it.
+        touch(&r.join("old/sub/new.txt"), b"unjudged", 300);
+
+        let plan = plan(&c, 16, &bulk_picks(&c, Bulk::MirrorLeftRight)).unwrap();
+        let out = execute(
+            &MoveTrash::new(trash.path()),
+            &plan,
+            &no_cancel(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.removed, 0);
+        assert!(out
+            .skipped
+            .iter()
+            .any(|(rel, why)| rel == "old" && why == CHANGED));
+        assert!(out.trashed.is_empty());
+        assert!(trash_is_empty(trash.path()));
+        assert_eq!(fs::read(r.join("old/sub/new.txt")).unwrap(), b"unjudged");
+        assert_eq!(fs::read(r.join("old/inner.txt")).unwrap(), b"gone");
+    }
+
+    #[test]
+    fn a_sync_records_what_it_wrote_and_undo_leaves_changed_items_alone() {
+        let tmp = TempDir::new("written");
+        let trash = TempDir::new("written_trash");
+        let undo_trash = TempDir::new("written_undo_trash");
+        let (l, r) = (canon(tmp.dir("l")), canon(tmp.dir("r")));
+        touch(&l.join("d/f.txt"), b"hi", 100);
+        touch(&l.join("fresh.txt"), b"brand new", 150);
+
+        let c = run_compare(&l, &r, CompareBy::Metadata);
+        let plan = plan(&c, 17, &bulk_picks(&c, Bulk::UpdateRight)).unwrap();
+        let out = execute(
+            &MoveTrash::new(trash.path()),
+            &plan,
+            &no_cancel(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        assert_eq!(out.written.len(), 3, "{:?}", out.written);
+        let fresh = out
+            .written
+            .iter()
+            .find(|w| w.path == r.join("fresh.txt"))
+            .unwrap();
+        let on_disk = Stat::of(&fs::symlink_metadata(r.join("fresh.txt")).unwrap()).unwrap();
+        assert_eq!(fresh.size, 9);
+        assert!(!fresh.dir);
+        assert_eq!(fresh.mtime_ns, on_disk.mtime_ns.to_string());
+
+        // After the sync, one written file is edited.
+        touch(&r.join("fresh.txt"), b"edited!", 500);
+        let undone = trash_unchanged(&MoveTrash::new(undo_trash.path()), &out.written);
+        assert_eq!(undone.skipped.len(), 1, "{:?}", undone.skipped);
+        assert_eq!(
+            undone.skipped[0],
+            (r.join("fresh.txt"), CHANGED.to_string())
+        );
+        // The folder is undone after what is inside it.
+        assert_eq!(undone.done, vec![r.join("d/f.txt"), r.join("d")]);
+        assert!(undone.failures.is_empty());
+        assert_eq!(fs::read(r.join("fresh.txt")).unwrap(), b"edited!");
+        assert!(!r.join("d").exists());
     }
 }

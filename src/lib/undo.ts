@@ -1,7 +1,7 @@
 // Undo and redo for the changes the user makes. Each change records the paths
 // it touched, so the reverse can be asked of the backend, which refuses
 // anything that would overwrite a file.
-import { api, type RenameOutcome } from '@/lib/api'
+import { api, type CreatedItem, type RenameOutcome, type SetAside, type WrittenUndo } from '@/lib/api'
 import { basename, parentOf } from '@/lib/format'
 
 export type Change =
@@ -16,11 +16,13 @@ export type Change =
   /** Renames done as one batch, as [from, to]. Swaps and cycles need the batch, not single moves. */
   | { kind: 'batchRename'; pairs: [string, string][] }
   /**
-   * A folder sync: items written, and old versions or removed items moved to the
-   * Trash. Undo trashes the written items, then puts the trashed ones back.
-   * Not redoable, like copies.
+   * A folder sync: items written, old versions overwritten, and removed items moved
+   * to the Trash. Undo trashes the written items that are still as the sync left
+   * them, puts each overwritten old version back from its set-aside name, then
+   * restores the removed items. Items that changed are left in place and stay on
+   * the stack. Not redoable, like copies.
    */
-  | { kind: 'sync'; created: string[]; trashed: string[] }
+  | { kind: 'sync'; created: string[]; written: CreatedItem[]; trashed: string[]; setAside: SetAside[] }
 
 export interface UndoEntry {
   /** Past tense, without the verb's subject: "rename to “b.txt”". */
@@ -106,6 +108,15 @@ function batchStopped(out: RenameOutcome): never {
   throw new Error(lines.join('\n'))
 }
 
+function syncChange(
+  created: string[],
+  written: CreatedItem[],
+  trashed: string[],
+  setAside: SetAside[],
+): Change {
+  return { kind: 'sync', created, written, trashed, setAside }
+}
+
 function pathChange(kind: 'trash' | 'copy', paths: string[]): Change {
   return kind === 'trash' ? { kind: 'trash', paths } : { kind: 'copy', created: paths }
 }
@@ -160,22 +171,41 @@ export async function reverseChange(change: Change): Promise<void> {
     }
     case 'sync': {
       const total = itemCount(change)
-      // The written items go first, so their places are free for the trashed versions.
-      if (change.created.length) {
-        const out = await api.trashPaths(change.created)
-        if (out.failures.length) {
-          const rest: Change = { kind: 'sync', created: out.failures.map(([p]) => p), trashed: change.trashed }
-          const done = out.done.length ? { kind: 'sync' as const, created: out.done, trashed: [] } : null
-          stop(total, done, rest, out.failures.map(failReason).join('\n'))
-        }
+      // The new versions go first, so their places are free for the old versions.
+      // An old version comes back only once its new version is in the Trash. An
+      // item that changed since the sync is left in place and stays on the stack.
+      const out: WrittenUndo =
+        change.written.length || change.setAside.length
+          ? await api.trashUnchangedCreated(change.written, change.setAside)
+          : { done: [], restored: [], failures: [], skipped: [] }
+      const trashedNew = new Set(out.done)
+      const putBack = new Set(out.restored)
+      const stuck = [...out.failures, ...out.skipped]
+      if (stuck.length) {
+        const gotThrough = trashedNew.size > 0 || putBack.size > 0
+        const done = gotThrough
+          ? syncChange(
+              change.created.filter((p) => trashedNew.has(p)),
+              change.written.filter((w) => trashedNew.has(w.path)),
+              [],
+              change.setAside.filter((s) => putBack.has(s.path)),
+            )
+          : null
+        const rest = syncChange(
+          change.created.filter((p) => !trashedNew.has(p)),
+          change.written.filter((w) => !trashedNew.has(w.path)),
+          change.trashed,
+          change.setAside.filter((s) => !putBack.has(s.path)),
+        )
+        stop(total, done, rest, stuck.map(failReason).join('\n'))
       }
       if (change.trashed.length) {
-        const out = await api.restoreFromTrash(change.trashed)
-        if (out.failure) {
-          const rest: Change = { kind: 'sync', created: [], trashed: change.trashed.filter((p) => !out.done.includes(p)) }
-          const someDone = change.created.length > 0 || out.done.length > 0
-          const done = someDone ? { kind: 'sync' as const, created: change.created, trashed: out.done } : null
-          stop(total, done, rest, failReason(out.failure))
+        const back = await api.restoreFromTrash(change.trashed)
+        if (back.failure) {
+          const left = change.trashed.filter((p) => !back.done.includes(p))
+          const someDone = change.written.length > 0 || change.setAside.length > 0 || back.done.length > 0
+          const done = someDone ? syncChange(change.created, change.written, back.done, change.setAside) : null
+          stop(total, done, syncChange([], [], left, []), failReason(back.failure))
         }
       }
       return

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,7 +65,10 @@ impl IndexWorkers {
         self.status.indexing = true;
         self.status.syncing = false;
         self.status.message = "Starting indexer…".into();
-        self.worker = Some(IndexWorker::start(&IndexStatus::db_path()));
+        let db = IndexStatus::db_path();
+        // The rebuild deletes the index file; keep its size history.
+        let _ = crate::space::stash_history(&db);
+        self.worker = Some(IndexWorker::start(&db));
     }
 }
 
@@ -183,15 +186,61 @@ pub fn spawn_pump(app: AppHandle, channels: PumpChannels) {
         .name("event-pump".into())
         .spawn(move || {
             let mut index_notice = IndexChangeNotifier::default();
+            let mut snapshot_check = None;
             loop {
                 pump_once(&app, &channels);
                 if index_notice.due(crate::db::index_generation(), Instant::now()) {
                     let _ = app.emit("index-changed", ());
                 }
+                snapshot_tick(&app, &mut snapshot_check, Instant::now());
                 std::thread::sleep(PUMP_INTERVAL);
             }
         })
         .expect("spawn event pump");
+}
+
+/// Set when a full index build finishes. The next tick takes a snapshot.
+static SNAPSHOT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Held while a timer-driven snapshot is being written.
+static SNAPSHOT_RUNNING: AtomicBool = AtomicBool::new(false);
+/// How often the timer checks whether a daily snapshot is due.
+const SNAPSHOT_CHECK_GAP: Duration = Duration::from_secs(600);
+
+/// Take size snapshots for the "what grew" view: one after each full build,
+/// and otherwise at most one a day while the app runs. Writes happen on a
+/// thread so the pump never waits on them.
+fn snapshot_tick(app: &AppHandle, next_check: &mut Option<Instant>, now: Instant) {
+    let requested = SNAPSHOT_REQUESTED.swap(false, Ordering::AcqRel);
+    let timer_due = next_check.is_none_or(|t| now >= t);
+    if !requested && !timer_due {
+        return;
+    }
+    if timer_due {
+        *next_check = Some(now + SNAPSHOT_CHECK_GAP);
+    }
+    let db = IndexStatus::db_path();
+    let idle = app
+        .state::<AppState>()
+        .index
+        .lock()
+        .map(|i| !i.status.indexing)
+        .unwrap_or(false);
+    if !idle || !db.exists() {
+        return;
+    }
+    let unix_now = crate::space::now_unix();
+    if requested {
+        std::thread::spawn(move || {
+            let _ = crate::space::take_snapshot(&db, unix_now);
+        });
+    } else if !SNAPSHOT_RUNNING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            if crate::space::snapshot_due(&db, unix_now) {
+                let _ = crate::space::take_snapshot(&db, unix_now);
+            }
+            SNAPSHOT_RUNNING.store(false, Ordering::Release);
+        });
+    }
 }
 
 /// Emit `index-changed` at most once per `INDEX_CHANGED_GAP`. A change that
@@ -319,6 +368,7 @@ fn pump_index(app: &AppHandle, state: &AppState) {
                         .unwrap_or(0);
                     idx.status.message = format!("Index ✓ ({count} files, {kb} KB)");
                     idx.start_live();
+                    SNAPSHOT_REQUESTED.store(true, Ordering::Release);
                     // Sizes read mid-build are wrong; the next request reloads.
                     if let Ok(mut cache) = state.space_cache.lock() {
                         *cache = None;

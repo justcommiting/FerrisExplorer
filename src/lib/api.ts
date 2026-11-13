@@ -245,12 +245,42 @@ export interface SyncOutcome {
   removed: number
   /** Items this run wrote, deepest first. */
   created: string[]
-  /** Old versions and removed items now in the Trash. */
+  /** The same items as they were left, for undo to check before trashing them. */
+  written: CreatedItem[]
+  /** Removed items now in the Trash. */
   trashed: string[]
+  /** Old versions overwritten, each in the Trash under its aside name. */
+  set_aside: SetAside[]
   failures: [string, string][]
   skipped: [string, string][]
   not_run: number
   cancelled: boolean
+}
+
+/** An item a sync wrote, as it was left. Undo trashes it only while it still matches. */
+export interface CreatedItem {
+  path: string
+  dir: boolean
+  size: number
+  /** Full precision, as a string: a JSON number cannot hold it exactly. */
+  mtime_ns: string
+}
+
+/** An old version a sync moved aside to overwrite `path`. Undo puts it back from `aside`. */
+export interface SetAside {
+  path: string
+  aside: string
+}
+
+/** What undoing a sync's written items came to. */
+export interface WrittenUndo {
+  /** Written items trashed. */
+  done: string[]
+  /** Old versions put back at their real paths. */
+  restored: string[]
+  failures: [string, string][]
+  /** Items left in place, with why. They changed since the sync wrote them. */
+  skipped: [string, string][]
 }
 
 export interface SyncDone {
@@ -333,6 +363,8 @@ export const api = {
   dirIsEmpty: (path: string) => invoke<boolean>('dir_is_empty', { path }),
   trashPaths: (paths: string[]) => invoke<TrashOutcome>('trash_paths', { paths }),
   restoreFromTrash: (paths: string[]) => invoke<RestoreOutcome>('restore_from_trash', { paths }),
+  trashUnchangedCreated: (items: CreatedItem[], setAside: SetAside[]) =>
+    invoke<WrittenUndo>('trash_unchanged_created', { items, setAside }),
   deletePermanently: (paths: string[]) => invoke<[string, string][]>('delete_permanently', { paths }),
   moveExact: (pairs: [string, string][]) => invoke<MoveOutcome>('move_exact', { pairs }),
   transferPaths: (sources: string[], destDir: string, cut: boolean) =>
@@ -404,4 +436,35 @@ export function errorText(e: unknown): string {
   if (typeof e === 'string') return e
   if (e instanceof Error) return e.message
   return String(e)
+}
+
+// ── Size history ("what grew") ───────────────────────────────────────────
+
+export type SpacePeriod = 'day' | 'week' | 'month'
+
+/** One folder's size then and now. `delta` is `new_size - old_size`. */
+export interface SpaceChange {
+  path: string
+  old_size: number
+  new_size: number
+  delta: number
+}
+
+export interface SpaceChanges {
+  period: SpacePeriod
+  /** Unix seconds of the snapshot compared against, or null when none is old enough yet. */
+  baseline_at: number | null
+  /** Unix seconds of the oldest snapshot on record, or null when there are none. */
+  first_snapshot_at: number | null
+  now: number
+  diff: {
+    grown: SpaceChange[]
+    shrunk: SpaceChange[]
+    new: SpaceChange[]
+    deleted: SpaceChange[]
+  }
+}
+
+export const spaceHistory = {
+  changes: (period: SpacePeriod) => invoke<SpaceChanges>('space_changes', { period }),
 }

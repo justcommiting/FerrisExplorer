@@ -138,7 +138,8 @@ export const commands: Command[] = [
     run: () => s().pinSmartFolder(p.name, p.query),
   })),
   { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
-  { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true }) },
+  { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true, spaceFinderView: 'map' }) },
+  { id: 'space-changes', label: 'What Grew Recently…', keywords: 'space growth grew changes history week month disk usage snapshot shrank', group: 'Search', run: () => s().set({ spaceFinderOpen: true, spaceFinderView: 'changes' }) },
   { id: 'duplicates', label: 'Find Duplicates…', keywords: 'duplicate copies same identical clean up dedupe', group: 'Search', enabled: () => !tab().archive, run: () => s().openDuplicateFinder() },
   { id: 'compare', label: 'Compare Folders…', keywords: 'compare diff sync mirror update two folders side by side backup', group: 'File', enabled: () => !tab().archive, run: () => s().openCompare() },
 

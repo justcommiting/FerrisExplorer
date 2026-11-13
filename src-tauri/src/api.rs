@@ -348,6 +348,25 @@ pub async fn space_tree(
     .await
 }
 
+/// Folder size changes over `period`: live sizes against the snapshot nearest
+/// one period ago. Needs the index, since snapshots are kept in it.
+#[tauri::command]
+pub async fn space_changes(
+    state: State<'_, AppState>,
+    period: crate::space::Period,
+) -> CmdResult<crate::space::Changes> {
+    let cache = state.space_cache.clone();
+    blocking(move || {
+        let db = IndexStatus::db_path();
+        if !db.exists() {
+            return Err("No index yet. Build the index first.".into());
+        }
+        let live = crate::space::cached(&cache, &db, false)?;
+        crate::space::changes(&db, &live, period, crate::space::now_unix())
+    })
+    .await
+}
+
 /// Stop a space-usage disk scan, e.g. when its window is closed.
 #[tauri::command]
 pub fn cancel_space_scan(state: State<'_, AppState>) {
@@ -1055,6 +1074,23 @@ pub async fn delete_permanently(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, 
 #[tauri::command]
 pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<recycle::RestoreOutcome> {
     blocking(move || Ok(recycle::restore_items(&recycle::OsTrasher, &paths))).await
+}
+
+/// Undo a sync's overwrites and writes in one call: trash the written items still as
+/// the sync left them, then put each overwritten old version back at its real path.
+#[tauri::command]
+pub async fn trash_unchanged_created(
+    items: Vec<crate::compare::CreatedItem>,
+    set_aside: Vec<crate::compare::SetAside>,
+) -> CmdResult<crate::compare::WrittenUndo> {
+    blocking(move || {
+        Ok(crate::compare::undo_sync(
+            &recycle::OsTrasher,
+            &items,
+            &set_aside,
+        ))
+    })
+    .await
 }
 
 /// Undo or redo a move: each `(from, to)` pair is moved, refusing if any `to` exists.

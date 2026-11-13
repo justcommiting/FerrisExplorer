@@ -119,6 +119,8 @@ interface State {
   paletteOpen: boolean
   quickOpenOpen: boolean
   spaceFinderOpen: boolean
+  /** Which view the space finder opens on. */
+  spaceFinderView: 'map' | 'changes'
   duplicateFinderOpen: boolean
   /** What the duplicate finder searched, and the folder it started from. */
   dupScope: 'folder' | 'index'
@@ -411,6 +413,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   paletteOpen: false,
   quickOpenOpen: false,
   spaceFinderOpen: false,
+  spaceFinderView: 'map',
   duplicateFinderOpen: false,
   dupScope: 'folder',
   dupRoot: '',
@@ -1558,7 +1561,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       if (o.created.length || o.trashed.length) {
         get().pushUndo({
           label: `sync ${get().syncLabel}`,
-          change: { kind: 'sync', created: o.created, trashed: o.trashed },
+          change: { kind: 'sync', created: o.created, written: o.written, trashed: o.trashed, setAside: o.set_aside },
         })
       }
       const parts = `${o.copied} copied, ${o.overwritten} overwritten, ${o.removed} removed`
