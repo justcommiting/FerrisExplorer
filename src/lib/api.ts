@@ -212,6 +212,13 @@ export interface PluginReport {
   errors: PluginError[]
 }
 
+/** Which plugin action a run came from. The backend re-checks it against `hash`. */
+export interface PluginRunRef {
+  file: string
+  hash: string
+  actionId: string
+}
+
 /** The command lines an action would run, from shell.rs planning. */
 export interface PluginPlan {
   template: string
@@ -587,6 +594,9 @@ export const api = {
     invoke<PluginReport>('set_plugin_enabled', { file, hash, enabled }),
   planPluginAction: (file: string, action: string, paths: string[], dir: string) =>
     invoke<PluginPlan>('plan_plugin_action', { file, action, paths, dir }),
+  /** Runs a confirmed plugin action under `runId`. `plugin.hash` is the one the user saw. Not added to shell history. */
+  runPluginAction: (runId: number, plugin: PluginRunRef, paths: string[], dir: string) =>
+    invoke<string[]>('run_plugin_action', { runId, plugin, paths, dir }),
   /** Null when no enabled previewer matches the file. */
   pluginPreview: (path: string, request: number) =>
     invoke<PluginPreviewResult | null>('plugin_preview', { path, request }),

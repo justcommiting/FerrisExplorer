@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 
 import { reloadPlugins, startPluginRun } from '@/commands'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { type ShortcutCheck, pluginShortcuts } from '@/hooks/useShortcuts'
 import { api, errorText, type PluginAction, type PluginView, type PluginWhen } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
@@ -18,7 +19,32 @@ function describeWhen(w: PluginWhen): string {
   return `${kind}${exts}, ${count}`
 }
 
-function ActionRow({ action }: { action: PluginAction }) {
+/** Whether an action's shortcut is bound, and if not, why. `check` is missing while the plugin is off. */
+function ShortcutNote({ text, check }: { text: string; check: ShortcutCheck | undefined }) {
+  if (!check) {
+    return <span className="text-[11.5px] text-muted-foreground">Shortcut {text} is bound once the plugin is enabled</span>
+  }
+  switch (check.state) {
+    case 'bound':
+      return <span className="text-[11.5px] text-muted-foreground">Shortcut {text} is bound</span>
+    case 'builtin':
+      return <span className="text-[11.5px] text-destructive">Shortcut {text} is a built-in key, so it is not bound</span>
+    case 'taken':
+      return (
+        <span className="text-[11.5px] text-destructive">
+          Shortcut {text} is already used by {check.by}, so it is not bound
+        </span>
+      )
+    case 'invalid':
+      return (
+        <span className="text-[11.5px] text-destructive">
+          Shortcut {text} cannot be bound. Use Ctrl or ⌘ with a letter, digit, F1–F12, Enter, Space, Delete or Backspace.
+        </span>
+      )
+  }
+}
+
+function ActionRow({ action, check }: { action: PluginAction; check: ShortcutCheck | undefined }) {
   return (
     <li className="flex flex-col gap-0.5 border-t border-border py-2 first:border-t-0">
       <div className="flex flex-wrap items-center gap-2 text-[13px]">
@@ -27,11 +53,22 @@ function ActionRow({ action }: { action: PluginAction }) {
       </div>
       <code className="selectable font-mono text-[11.5px] break-all text-foreground/80">{action.command}</code>
       <span className="text-[11.5px] text-muted-foreground">Runs on {describeWhen(action.when)}</span>
+      {action.shortcut && <ShortcutNote text={action.shortcut} check={check} />}
     </li>
   )
 }
 
-function PluginCard({ plugin, busy, onToggle }: { plugin: PluginView; busy: boolean; onToggle: () => void }) {
+function PluginCard({
+  plugin,
+  busy,
+  onToggle,
+  checks,
+}: {
+  plugin: PluginView
+  busy: boolean
+  onToggle: () => void
+  checks: Map<string, ShortcutCheck>
+}) {
   return (
     <section className="flex flex-col gap-2 rounded-md border bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -52,7 +89,7 @@ function PluginCard({ plugin, busy, onToggle }: { plugin: PluginView; busy: bool
           <h4 className="text-[11px] tracking-wide text-muted-foreground uppercase">Actions</h4>
           <ul>
             {plugin.actions.map((a) => (
-              <ActionRow key={a.id} action={a} />
+              <ActionRow key={a.id} action={a} check={checks.get(`${plugin.file}#${a.id}`)} />
             ))}
           </ul>
         </div>
@@ -83,6 +120,8 @@ export function PluginsOverlay() {
   const report = useExplorer((s) => s.pluginReport)
   const set = useExplorer((s) => s.set)
   const [busy, setBusy] = useState<string | null>(null)
+  // Which shortcuts are bound, and which collide with a built-in key or another plugin.
+  const checks = useMemo(() => pluginShortcuts(report).checks, [report])
 
   // Load at startup. The palette stays mounted for the whole session, so this runs once.
   useEffect(() => {
@@ -118,7 +157,7 @@ export function PluginsOverlay() {
         )}
         <div className="flex flex-col gap-3">
           {report?.plugins.map((p) => (
-            <PluginCard key={p.file} plugin={p} busy={busy === p.file} onToggle={() => void toggle(p)} />
+            <PluginCard key={p.file} plugin={p} busy={busy === p.file} onToggle={() => void toggle(p)} checks={checks} />
           ))}
         </div>
         {report && report.errors.length > 0 && (
@@ -169,7 +208,7 @@ export function PluginRequestDialog() {
               </Button>
               <Button
                 onClick={() => {
-                  startPluginRun(req)
+                  void startPluginRun(req)
                   close()
                 }}
               >

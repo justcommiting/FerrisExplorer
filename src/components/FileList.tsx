@@ -15,7 +15,7 @@ import {
 } from '@/components/ui/context-menu'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { commandById, runCommand } from '@/commands'
+import { commandById, pluginCommands, runCommand } from '@/commands'
 import type { VNode } from '@/lib/api'
 import { matchesQuickFilter } from '@/lib/quickFilter'
 import { volumeLabel } from '@/lib/listing'
@@ -97,6 +97,9 @@ const MENU: (string | '-')[] = [
 ]
 
 function RowMenu() {
+  const pluginReport = useExplorer((s) => s.pluginReport)
+  // Plugin actions whose `when` fits the selection, after the built-in commands.
+  const plugins = pluginCommands(pluginReport).filter((c) => !c.enabled || c.enabled())
   return (
     <ContextMenuContent className="w-60">
       {MENU.map((id, i) => {
@@ -117,6 +120,12 @@ function RowMenu() {
           </ContextMenuItem>
         )
       })}
+      {plugins.length > 0 && <ContextMenuSeparator />}
+      {plugins.map((c) => (
+        <ContextMenuItem key={c.id} onClick={() => void c.run()} className="text-[12.5px]">
+          {c.label}
+        </ContextMenuItem>
+      ))}
     </ContextMenuContent>
   )
 }

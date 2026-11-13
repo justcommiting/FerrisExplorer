@@ -16,11 +16,25 @@ const PREVIEW_WIDTH = 380
 /** Rows moved by PageUp and PageDown. */
 const PAGE = 10
 
-/** A folder's listing, or why it could not be read. Column 0 uses the tab's own listing. */
-type Listing = { items: VNode[] } | { error: string }
+/**
+ * A folder's listing with the paths git ignores in it, or why it could not be read.
+ * Column 0 uses the tab's own listing.
+ */
+type Listing = { items: VNode[]; ignored: string[] } | { error: string }
 
 function normDir(p: string): string {
   return p.replace(/[\\/]+$/, '').toLowerCase()
+}
+
+/** Reads a folder and asks git which of its entries it ignores. One batched call per read. */
+function readFolder(path: string): Promise<Listing> {
+  return api
+    .listDir(path)
+    .then(async (items): Promise<Listing> => {
+      const ignored = await api.gitIgnored(path, items.map((n) => n.path)).catch(() => [])
+      return { items, ignored }
+    })
+    .catch((e): Listing => ({ error: errorText(e) }))
 }
 
 function Column({
@@ -137,6 +151,7 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
   const isSplit = useExplorer((s) => s.splitTabId !== null)
   const focusRequest = useExplorer((s) => s.focusRequest)
   const showHidden = useExplorer((s) => s.showHidden)
+  const hideIgnored = useExplorer((s) => s.hideIgnored)
   const dirSizes = useExplorer((s) => s.dirSizes)
   const focusPane = useExplorer((s) => s.focusPane)
 
@@ -156,10 +171,7 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
     openedBefore.current = colPath
     for (const path of colPath) {
       if (prev.includes(path)) continue
-      api
-        .listDir(path)
-        .then((items) => setListings((l) => ({ ...l, [path]: { items } })))
-        .catch((e) => setListings((l) => ({ ...l, [path]: { error: errorText(e) } })))
+      void readFolder(path).then((got) => setListings((l) => ({ ...l, [path]: got })))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [colKey])
@@ -172,10 +184,7 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
       const key = normDir(dir)
       for (const path of colPathRef.current) {
         if (normDir(path) !== key) continue
-        api
-          .listDir(path)
-          .then((items) => setListings((l) => ({ ...l, [path]: { items } })))
-          .catch((e) => setListings((l) => ({ ...l, [path]: { error: errorText(e) } })))
+        void readFolder(path).then((got) => setListings((l) => ({ ...l, [path]: got })))
       }
     })
     return () => {
@@ -186,14 +195,14 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
   // Sizes only change the order when sorting by size; otherwise they are left out of the memo.
   const sizesInOrder = tab.sort.col === 'size' ? dirSizes : NO_SIZES
   const columns = useMemo(() => {
-    const visible = (items: VNode[]) => {
-      const sorted = displayItems({ ...tab, items }, showHidden, sizesInOrder)
+    const visible = (items: VNode[], ignored: string[]) => {
+      const sorted = displayItems({ ...tab, items, ignored }, showHidden, sizesInOrder, hideIgnored)
       return tab.filter === null ? sorted : sorted.filter((n) => matchesQuickFilter(n.name, tab.filter ?? ''))
     }
     const out: { path: string; items: VNode[] | null; error: string | null }[] = [
       {
         path: tab.dir,
-        items: tab.loading && tab.items.length === 0 && !tab.listingError ? null : visible(tab.items),
+        items: tab.loading && tab.items.length === 0 && !tab.listingError ? null : visible(tab.items, tab.ignored),
         error: tab.listingError,
       },
     ]
@@ -201,12 +210,12 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
       const got = listings[path]
       if (!got) out.push({ path, items: null, error: null })
       else if ('error' in got) out.push({ path, items: null, error: got.error })
-      else out.push({ path, items: visible(got.items), error: null })
+      else out.push({ path, items: visible(got.items, got.ignored), error: null })
     }
     return out
     // `listings` is keyed by folder path, so colKey already names the folders involved.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.dir, tab.items, tab.loading, tab.listing, tab.listingError, tab.sort, tab.filter, colKey, listings, showHidden, sizesInOrder])
+  }, [tab.dir, tab.items, tab.ignored, tab.loading, tab.listing, tab.listingError, tab.sort, tab.filter, colKey, listings, showHidden, sizesInOrder, hideIgnored])
 
   // The column holding the cursor. A folder row is in the column it opens from; anything else is in the last column.
   const cursor = tab.cursor

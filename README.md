@@ -85,7 +85,7 @@ label = "SHA-256 checksum" # required, shown in the palette as "Examples: SHA-25
 command = "shasum -a 256 {}"
 when = { extensions = [], kind = "files", min = 1 }   # all optional, see below
 confirm = false            # true: show the exact command lines and wait for Run
-shortcut = "Ctrl+Alt+H"    # optional label; keys are not bound yet
+shortcut = "Ctrl+Shift+H"  # optional; bound unless it collides with a built-in
 
 [[previewer]]
 extensions = ["json"]      # required, letters and digits, up to 50 entries
@@ -121,7 +121,9 @@ background when you select it, and its output replaces the built-in preview as p
 selection change cancels a previewer that is still running, and a previewer that runs past
 `timeout_ms` has its process group killed. Archives are not previewed by plugins.
 
-**Not yet.** Actions are not listed in the file context menu, and `shortcut` is not bound to a key.
+Matching actions also appear in the file context menu. A `shortcut` (Ctrl/⌘ plus a letter, digit,
+F1–F12, Enter, Space, Delete or Backspace) is bound unless a built-in or earlier plugin already uses
+it; the Plugins overlay shows which shortcuts were bound.
 
 ## Development
 

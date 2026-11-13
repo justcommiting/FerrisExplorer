@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Copy, Square, X } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { isMac, runCommand } from '@/commands'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -219,19 +218,6 @@ export function ShellPanel() {
     return () => {
       for (const p of subs) void p.then((un) => un())
     }
-  }, [])
-
-  // Ctrl/⌘+Shift+R opens the input. Registered here because the shared key map is elsewhere.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const cmd = isMac ? e.metaKey : e.ctrlKey
-      if (cmd && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'r') {
-        e.preventDefault()
-        runCommand('shell-run')
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
   }, [])
 
   const byInvocation = useMemo(() => {

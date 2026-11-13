@@ -1,7 +1,7 @@
 // Command catalog shared by the command palette, context menu and shortcuts.
 import { toast } from 'sonner'
 
-import { api, errorText, type PluginPlan, type PluginReport, type PluginWhen, type VNode } from '@/lib/api'
+import { api, errorText, type PluginAction, type PluginPlan, type PluginReport, type PluginView, type PluginWhen, type VNode } from '@/lib/api'
 import { isArchiveName } from '@/lib/archive'
 import { basename, parentOf, relativeTo } from '@/lib/format'
 import { type PluginRequest, useExplorer } from '@/store/explorer'
@@ -64,15 +64,19 @@ function selectionEntries(): { name: string; is_dir: boolean }[] {
   })
 }
 
-/** Runs a planned plugin action through the Run Command panel, which streams its output. */
-export function startPluginRun(req: PluginRequest) {
+/** Runs a confirmed plugin action through the Run Command panel, which streams its output. */
+export async function startPluginRun(req: PluginRequest) {
   const st = s()
   st.openShell({ tabId: req.tabId, dir: req.dir, paths: req.paths })
-  void st.runShell(req.plan.template, false)
+  try {
+    await st.runShell(req.plan.template, false, { file: req.file, hash: req.hash, actionId: req.actionId })
+  } catch (e) {
+    toast.error(errorText(e))
+  }
 }
 
 /** Plans an action on the selection. Confirmed actions show their command lines first. */
-export async function runPluginAction(file: string, actionId: string, title: string) {
+export async function runPluginAction(p: PluginView, a: PluginAction) {
   const t = tab()
   if (t.archive) {
     toast.error("Commands can't run inside an archive, which is read-only")
@@ -85,16 +89,17 @@ export async function runPluginAction(file: string, actionId: string, title: str
   const paths = [...t.selected]
   let plan: PluginPlan
   try {
-    plan = await api.planPluginAction(file, actionId, paths, t.dir)
+    plan = await api.planPluginAction(p.file, a.id, paths, t.dir)
   } catch (e) {
     toast.error(errorText(e))
     return
   }
+  const req = { title: a.label, plan, tabId: t.id, dir: t.dir, paths, file: p.file, hash: p.hash, actionId: a.id }
   if (plan.confirm) {
-    s().set({ pluginRequest: { title, plan, tabId: t.id, dir: t.dir, paths } })
+    s().set({ pluginRequest: req })
     return
   }
-  startPluginRun({ title, plan, tabId: t.id, dir: t.dir, paths })
+  await startPluginRun(req)
 }
 
 /** Re-reads the plugin folder. Invalid files are reported with a toast, never thrown. */
@@ -112,7 +117,10 @@ export async function reloadPlugins(quiet = false) {
   }
 }
 
-/** Palette entries for the enabled plugins' actions, shown only when their `when` fits the selection. */
+/**
+ * Commands for the enabled plugins' actions. Each is enabled only when there is a
+ * selection that its `when` fits, and the folder is not an archive.
+ */
 export function pluginCommands(report: PluginReport | null): Command[] {
   if (!report) return []
   return report.plugins
@@ -123,8 +131,8 @@ export function pluginCommands(report: PluginReport | null): Command[] {
         label: `${p.name}: ${a.label}`,
         keywords: `plugin ${p.name}`,
         group: 'Plugins',
-        enabled: () => hasSelection() && whenMatches(a.when, selectionEntries()),
-        run: () => runPluginAction(p.file, a.id, a.label),
+        enabled: () => hasSelection() && writable() && whenMatches(a.when, selectionEntries()),
+        run: () => runPluginAction(p, a),
       })),
     )
 }
@@ -219,6 +227,7 @@ export const commands: Command[] = [
     } },
   { id: 'view-list', label: 'Show as List', keywords: 'list view rows table layout', group: 'View', enabled: () => tab().view === 'columns', run: () => s().setView('list') },
   { id: 'view-columns', label: 'Show as Columns', keywords: 'columns miller finder browse layout tree', group: 'View', enabled: () => tab().view !== 'columns' && !tab().smart && tab().activeQuery === null, run: () => s().setView('columns') },
+  { id: 'view-toggle', label: 'Toggle List / Columns', keywords: 'switch view layout list columns', shortcut: `${mod}⇧V`, group: 'View', enabled: () => tab().view === 'columns' || (!tab().smart && tab().activeQuery === null), run: () => s().setView(tab().view === 'columns' ? 'list' : 'columns') },
   { id: 'toggle-hidden', label: 'Toggle Hidden Files', keywords: 'dotfiles show hide', shortcut: `${mod}⇧.`, group: 'View', run: () => s().set({ showHidden: !s().showHidden }) },
   { id: 'hide-ignored', label: 'Hide Git-Ignored Files', keywords: 'gitignore ignored dimmed ignore view', group: 'View', toggled: () => s().hideIgnored, run: () => s().setHideIgnored(!s().hideIgnored) },
   { id: 'toggle-details', label: 'Toggle Details Panel', keywords: 'preview info sidebar', shortcut: `${mod}I`, group: 'View', run: () => s().set({ showDetails: !s().showDetails }) },

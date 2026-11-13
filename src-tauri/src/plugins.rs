@@ -338,9 +338,33 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Open a manifest only if it is a regular file. Symlinks are followed, as in
+/// `scan`. A FIFO, socket or device is refused, and never opened: opening a
+/// FIFO for reading blocks until a writer appears.
+fn open_regular(path: &Path) -> Result<std::fs::File, String> {
+    let read_err = |e: std::io::Error| format!("Could not read the file: {e}");
+    if !std::fs::metadata(path).map_err(read_err)?.is_file() {
+        return Err("Only regular files can be plugins".into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Non-blocking, so a file swapped for a FIFO after the check above
+        // cannot hang the open. The fstat below refuses it.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(read_err)?;
+    if !file.metadata().map_err(read_err)?.is_file() {
+        return Err("Only regular files can be plugins".into());
+    }
+    Ok(file)
+}
+
 /// Read, size-check and parse one manifest file.
 fn load_file(path: &Path) -> Result<PluginFile, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Could not read the file: {e}"))?;
+    let file = open_regular(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -521,6 +545,54 @@ pub fn plan_action_in(
     cwd: &Path,
 ) -> Result<ActionPlan, String> {
     let pf = enabled_plugin(dir, trust, file)?;
+    plan_loaded(&pf, action_id, paths, cwd)
+}
+
+/// Plan a run that the user confirmed. `hash` is the hash they were shown, so
+/// the run is refused unless the plugin is enabled and unchanged since then.
+pub fn plan_run_in(
+    dir: &Path,
+    trust: &PluginTrust,
+    file: &str,
+    hash: &str,
+    action_id: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> Result<ActionPlan, String> {
+    let pf = enabled_plugin(dir, trust, file)?;
+    if pf.hash != hash {
+        return Err(
+            "The file changed since it was listed. Reload the plugins and check it again.".into(),
+        );
+    }
+    plan_loaded(&pf, action_id, paths, cwd)
+}
+
+/// Plan a confirmed run from the current plugin settings and folder.
+pub fn plan_run(
+    file: &str,
+    hash: &str,
+    action_id: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> Result<ActionPlan, String> {
+    plan_run_in(
+        &plugin_dir(),
+        &PluginTrustStore::load(),
+        file,
+        hash,
+        action_id,
+        paths,
+        cwd,
+    )
+}
+
+fn plan_loaded(
+    pf: &PluginFile,
+    action_id: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> Result<ActionPlan, String> {
     let action = pf
         .manifest
         .actions
@@ -929,6 +1001,78 @@ max_output = 4096
         set_enabled_in(&dir, &mut trust, "demo.toml", &hash, true).unwrap();
         set_enabled_in(&dir, &mut trust, "demo.toml", &hash, false).unwrap();
         assert!(!report(&dir, &trust).plugins[0].enabled);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_refused_without_blocking() {
+        let tmp = TempDir::new("plugins_fifo");
+        let dir = tmp.dir("plugins");
+        make_fifo(&dir.join("pipe.toml"));
+        let mut trust = PluginTrust::default();
+        // A plain open would wait for a writer forever, so a regression hangs here.
+        let err = set_enabled_in(&dir, &mut trust, "pipe.toml", "x", true).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+        assert!(report(&dir, &trust).plugins.is_empty());
+        assert!(trust.enabled.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifests_are_followed_like_scan() {
+        let tmp = TempDir::new("plugins_link");
+        let dir = tmp.dir("plugins");
+        let target = tmp.file("real.toml", VALID.as_bytes());
+        std::os::unix::fs::symlink(&target, dir.join("linked.toml")).unwrap();
+        let r = report(&dir, &PluginTrust::default());
+        assert_eq!(r.plugins.len(), 1);
+        let hash = r.plugins[0].hash.clone();
+        let mut trust = PluginTrust::default();
+        set_enabled_in(&dir, &mut trust, "linked.toml", &hash, true).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirmed_runs_are_refused_when_disabled_or_changed() {
+        let tmp = TempDir::new("plugins_run");
+        let dir = tmp.dir("plugins");
+        std::fs::write(
+            dir.join("echo.toml"),
+            "name = \"e\"\nversion = \"1\"\n[[action]]\nid = \"echo\"\nlabel = \"Echo\"\ncommand = \"echo {}\"\n",
+        )
+        .unwrap();
+        let file = tmp.file("a.txt", b"x");
+        let paths = std::slice::from_ref(&file);
+        let hash = report(&dir, &PluginTrust::default()).plugins[0]
+            .hash
+            .clone();
+        let mut trust = PluginTrust::default();
+        let plan = |trust: &PluginTrust, hash: &str| {
+            plan_run_in(&dir, trust, "echo.toml", hash, "echo", paths, tmp.path())
+        };
+        assert!(plan(&trust, &hash).unwrap_err().contains("not enabled"));
+
+        set_enabled_in(&dir, &mut trust, "echo.toml", &hash, true).unwrap();
+        let ok = plan(&trust, &hash).unwrap();
+        assert_eq!(ok.lines, vec![format!("echo '{}'", file.display())]);
+        // A hash other than the one shown is refused, even while enabled.
+        assert!(plan(&trust, "0000").unwrap_err().contains("changed since"));
+
+        // Disabling after the confirm dialog opened refuses the run.
+        set_enabled_in(&dir, &mut trust, "echo.toml", &hash, false).unwrap();
+        assert!(plan(&trust, &hash).unwrap_err().contains("not enabled"));
+
+        // Editing the file after enabling refuses the run too.
+        set_enabled_in(&dir, &mut trust, "echo.toml", &hash, true).unwrap();
+        std::fs::write(dir.join("echo.toml"), "name = \"e\"\nversion = \"2\"\n").unwrap();
+        assert!(plan(&trust, &hash).unwrap_err().contains("not enabled"));
     }
 
     #[cfg(unix)]

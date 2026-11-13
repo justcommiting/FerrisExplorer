@@ -901,6 +901,19 @@ pub fn start(
     stop_on_error: bool,
 ) -> Result<Vec<String>, String> {
     let commands = checked_plan(template, paths, dir)?;
+    start_planned(app, state, run_id, commands, dir, stop_on_error)
+}
+
+/// Start command lines that were already planned, such as a confirmed plugin
+/// action. Same single run slot and events as `start`.
+pub fn start_planned(
+    app: tauri::AppHandle,
+    state: &AppState,
+    run_id: u64,
+    commands: Vec<String>,
+    dir: &Path,
+    stop_on_error: bool,
+) -> Result<Vec<String>, String> {
     let run = Arc::new(ShellRun::new(run_id));
     {
         let mut slot = state

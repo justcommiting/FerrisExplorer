@@ -1810,6 +1810,31 @@ pub async fn plan_plugin_action(
     blocking(move || crate::plugins::plan_action(&file, &action, &paths, &dir)).await
 }
 
+/// Which plugin action to run: its file, the hash the user was shown, and its id.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRunRef {
+    file: String,
+    hash: String,
+    action_id: String,
+}
+
+/// Run a confirmed plugin action. The plugin is checked again here, against
+/// `hash`, and the run is not added to shell history. Returns the command lines.
+#[tauri::command]
+pub fn run_plugin_action(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    run_id: u64,
+    plugin: PluginRunRef,
+    paths: Vec<PathBuf>,
+    dir: PathBuf,
+) -> CmdResult<Vec<String>> {
+    let plan =
+        crate::plugins::plan_run(&plugin.file, &plugin.hash, &plugin.action_id, &paths, &dir)?;
+    crate::shell::start_planned(app, &state, run_id, plan.lines, &dir, false)
+}
+
 /// Run the enabled previewer for `path`, if one matches. `request` lets the UI cancel it.
 #[tauri::command]
 pub async fn plugin_preview(

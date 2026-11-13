@@ -169,6 +169,7 @@ fn main() {
             api::load_plugins,
             api::set_plugin_enabled,
             api::plan_plugin_action,
+            api::run_plugin_action,
             api::plugin_preview,
             api::cancel_plugin_preview,
         ])

@@ -19,6 +19,7 @@ import {
   type ListingChunk,
   type OpProgress,
   type PluginPlan,
+  type PluginRunRef,
   type PluginReport,
   type RenameOutcome,
   type SavedSearch,
@@ -122,7 +123,7 @@ export type FocusTarget = 'location' | 'search' | 'list' | 'filter'
 
 /** Run Command on Selection: what the input was opened for. */
 /** A plugin action that asks first. The dialog shows `plan.lines`, then runs them through the shell. */
-export interface PluginRequest {
+export interface PluginRequest extends PluginRunRef {
   title: string
   plan: PluginPlan
   tabId: number
@@ -366,8 +367,8 @@ interface Actions {
   onSyncProgress(p: SyncProgress): void
   openShell(target: Omit<ShellTarget, 'opened'>): void
   closeShell(): void
-  /** Starts the run. Throws, leaving the input open, if the command can't run. */
-  runShell(template: string, stopOnError: boolean): Promise<void>
+  /** Starts the run. Throws, leaving the input open, if the command can't run. A plugin run is not added to history. */
+  runShell(template: string, stopOnError: boolean, plugin?: PluginRunRef): Promise<void>
   cancelShell(): void
   closeShellPanel(): void
   onShellLines(e: ShellLinesEvent): void
@@ -1921,7 +1922,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     set({ shellTarget: null })
   },
 
-  async runShell(template, stopOnError) {
+  async runShell(template, stopOnError, plugin) {
     const target = get().shellTarget
     if (!target) return
     const prev = get().shellRun
@@ -1933,7 +1934,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       shellPanelOpen: true,
     })
     try {
-      const commands = await api.startShell(id, template, target.paths, target.dir, stopOnError)
+      // A plugin action is re-checked and planned by the backend, and never recorded in history.
+      const commands = plugin
+        ? await api.runPluginAction(id, plugin, target.paths, target.dir)
+        : await api.startShell(id, template, target.paths, target.dir, stopOnError)
       set((st) => {
         if (st.shellRun?.id !== id) return {}
         let invocations = st.shellRun.invocations
@@ -1948,6 +1952,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       throw e
     }
     set({ shellTarget: null })
+    if (plugin) return
     api
       .pushShellHistory(template)
       .then((shellHistory) => set({ shellHistory }))
