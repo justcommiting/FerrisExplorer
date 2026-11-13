@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { AlertTriangle, ArrowDown, ArrowUp, Folder, FolderOpen, Loader2, SearchX } from 'lucide-react'
+import { AlertTriangle, ArrowDown, ArrowUp, Filter, Folder, FolderOpen, Loader2, SearchX } from 'lucide-react'
 
 import { FileIcon } from '@/components/FileIcon'
 import { RefinePanel, SearchHeader } from '@/components/SearchFilters'
@@ -12,14 +12,21 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
+import { Input } from '@/components/ui/input'
 import { commandById, runCommand } from '@/commands'
 import type { VNode } from '@/lib/api'
+import { matchesQuickFilter } from '@/lib/quickFilter'
 import { formatSize, formatTimestamp, kindLabel, parentOf } from '@/lib/format'
 import { beginRowDrag } from '@/lib/rowDrag'
+import { typeaheadStep, type TypeaheadState } from '@/lib/typeahead'
+import { vimStep, type VimAction } from '@/lib/vim'
 import { cn } from '@/lib/utils'
 import { displayItems, useExplorer, type Pane, type SortColumn, type Tab } from '@/store/explorer'
 
 const ROW = 30
+
+/** The last navigation-free change (trash or paste) that `.` repeats in vim mode. */
+let lastVimRepeat: 'delete' | 'paste' | null = null
 
 const GIT_STYLE: Record<string, string> = {
   M: 'text-git-modified',
@@ -119,15 +126,24 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
   const focusRequest = useExplorer((s) => s.focusRequest)
   const setSelection = useExplorer((s) => s.setSelection)
   const openNode = useExplorer((s) => s.openNode)
+  const vimMode = useExplorer((s) => s.vimMode)
 
-  const items = useMemo(() => displayItems(tab, showHidden, dirSizes), [tab, showHidden, dirSizes])
+  const allItems = useMemo(() => displayItems(tab, showHidden, dirSizes), [tab, showHidden, dirSizes])
+  // The quick filter narrows the folder by name while its box is open.
+  const items = useMemo(
+    () => (tab.filter === null ? allItems : allItems.filter((n) => matchesQuickFilter(n.name, tab.filter ?? ''))),
+    [allItems, tab.filter],
+  )
   const index = useMemo(() => new Map(items.map((n, i) => [n.path, i])), [items])
   const selected = useMemo(() => new Set(tab.selected), [tab.selected])
   const cutPaths = useMemo(() => new Set(clipboard?.cut ? clipboard.paths : []), [clipboard])
   const searching = tab.activeQuery !== null
 
   const scrollRef = useRef<HTMLDivElement>(null)
-  const typeahead = useRef({ text: '', at: 0 })
+  const filterInput = useRef<HTMLInputElement>(null)
+  const typeahead = useRef<TypeaheadState>({ text: '', at: 0 })
+  /** A half-typed vim chord such as `g` before `gg`. */
+  const vimPending = useRef('')
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
@@ -137,6 +153,7 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
 
   useEffect(() => {
     if (focusRequest.target === 'list' && focused) scrollRef.current?.focus()
+    if (focusRequest.target === 'filter' && focused) filterInput.current?.focus()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusRequest])
 
@@ -171,6 +188,61 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
     }
   }
 
+  /** Vim-style actions, run on the cursor row (`cur` is -1 when there is none). */
+  const runVim = (action: VimAction, cur: number) => {
+    const last = items.length - 1
+    const at = (i: number) => {
+      const n = items[Math.min(Math.max(i, 0), last)]
+      setSelection([n.path], n.path, n.path)
+    }
+    switch (action) {
+      case 'down': return at(cur + 1)
+      case 'up': return at(cur - 1)
+      case 'top': return at(0)
+      case 'bottom': return at(last)
+      case 'parent': return runCommand('parent')
+      case 'open': return void openNode(items[Math.max(cur, 0)])
+      case 'nextMatch': return tab.filter ? at(cur >= last ? 0 : cur + 1) : undefined
+      case 'prevMatch': return tab.filter ? at(cur <= 0 ? last : cur - 1) : undefined
+      case 'copyPath':
+        at(Math.max(cur, 0))
+        return runCommand('copy-path')
+      case 'trash':
+        at(Math.max(cur, 0))
+        lastVimRepeat = 'delete'
+        return runCommand('delete')
+      case 'paste':
+        lastVimRepeat = 'paste'
+        return runCommand('paste')
+      case 'repeat':
+        if (lastVimRepeat === 'delete') at(Math.max(cur, 0))
+        if (lastVimRepeat) runCommand(lastVimRepeat)
+        return undefined
+      default:
+        return undefined
+    }
+  }
+
+  const closeFilter = () => {
+    useExplorer.getState().updateTab(tab.id, { filter: null })
+    useExplorer.getState().requestFocus('list')
+  }
+
+  const onFilterKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeFilter()
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      const first = items[0]
+      closeFilter()
+      if (first) void openNode(first)
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      scrollRef.current?.focus()
+    }
+  }
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Tab' && isSplit && !e.ctrlKey && !e.altKey) {
       e.preventDefault()
@@ -179,9 +251,26 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
       st.requestFocus('list')
       return
     }
+    // Any key that is not a printable character breaks a half-typed chord.
+    if (e.key.length > 1) vimPending.current = ''
     if (!items.length) return
     const cur = tab.cursor ? (index.get(tab.cursor) ?? -1) : -1
     const page = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? 300) / ROW) - 1)
+    if (vimMode && e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'd' || e.key === 'u')) {
+      e.preventDefault()
+      const half = Math.max(1, Math.floor(page / 2))
+      const base = Math.max(cur, 0)
+      const target = Math.min(Math.max(e.key === 'd' ? base + half : base - half, 0), items.length - 1)
+      setSelection([items[target].path], items[target].path, items[target].path)
+      return
+    }
+    if (vimMode && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+      const step = vimStep(vimPending.current, e.key)
+      vimPending.current = step.pending
+      if (step.action || step.pending) e.preventDefault()
+      if (step.action) runVim(step.action, cur)
+      return
+    }
     let next: number | null = null
     switch (e.key) {
       case 'ArrowDown': next = Math.min(cur + 1, items.length - 1); break
@@ -206,19 +295,11 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
         return
       default:
         // Type-ahead: jump to the next name starting with what was typed.
-        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
-          const now = Date.now()
-          const ta = typeahead.current
-          ta.text = now - ta.at > 700 ? e.key.toLowerCase() : ta.text + e.key.toLowerCase()
-          ta.at = now
-          const start = ta.text.length === 1 ? cur + 1 : Math.max(cur, 0)
-          for (let k = 0; k < items.length; k++) {
-            const n = items[(start + k) % items.length]
-            if (n.name.toLowerCase().startsWith(ta.text)) {
-              setSelection([n.path], n.path, n.path)
-              break
-            }
-          }
+        // "/" and "?" are shortcuts (search, help), so they are never typed ahead.
+        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ' && e.key !== '/' && e.key !== '?') {
+          const r = typeaheadStep(typeahead.current, e.key, Date.now(), items.map((n) => n.name), cur)
+          typeahead.current = r.state
+          if (r.index !== null) setSelection([items[r.index].path], items[r.index].path, items[r.index].path)
           e.preventDefault()
         }
         return
@@ -238,7 +319,9 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
   if (tab.listingError && !searching) {
     body = <EmptyState icon={<AlertTriangle className="size-8" />} title="Can't read this folder" detail={tab.listingError} />
   } else if (items.length === 0) {
-    if (searching && tab.searching) {
+    if (tab.filter !== null && allItems.length > 0) {
+      body = <EmptyState icon={<SearchX className="size-8" />} title="Nothing matches the filter" detail="Esc clears it." />
+    } else if (searching && tab.searching) {
       body = <EmptyState icon={<Loader2 className="size-7 animate-spin text-primary" />} title="Searching…" />
     } else if (searching) {
       body = <EmptyState icon={<SearchX className="size-8" />} title="No matches" detail={tab.searchError ?? 'Try fewer filters, or rebuild the index if files are missing.'} />
@@ -279,6 +362,24 @@ export function FileList({ tabId, pane }: { tabId: number; pane: Pane }) {
       <div className="flex min-h-0 flex-1">
       {searching && !isSplit && <RefinePanel tab={tab} />}
       <div className="flex min-w-0 flex-1 flex-col">
+      {tab.filter !== null && (
+        <div className="flex h-8 shrink-0 items-center gap-2 border-b bg-card px-3">
+          <Filter className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+          <Input
+            ref={filterInput}
+            value={tab.filter}
+            onChange={(e) => useExplorer.getState().updateTab(tab.id, { filter: e.target.value })}
+            onKeyDown={onFilterKey}
+            onFocus={() => focusPane(pane)}
+            placeholder="Filter this folder by name"
+            aria-label="Quick filter"
+            className="h-6 border-0 bg-transparent px-0 shadow-none focus-visible:ring-0"
+          />
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+            {items.length}/{allItems.length}
+          </span>
+        </div>
+      )}
       <div className={cn('grid h-7.5 shrink-0 border-b bg-background', cols)}>
         <HeaderCell tab={tab} pane={pane} col="name" label={searching ? 'Name' : 'Name'} sortable={!searching} className="pl-10" />
         <HeaderCell tab={tab} pane={pane} col="size" label="Size" sortable={!searching} className="justify-end" />

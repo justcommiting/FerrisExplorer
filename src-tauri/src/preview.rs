@@ -118,6 +118,92 @@ fn text_preview(reader: impl std::io::BufRead) -> Preview {
     }
 }
 
+/// Most matching lines shown in the details panel.
+pub const CONTENT_MATCH_LIMIT: usize = 20;
+/// Characters of context kept on each side of a match.
+const CONTENT_CONTEXT_CHARS: usize = 40;
+/// Characters of extracted text shown for a document.
+const EXCERPT_CHARS: usize = 600;
+
+/// One matching line: the text around the match, with the match split out so
+/// the frontend can highlight it.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct Snippet {
+    /// 1-based line number in the extracted text.
+    pub line: usize,
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ContentMatches {
+    /// Lines that contain the needle, across the whole file.
+    pub matching_lines: usize,
+    /// The first `CONTENT_MATCH_LIMIT` of them, in file order.
+    pub snippets: Vec<Snippet>,
+    /// Start of the extracted text. Set for documents only.
+    pub excerpt: Option<String>,
+}
+
+/// Where a `content:` search matched inside `path`.
+pub fn content_matches(path: &Path, needle: &str) -> Result<ContentMatches, String> {
+    let text = crate::extract::text_for_search(path, &|| false)?;
+    let mut out = ContentMatches {
+        matching_lines: 0,
+        snippets: Vec::new(),
+        excerpt: crate::extract::is_document(path).then(|| excerpt(&text)),
+    };
+    if needle.is_empty() {
+        return Ok(out);
+    }
+    for (index, line) in text.lines().enumerate() {
+        let Some((start, end)) = crate::extract::find_ci(line, needle) else {
+            continue;
+        };
+        out.matching_lines += 1;
+        if out.snippets.len() < CONTENT_MATCH_LIMIT {
+            out.snippets.push(Snippet {
+                line: index + 1,
+                before: last_chars(&line[..start], CONTENT_CONTEXT_CHARS).to_string(),
+                matched: line[start..end].to_string(),
+                after: first_chars(&line[end..], CONTENT_CONTEXT_CHARS).to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The first lines of the extracted text, cut back to a whole line where possible.
+fn excerpt(text: &str) -> String {
+    let head = first_chars(text, EXCERPT_CHARS);
+    let shown = if head.len() < text.len() {
+        head.rfind('\n').map_or(head, |i| &head[..i])
+    } else {
+        head
+    };
+    shown.trim_end().to_string()
+}
+
+/// The first `n` characters of `s`, cut on a character boundary.
+fn first_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// The last `n` characters of `s`, cut on a character boundary.
+fn last_chars(s: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(n - 1) {
+        Some((i, _)) => &s[i..],
+        None => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +261,70 @@ mod tests {
         let tmp = TempDir::new("preview_bin");
         let path = tmp.file("a.exe", b"MZ");
         assert!(matches!(decode_preview(&path), Preview::None));
+    }
+
+    #[test]
+    fn content_matches_gives_a_context_window_around_each_match() {
+        let tmp = TempDir::new("content_window");
+        let line = format!("{}Needle{}", "a".repeat(100), "z".repeat(100));
+        let path = tmp.file("notes.txt", format!("first\n{line}\n").as_bytes());
+        let found = content_matches(&path, "needle").unwrap();
+        assert_eq!(found.matching_lines, 1);
+        assert_eq!(found.snippets.len(), 1);
+        let snip = &found.snippets[0];
+        assert_eq!(snip.line, 2);
+        assert_eq!(snip.matched, "Needle");
+        assert_eq!(snip.before, "a".repeat(40));
+        assert_eq!(snip.after, "z".repeat(40));
+        assert!(found.excerpt.is_none(), "plain text has no excerpt");
+    }
+
+    #[test]
+    fn content_matches_context_respects_multibyte_characters() {
+        let tmp = TempDir::new("content_utf8");
+        let line = format!("{}café{}", "é".repeat(50), "ü".repeat(50));
+        let path = tmp.file("u.txt", format!("{line}\n").as_bytes());
+        let found = content_matches(&path, "CAFÉ").unwrap();
+        let snip = &found.snippets[0];
+        assert_eq!(snip.matched, "café");
+        assert_eq!(snip.before.chars().count(), 40);
+        assert_eq!(snip.after.chars().count(), 40);
+    }
+
+    #[test]
+    fn content_matches_caps_snippets_but_counts_every_line() {
+        let tmp = TempDir::new("content_cap");
+        let body: String = (0..30).map(|i| format!("row {i} needle\n")).collect();
+        let path = tmp.file("many.txt", body.as_bytes());
+        let found = content_matches(&path, "needle").unwrap();
+        assert_eq!(found.matching_lines, 30);
+        assert_eq!(found.snippets.len(), CONTENT_MATCH_LIMIT);
+        assert_eq!(found.snippets[0].line, 1);
+    }
+
+    #[test]
+    fn content_matches_reads_a_docx_and_returns_an_excerpt() {
+        let tmp = TempDir::new("content_docx_preview");
+        let path = crate::extract::fixtures::docx(
+            &tmp,
+            "report.docx",
+            "<w:p><w:r><w:t>Intro paragraph</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>The Budget grows in Q3</w:t></w:r></w:p>",
+        );
+        let found = content_matches(&path, "budget").unwrap();
+        assert_eq!(found.matching_lines, 1);
+        assert_eq!(found.snippets[0].line, 2);
+        assert_eq!(found.snippets[0].matched, "Budget");
+        let excerpt = found.excerpt.expect("documents carry an excerpt");
+        assert!(excerpt.starts_with("Intro paragraph"), "{excerpt:?}");
+    }
+
+    #[test]
+    fn content_matches_with_empty_needle_has_no_snippets() {
+        let tmp = TempDir::new("content_empty");
+        let path = tmp.file("e.txt", b"anything\n");
+        let found = content_matches(&path, "").unwrap();
+        assert_eq!(found.matching_lines, 0);
+        assert!(found.snippets.is_empty());
     }
 }

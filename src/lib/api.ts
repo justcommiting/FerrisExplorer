@@ -46,6 +46,16 @@ export interface SmartCount {
   capped: boolean
 }
 
+/** A folder in the jump list, best first. */
+export interface JumpHit {
+  path: string
+  score: number
+}
+
+export interface KeyPrefs {
+  vim_mode: boolean
+}
+
 export interface Settings {
   favorites: string[]
   saved_searches: SavedSearch[]
@@ -69,6 +79,23 @@ export type Preview =
   | { kind: 'none' }
   | { kind: 'text'; lines: string[]; truncated: boolean }
   | { kind: 'image'; data_url: string }
+
+/** One line that matched a `content:` search, split around the match. */
+export interface ContentSnippet {
+  line: number
+  before: string
+  matched: string
+  after: string
+}
+
+export interface ContentMatches {
+  /** Lines that match, across the whole file. */
+  matching_lines: number
+  /** The first 20 matching lines, in file order. */
+  snippets: ContentSnippet[]
+  /** Start of the extracted text. Only set for documents. */
+  excerpt: string | null
+}
 
 export interface SearchStarted {
   interpreted_as: string | null
@@ -351,6 +378,7 @@ export const api = {
   gitDiff: (path: string) => invoke<void>('git_diff', { path }),
 
   preview: (path: string) => invoke<Preview>('preview', { path }),
+  contentMatches: (path: string, needle: string) => invoke<ContentMatches>('content_matches', { path, needle }),
 
   openPath: (path: string) => invoke<void>('open_path', { path }),
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),
@@ -402,6 +430,10 @@ export const api = {
   saveSearches: (searches: SavedSearch[]) => invoke<void>('save_searches', { searches }),
   countSmartFolder: (query: string) => invoke<SmartCount | null>('count_smart_folder', { query }),
   pushHistory: (query: string) => invoke<string[]>('push_history', { query }),
+  recordVisit: (path: string) => invoke<void>('record_visit', { path }),
+  jumpFolders: (query: string) => invoke<JumpHit[]>('jump_folders', { query }),
+  loadKeyPrefs: () => invoke<KeyPrefs>('load_key_prefs'),
+  saveKeyPrefs: (prefs: KeyPrefs) => invoke<void>('save_key_prefs', { prefs }),
 }
 
 export const events = {

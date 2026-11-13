@@ -29,6 +29,8 @@ flate2 = "1.1.11"
 lzma-rust2 = "0.25.0"
 bzip2 = "0.5.2"
 sha2 = "0.10"
+lopdf = { version = "0.47", default-features = false }
+quick-xml = "0.42"
 
 # Atomic no-replace rename (see desktop::rename_noreplace). Versions match the
 # lockfile, which already resolves them through Tauri.

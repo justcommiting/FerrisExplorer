@@ -72,6 +72,8 @@ export interface Tab {
   archive: ArchiveLocation | null
   /** Set while the tab shows a smart folder rather than a search or a listing. */
   smart: SmartFolder | null
+  /** The quick filter's text while its box is open, else null. Narrows the listing by name. */
+  filter: string | null
 }
 
 export type Prompt =
@@ -86,7 +88,7 @@ export type Prompt =
 
 export type DirSize = number | 'pending' | 'failed'
 export type Pane = 'primary' | 'split'
-export type FocusTarget = 'location' | 'search' | 'list'
+export type FocusTarget = 'location' | 'search' | 'list' | 'filter'
 
 interface State {
   ready: boolean
@@ -118,6 +120,10 @@ interface State {
   showDetails: boolean
   paletteOpen: boolean
   quickOpenOpen: boolean
+  /** Vim-style list keys. Off by default; saved in the key preferences. */
+  vimMode: boolean
+  jumpOpen: boolean
+  shortcutsOpen: boolean
   spaceFinderOpen: boolean
   /** Which view the space finder opens on. */
   spaceFinderView: 'map' | 'changes'
@@ -267,6 +273,10 @@ interface Actions {
   onSyncDone(d: SyncDone): void
   refreshGit(tabId?: number): Promise<void>
   syncWatches(): void
+  /** Turn Vim-style keys on or off and save the choice. */
+  setVimMode(on: boolean): void
+  /** Open the quick filter on the focused folder and move focus into its box. */
+  openQuickFilter(): void
 }
 
 // Every window has its own store, but search and cancel are keyed by tab id
@@ -347,6 +357,7 @@ function makeTab(dir: string): Tab {
     git: null,
     archive: null,
     smart: null,
+    filter: null,
   }
 }
 
@@ -412,6 +423,9 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   showDetails: true,
   paletteOpen: false,
   quickOpenOpen: false,
+  vimMode: false,
+  jumpOpen: false,
+  shortcutsOpen: false,
   spaceFinderOpen: false,
   spaceFinderView: 'map',
   duplicateFinderOpen: false,
@@ -448,10 +462,11 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   dropHover: null,
 
   async init() {
-    const [places, settings, index] = await Promise.all([
+    const [places, settings, index, keys] = await Promise.all([
       api.places(),
       api.loadSettings(),
       api.indexStatus(),
+      api.loadKeyPrefs(),
     ])
     const start = window.__FERRIS_START_DIR__ ?? places.home
     const tab = makeTab(start)
@@ -462,6 +477,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       favorites: settings.favorites,
       savedSearches: settings.saved_searches,
       history: settings.history,
+      vimMode: keys.vim_mode,
       index,
       tabs: [tab],
       activeTabId: tab.id,
@@ -605,11 +621,16 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         selected: [],
         anchor: null,
         cursor: null,
+        filter: null,
       }
     })
     get().syncWatches()
     void get().refreshGit(tabId)
     await get().refresh(tabId)
+    const visited = get().tabs.find((x) => x.id === tabId)
+    if (visited && !visited.smart && !visited.archive && !visited.listingError) {
+      void api.recordVisit(visited.dir).catch(() => {})
+    }
   },
 
   goBack() {
@@ -1084,6 +1105,17 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     } catch (e) {
       reportError('Extract failed', e)
     }
+  },
+
+  openQuickFilter() {
+    const t = get().activeTab()
+    get().updateTab(t.id, { filter: t.filter ?? '' })
+    get().requestFocus('filter')
+  },
+
+  setVimMode(on) {
+    set({ vimMode: on })
+    void api.saveKeyPrefs({ vim_mode: on }).catch((e) => reportError('Could not save key settings', e))
   },
 
   addFavorite(path) {

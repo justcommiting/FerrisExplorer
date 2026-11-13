@@ -10,6 +10,7 @@ mod core;
 mod db;
 mod desktop;
 mod duplicates;
+mod extract;
 mod git;
 mod nl;
 mod ops;
@@ -98,6 +99,7 @@ fn main() {
             api::git_status,
             api::git_diff,
             api::preview,
+            api::content_matches,
             api::open_path,
             api::reveal_path,
             api::open_terminal,
@@ -138,6 +140,10 @@ fn main() {
             api::save_favorites,
             api::save_searches,
             api::push_history,
+            api::record_visit,
+            api::jump_folders,
+            api::load_key_prefs,
+            api::save_key_prefs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");

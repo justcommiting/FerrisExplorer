@@ -73,9 +73,21 @@ export function useShortcuts() {
         'mod+shift+.': 'toggle-hidden',
         'mod+shift+>': 'toggle-hidden',
         'mod+i': 'toggle-details',
+        'mod+j': 'jump',
+        'mod+shift+f': 'quick-filter',
         '/': 'search',
         ' ': 'toggle-details',
+        '?': 'shortcuts',
+        'shift+?': 'shortcuts',
       }
+      // Vim-style keys take `/` for the quick filter, and Ctrl+d for half a page
+      // down in the list (Windows and Linux would otherwise run Split).
+      if (st.vimMode && combo === '/') {
+        e.preventDefault()
+        runCommand('quick-filter')
+        return
+      }
+      if (st.vimMode && !isMac && combo === 'mod+d') return
       // F2 renames one item, or opens bulk rename when several are selected.
       const id = combo === 'f2' && st.activeTab().selected.length > 1 ? 'bulk-rename' : map[combo]
       if (id) {

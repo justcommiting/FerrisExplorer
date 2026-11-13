@@ -952,6 +952,14 @@ pub async fn preview(path: PathBuf) -> CmdResult<crate::preview::Preview> {
     .await
 }
 
+#[tauri::command]
+pub async fn content_matches(
+    path: PathBuf,
+    needle: String,
+) -> CmdResult<crate::preview::ContentMatches> {
+    blocking(move || crate::preview::content_matches(&path, &needle)).await
+}
+
 // ── Launching ─────────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -1414,6 +1422,44 @@ pub async fn push_history(query: String) -> CmdResult<Vec<String>> {
         let mut history = SearchHistoryStore::load();
         SearchHistoryStore::push(&mut history, query);
         Ok(history)
+    })
+    .await
+}
+
+// ── Keyboard layer: folder visits, jump list, key preferences ─────────────
+
+#[tauri::command]
+pub async fn record_visit(path: String) -> CmdResult<()> {
+    blocking(move || {
+        crate::persistence::FrecencyStore::record(&path, crate::persistence::now_secs());
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn jump_folders(query: String) -> CmdResult<Vec<crate::persistence::JumpHit>> {
+    blocking(move || {
+        let entries = crate::persistence::FrecencyStore::load();
+        Ok(crate::persistence::rank_jumps(
+            &entries,
+            &query,
+            crate::persistence::now_secs(),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn load_key_prefs() -> CmdResult<crate::persistence::KeyPrefs> {
+    blocking(|| Ok(crate::persistence::KeyPrefsStore::load())).await
+}
+
+#[tauri::command]
+pub async fn save_key_prefs(prefs: crate::persistence::KeyPrefs) -> CmdResult<()> {
+    blocking(move || {
+        crate::persistence::KeyPrefsStore::save(&prefs);
+        Ok(())
     })
     .await
 }

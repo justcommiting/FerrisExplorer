@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Loader2 } from 'lucide-react'
+import { Folder, Loader2 } from 'lucide-react'
 
 import { FileIcon } from '@/components/FileIcon'
 import {
@@ -25,7 +25,7 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { commands, runCommand } from '@/commands'
-import { api, errorText, type DeleteSummary, type VNode } from '@/lib/api'
+import { api, errorText, type DeleteSummary, type JumpHit, type VNode } from '@/lib/api'
 import {
   DEFAULT_OPTIONS,
   folderName,
@@ -37,6 +37,7 @@ import {
 } from '@/lib/bulkRename'
 import { basename, formatSize, parentOf } from '@/lib/format'
 import { isMac, isWindows } from '@/lib/platform'
+import { VIM_BINDINGS } from '@/lib/vim'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
 
@@ -47,7 +48,9 @@ export function CommandPalette() {
   const set = useExplorer((s) => s.set)
   const groups = [...new Set(commands.map((c) => c.group))]
 
+  // The jump list and the shortcut help open from the palette's commands, so they mount here.
   return (
+    <>
     <CommandDialog open={open} onOpenChange={(o) => set({ paletteOpen: o })} className="sm:max-w-lg">
       <Command>
       <CommandInput placeholder="Type a command…" />
@@ -70,6 +73,9 @@ export function CommandPalette() {
                     className="text-[13px]"
                   >
                     {c.label}
+                    {c.toggled && (
+                      <CommandShortcut className="font-mono text-[11px] tracking-normal">{c.toggled() ? 'On' : 'Off'}</CommandShortcut>
+                    )}
                     {c.shortcut && (
                       <CommandShortcut className="rounded border border-input px-1.5 font-mono text-[11px] tracking-normal">
                         {c.shortcut}
@@ -87,6 +93,116 @@ export function CommandPalette() {
       </div>
       </Command>
     </CommandDialog>
+    <JumpToFolder />
+    <ShortcutsHelp />
+    </>
+  )
+}
+
+// ── Jump to folder (Ctrl+J): visited folders, ranked by frecency ───────────
+
+export function JumpToFolder() {
+  const open = useExplorer((s) => s.jumpOpen)
+  const set = useExplorer((s) => s.set)
+  const [query, setQuery] = useState('')
+  const [hits, setHits] = useState<JumpHit[]>([])
+  const gen = useRef(0)
+
+  useEffect(() => {
+    if (!open) return
+    const g = ++gen.current
+    api
+      .jumpFolders(query)
+      .then((r) => g === gen.current && setHits(r))
+      .catch(() => g === gen.current && setHits([]))
+  }, [query, open])
+
+  const choose = (path: string) => {
+    set({ jumpOpen: false })
+    void useExplorer.getState().navigate(path)
+  }
+
+  return (
+    <CommandDialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) setQuery('')
+        set({ jumpOpen: o })
+      }}
+      title="Jump to folder"
+      description="Folders you visit most and most recently"
+      className="sm:max-w-xl"
+    >
+      {/* Results are already ranked by Rust, so cmdk must not re-filter. */}
+      <Command shouldFilter={false}>
+      <CommandInput placeholder="Folder name or path fragments, e.g. proj fer" value={query} onValueChange={setQuery} />
+      <CommandList className="max-h-[26rem]">
+        {hits.length === 0 && (
+          <CommandEmpty>{query ? 'No visited folder matches.' : 'Folders you visit will show up here.'}</CommandEmpty>
+        )}
+        {hits.map((h) => (
+          <CommandItem key={h.path} value={h.path} onSelect={() => choose(h.path)} className="text-xs">
+            <Folder className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+            <span className="shrink-0">{basename(h.path)}</span>
+            <span className="truncate text-[11px] text-muted-foreground">{parentOf(h.path)}</span>
+          </CommandItem>
+        ))}
+      </CommandList>
+      </Command>
+    </CommandDialog>
+  )
+}
+
+// ── Keyboard shortcuts (?): built from the command catalog and the vim map ──
+
+export function ShortcutsHelp() {
+  const open = useExplorer((s) => s.shortcutsOpen)
+  const vimMode = useExplorer((s) => s.vimMode)
+  const set = useExplorer((s) => s.set)
+  const groups = [...new Set(commands.map((c) => c.group))]
+  const bound = commands.filter((c) => c.shortcut)
+
+  const row = (keys: string, does: string) => (
+    <div key={keys} className="flex items-center justify-between gap-3 text-[12.5px]">
+      <span>{does}</span>
+      <kbd className="shrink-0 rounded border border-input px-1.5 font-mono text-[11px]">{keys}</kbd>
+    </div>
+  )
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => set({ shortcutsOpen: o })}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Keyboard shortcuts</DialogTitle>
+          <DialogDescription>
+            Vim-style keys are {vimMode ? 'on' : 'off'}. Toggle them with “Vim-Style Keys” in the command palette.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid max-h-[65vh] gap-x-8 gap-y-5 overflow-y-auto sm:grid-cols-2">
+          {groups.map((g) => {
+            const rows = bound.filter((c) => c.group === g)
+            if (rows.length === 0) return null
+            return (
+              <section key={g} className="grid content-start gap-1.5">
+                <h3 className="text-[11px] tracking-[.06em] text-muted-foreground uppercase">{g}</h3>
+                {rows.map((c) => row(c.shortcut ?? '', c.label))}
+              </section>
+            )
+          })}
+          <section className="grid content-start gap-1.5">
+            <h3 className="text-[11px] tracking-[.06em] text-muted-foreground uppercase">List</h3>
+            {row('A–Z', 'Type-ahead: jump to a name (repeat a letter to cycle)')}
+            {row('↑ ↓ Home End', 'Move the cursor')}
+          </section>
+          {vimMode && (
+            <section className="grid content-start gap-1.5">
+              <h3 className="text-[11px] tracking-[.06em] text-muted-foreground uppercase">Vim-style keys</h3>
+              {VIM_BINDINGS.map((b) => row(b.keys, b.does))}
+            </section>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 

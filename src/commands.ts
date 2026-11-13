@@ -17,6 +17,8 @@ export interface Command {
   group: 'Navigate' | 'File' | 'Clipboard' | 'View' | 'Search' | 'Index' | 'Git'
   /** Hidden from the palette when false. */
   enabled?: () => boolean
+  /** For switches: the palette shows whether this is on. */
+  toggled?: () => boolean
   run: () => void | Promise<void>
 }
 
@@ -50,6 +52,7 @@ async function copyText(text: string, what: string) {
 export const commands: Command[] = [
   // Navigate
   { id: 'location', label: 'Go to Path…', keywords: 'location address bar', shortcut: `${mod}L`, group: 'Navigate', run: () => s().requestFocus('location') },
+  { id: 'jump', label: 'Jump to Folder…', keywords: 'frecency recent frequent visited zoxide go folder', shortcut: `${mod}J`, group: 'Navigate', run: () => s().set({ jumpOpen: true }) },
   { id: 'quick-open', label: 'Go to File…', keywords: 'find anywhere index quick open', shortcut: `${mod}P`, group: 'Navigate', run: () => s().set({ quickOpenOpen: true }) },
   { id: 'back', label: 'Back', keywords: 'history previous', shortcut: `${mod}[`, group: 'Navigate', run: () => s().goBack() },
   { id: 'forward', label: 'Forward', keywords: 'history next', shortcut: `${mod}]`, group: 'Navigate', run: () => s().goForward() },
@@ -124,6 +127,7 @@ export const commands: Command[] = [
 
   // Search
   { id: 'search', label: 'Search', keywords: 'find filter query', shortcut: `${mod}F`, group: 'Search', enabled: () => !tab().archive, run: () => s().requestFocus('search') },
+  { id: 'quick-filter', label: 'Quick Filter', keywords: 'filter narrow this folder by name', shortcut: `${mod}⇧F`, group: 'Search', run: () => s().openQuickFilter() },
   { id: 'save-search', label: 'Save Current Search…', group: 'Search', enabled: () => !!tab().activeQuery, run: () => s().set({ prompt: { kind: 'saveSearch', initial: tab().activeQuery ?? '' } }) },
   { id: 'save-smart', label: 'Save Search as Smart Folder…', keywords: 'pin sidebar live folder', group: 'Search', enabled: () => !!tab().activeQuery, run: () => {
       const q = tab().activeQuery ?? ''
@@ -137,6 +141,8 @@ export const commands: Command[] = [
     enabled: () => !s().savedSearches.some((x) => x.name === p.name && x.pinned),
     run: () => s().pinSmartFolder(p.name, p.query),
   })),
+  { id: 'vim', label: 'Vim-Style Keys', keywords: 'vim hjkl modal keyboard bindings motions', group: 'View', toggled: () => s().vimMode, run: () => s().setVimMode(!s().vimMode) },
+  { id: 'shortcuts', label: 'Keyboard Shortcuts…', keywords: 'help keys bindings cheat sheet', shortcut: '?', group: 'View', run: () => s().set({ shortcutsOpen: true }) },
   { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
   { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true, spaceFinderView: 'map' }) },
   { id: 'space-changes', label: 'What Grew Recently…', keywords: 'space growth grew changes history week month disk usage snapshot shrank', group: 'Search', run: () => s().set({ spaceFinderOpen: true, spaceFinderView: 'changes' }) },
