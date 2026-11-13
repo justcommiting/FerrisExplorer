@@ -6,9 +6,10 @@
 //! the location bar and "up" carry over unchanged. [`locate`] recovers the
 //! split by looking for an archive-named ancestor that is a file.
 //!
-//! Browsing reads only the archive's index: a zip's central directory, or the
-//! headers of a tar stream. Entry data is decompressed only to extract it or
-//! to preview one file, and never beyond the limits.
+//! Browsing a zip reads only its central directory. A tar has no index, so
+//! listing one decompresses the whole stream, up to the same byte cap that
+//! extraction obeys, to reach every header. Entry data is decompressed only to
+//! extract it or to preview one file, and never beyond the limits.
 //!
 //! Extraction plans every write before it starts, so a bad archive writes
 //! nothing. It then fills a staging folder inside the destination and renames
@@ -18,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -89,8 +90,13 @@ pub struct Location {
 }
 
 /// The archive a path lies in or is, if any. The archive file itself gives an
-/// empty `inner`, which is its root when browsed.
+/// empty `inner`, which is its root when browsed. A path with a `..` component
+/// is not an archive location: `a.zip/..` would otherwise name the archive's
+/// root, when it is really the folder holding the archive.
 pub fn locate(path: &Path) -> Option<Location> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
     let mut inside: Vec<String> = Vec::new();
     for ancestor in path.ancestors() {
         let Some(name) = ancestor.file_name() else {
@@ -199,8 +205,38 @@ fn open_zip(archive: &Path) -> Result<zip::ZipArchive<BufReader<File>>, String> 
     zip::ZipArchive::new(BufReader::new(file)).map_err(read_failed)
 }
 
-/// A tar stream behind the decompressor its format needs.
-fn open_tar(archive: &Path, format: Format) -> Result<tar::Archive<Box<dyn Read>>, String> {
+/// Passes a tar stream through, failing once more than `left` bytes have come
+/// out of it. Listing a tar means reading all of it, so this stops a small,
+/// highly compressible archive from costing unbounded time and memory.
+struct CappedReader<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // One byte past the cap is asked for, so an exact fit and an overrun can be told apart.
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        if n as u64 > self.left {
+            return Err(std::io::Error::other(TOO_LARGE_TO_BROWSE));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+const TOO_LARGE_TO_BROWSE: &str = "archive too large to browse";
+
+/// A tar stream behind the decompressor its format needs, reading at most
+/// `max_bytes` out of it.
+fn open_tar(
+    archive: &Path,
+    format: Format,
+    max_bytes: u64,
+) -> Result<tar::Archive<Box<dyn Read>>, String> {
     let file = BufReader::new(File::open(archive).map_err(read_failed)?);
     let reader: Box<dyn Read> = match format {
         Format::Tar => Box::new(file),
@@ -213,7 +249,11 @@ fn open_tar(archive: &Path, format: Format) -> Result<tar::Archive<Box<dyn Read>
         )),
         Format::Zip => return Err(not_archive(archive)),
     };
-    Ok(tar::Archive::new(reader))
+    let capped: Box<dyn Read> = Box::new(CappedReader {
+        inner: reader,
+        left: max_bytes,
+    });
+    Ok(tar::Archive::new(capped))
 }
 
 /// Seconds since the Unix epoch. Zip stores local time without a zone, which
@@ -306,7 +346,7 @@ fn index(archive: &Path, format: Format, limits: Limits) -> Result<Vec<Meta>, St
             }
         }
         _ => {
-            let mut tar = open_tar(archive, format)?;
+            let mut tar = open_tar(archive, format, limits.max_bytes)?;
             for (idx, entry) in tar.entries().map_err(read_failed)?.enumerate() {
                 if idx >= limits.max_entries {
                     return Err(too_many_entries(limits));
@@ -418,7 +458,7 @@ pub fn read_file(loc: &Location, limit: u64) -> Result<(u64, Vec<u8>), String> {
             Ok((meta.size, buf))
         }
         _ => {
-            let mut tar = open_tar(&loc.archive, format)?;
+            let mut tar = open_tar(&loc.archive, format, LIMITS.max_bytes)?;
             for (idx, entry) in tar.entries().map_err(read_failed)?.enumerate() {
                 if idx >= LIMITS.max_entries {
                     return Err(too_many_entries(LIMITS));
@@ -692,7 +732,7 @@ fn write_staged(
         }
         _ => {
             let by_idx: HashMap<usize, &Wanted> = wanted.iter().map(|w| (w.idx, w)).collect();
-            let mut tar = open_tar(archive, format)?;
+            let mut tar = open_tar(archive, format, limits.max_bytes)?;
             for (idx, entry) in tar.entries().map_err(read_failed)?.enumerate() {
                 let Some(w) = by_idx.get(&idx) else {
                     continue;
@@ -1101,6 +1141,15 @@ mod tests {
     }
 
     #[test]
+    fn locate_refuses_paths_with_parent_components() {
+        let tmp = TempDir::new("locate_parent");
+        let archive = tmp.file("a.zip", b"x");
+        assert_eq!(locate(&archive.join("..")), None);
+        assert_eq!(locate(&archive.join("inner").join("..")), None);
+        assert_eq!(locate(&archive.join("..").join("a.zip")), None);
+    }
+
+    #[test]
     fn virtual_path_round_trips_through_locate() {
         let tmp = TempDir::new("virtual");
         let archive = tmp.file("a.tar.gz", b"x");
@@ -1182,6 +1231,47 @@ mod tests {
         make_zip(&archive, &[("f.txt", Some(b"x"))]);
         assert!(list(&loc(&archive, "f.txt"), LIMITS).is_err());
         assert!(list(&loc(&archive, "nope"), LIMITS).is_err());
+    }
+
+    #[test]
+    fn browsing_a_tar_stops_at_the_byte_cap() {
+        let tmp = TempDir::new("tar_bomb");
+        let archive = tmp.path().join("bomb.tar.gz");
+        // 2 MiB of zeros is a few kilobytes once compressed.
+        make_tar(
+            &archive,
+            Format::TarGz,
+            &[TarItem::File("zeros.bin", &vec![0u8; 2 * 1024 * 1024])],
+        );
+        assert!(fs::metadata(&archive).expect("stat").len() < 64 * 1024);
+
+        let err = list(&loc(&archive, ""), tiny_limits(100, 64 * 1024)).unwrap_err();
+        assert!(err.contains(TOO_LARGE_TO_BROWSE), "{err}");
+        assert!(list(&loc(&archive, ""), LIMITS).is_ok());
+    }
+
+    #[test]
+    fn xz_reader_refuses_a_dictionary_over_its_cap() {
+        let mut options = lzma_rust2::XzOptions::with_preset(1);
+        options.lzma_options.dict_size = 8 << 20;
+        let mut raw = Vec::new();
+        {
+            let mut enc = lzma_rust2::XzWriter::new(&mut raw, options).expect("xz");
+            enc.write_all(b"hello, dictionary").expect("xz write");
+            enc.finish().expect("finish xz");
+        }
+
+        // The same stream decodes under the real cap and is refused under a 1 MiB one.
+        let mut out = Vec::new();
+        lzma_rust2::XzReader::new_mem_limit(&raw[..], true, XZ_MEM_LIMIT_KB)
+            .read_to_end(&mut out)
+            .expect("decodes under the real cap");
+        assert_eq!(out, b"hello, dictionary");
+
+        let mut out = Vec::new();
+        assert!(lzma_rust2::XzReader::new_mem_limit(&raw[..], true, 1024)
+            .read_to_end(&mut out)
+            .is_err());
     }
 
     #[test]
