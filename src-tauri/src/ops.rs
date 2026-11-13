@@ -247,8 +247,13 @@ pub fn move_path(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), Stri
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    if dst.exists() {
-        // `rename` silently replaces files on Unix.
+    // Look at the link itself: `exists` follows symlinks, so a dangling one at
+    // `dst` would pass, and `rename` would replace it. This runs before both
+    // the rename and the cross-device copy, so neither can clobber. It is the
+    // rule of `desktop::rename_without_clobbering`, which is not called here
+    // because it flattens the error to a string and the fallback needs the
+    // io::Error kind.
+    if std::fs::symlink_metadata(dst).is_ok() {
         return Err(format!("{} already exists", dst.display()));
     }
     match std::fs::rename(src, dst) {
@@ -271,14 +276,20 @@ pub fn move_path(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), Stri
 /// Paths that must never be deleted recursively, whatever the caller asks.
 /// A symlink is judged by itself, not by what it points at.
 pub(crate) fn is_protected(path: &Path) -> bool {
+    is_protected_in(path, &crate::sys::get_home_dir())
+}
+
+/// [`is_protected`] with the home folder given. The home folder may itself be
+/// a symlink, so it is canonicalized too, falling back to the raw path.
+fn is_protected_in(path: &Path, home: &Path) -> bool {
     if path.parent().is_none() {
         return true; // a filesystem root
     }
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
-    std::fs::canonicalize(path)
-        .is_ok_and(|p| p.parent().is_none() || p == crate::sys::get_home_dir())
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    std::fs::canonicalize(path).is_ok_and(|p| p.parent().is_none() || p == home)
 }
 
 /// Refuse the paths that must never be removed, whether to the trash or for good.
@@ -348,19 +359,38 @@ pub fn plan_drop(
     })
 }
 
-/// Move each `(from, to)` pair, refusing before touching anything if any
-/// destination already exists. Used to undo and redo moves.
-pub fn move_exact(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
-    for (_, to) in pairs {
-        if std::fs::symlink_metadata(to).is_ok() {
-            return Err(format!("{} already exists", to.display()));
-        }
+/// How far a batch of exact moves got. Pairs run in order and the run stops at
+/// the first failure, so `done` lists the pairs that moved and the caller
+/// keeps the rest. Nothing is rolled back.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct MoveOutcome {
+    pub done: Vec<(PathBuf, PathBuf)>,
+    /// The item that stopped the run, and why.
+    pub failure: Option<(PathBuf, String)>,
+}
+
+/// Move each `(from, to)` pair. A destination that already exists is refused
+/// before anything moves. Used to undo and redo moves.
+pub fn move_exact(pairs: &[(PathBuf, PathBuf)]) -> MoveOutcome {
+    let mut out = MoveOutcome::default();
+    if let Some((_, to)) = pairs
+        .iter()
+        .find(|(_, to)| std::fs::symlink_metadata(to).is_ok())
+    {
+        out.failure = Some((to.clone(), format!("{} already exists", to.display())));
+        return out;
     }
     let cancel = AtomicBool::new(false);
     for (from, to) in pairs {
-        move_path(from, to, &cancel)?;
+        match move_path(from, to, &cancel) {
+            Ok(()) => out.done.push((from.clone(), to.clone())),
+            Err(e) => {
+                out.failure = Some((from.clone(), e));
+                break;
+            }
+        }
     }
-    Ok(())
+    out
 }
 
 pub fn compress(src: &Path, dest_zip: &Path) -> Result<(), String> {
@@ -923,7 +953,9 @@ mod tests {
         let b = tmp.file("b.txt", b"b");
         let a2 = tmp.path().join("a2.txt");
         let b2 = tmp.path().join("b2.txt");
-        move_exact(&[(a.clone(), a2.clone()), (b.clone(), b2.clone())]).unwrap();
+        let out = move_exact(&[(a.clone(), a2.clone()), (b.clone(), b2.clone())]);
+        assert!(out.failure.is_none());
+        assert_eq!(out.done.len(), 2);
         assert!(!a.exists() && !b.exists());
         assert_eq!(std::fs::read(&a2).unwrap(), b"a");
 
@@ -931,10 +963,73 @@ mod tests {
         let c = tmp.file("c.txt", b"c");
         let taken = tmp.file("taken.txt", b"keep");
         let c2 = tmp.path().join("c2.txt");
-        assert!(move_exact(&[(c.clone(), c2.clone()), (b2.clone(), taken.clone())]).is_err());
+        let out = move_exact(&[(c.clone(), c2.clone()), (b2.clone(), taken.clone())]);
+        assert!(out.done.is_empty());
+        assert_eq!(out.failure.map(|(p, _)| p), Some(taken.clone()));
         assert!(c.exists());
         assert!(!c2.exists());
         assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn move_exact_reports_the_pairs_that_moved_and_stops_at_the_first_failure() {
+        let tmp = TempDir::new("ops_move_partial");
+        let a = tmp.file("a.txt", b"a");
+        let a2 = tmp.path().join("a2.txt");
+        let missing = tmp.path().join("missing.txt");
+        let m2 = tmp.path().join("m2.txt");
+        let c = tmp.file("c.txt", b"c");
+        let c2 = tmp.path().join("c2.txt");
+        let out = move_exact(&[
+            (a.clone(), a2.clone()),
+            (missing.clone(), m2.clone()),
+            (c.clone(), c2.clone()),
+        ]);
+        assert_eq!(out.done, vec![(a.clone(), a2.clone())]);
+        assert_eq!(out.failure.map(|(p, _)| p), Some(missing));
+        assert!(!a.exists() && a2.exists());
+        // The pair after the failure was never attempted.
+        assert!(c.exists());
+        assert!(!c2.exists());
+    }
+
+    #[test]
+    fn move_never_overwrites_a_destination_created_after_the_check() {
+        let tmp = TempDir::new("ops_move_race");
+        let src = tmp.file("src.txt", b"mine");
+        let dst = tmp.file("dst.txt", b"theirs");
+        let cancel = AtomicBool::new(false);
+        assert!(move_path(&src, &dst, &cancel).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&src).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_does_not_replace_a_dangling_symlink_at_the_destination() {
+        let tmp = TempDir::new("ops_move_dangling");
+        let src = tmp.file("src.txt", b"mine");
+        let dst = tmp.path().join("dst");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &dst).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(move_path(&src, &dst, &cancel).is_err());
+        assert!(std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&src).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protection_follows_a_symlinked_home_folder() {
+        let tmp = TempDir::new("ops_home_link");
+        let home = tmp.dir("real_home");
+        let link = tmp.path().join("home_link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        // The home folder is given by its symlink, the path by its real name.
+        assert!(is_protected_in(&home, &link));
+        assert!(!is_protected_in(&tmp.dir("other"), &link));
     }
 
     /// Run a transfer that hits one clash and answer it with `resolution`.

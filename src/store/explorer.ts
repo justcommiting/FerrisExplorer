@@ -12,7 +12,7 @@ import {
   type VNode,
 } from '@/lib/api'
 import { basename, parentOf } from '@/lib/format'
-import { isRedoable, reverseChange, replayChange, type UndoEntry } from '@/lib/undo'
+import { isRedoable, PartialChangeError, reverseChange, replayChange, type UndoEntry } from '@/lib/undo'
 
 export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
 export type SortDir = 'asc' | 'desc'
@@ -637,7 +637,18 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       if (isRedoable(entry.change)) set((s) => ({ redoStack: [...s.redoStack, entry] }))
       toast(`Undid ${entry.label}`)
     } catch (e) {
-      toast.error(`Can't undo ${entry.label}`, { description: errorText(e) })
+      if (e instanceof PartialChangeError) {
+        // What did get undone can be redone; what is left stays to be undone.
+        set((s) => ({
+          undoStack: [...s.undoStack, { ...entry, change: e.rest }],
+          redoStack: isRedoable(e.done) ? [...s.redoStack, { ...entry, change: e.done }] : s.redoStack,
+        }))
+        toast.error(`Only part of ${entry.label} was undone`, { description: e.message })
+      } else {
+        // Nothing was undone, so the entry goes back whole and can be retried.
+        set((s) => ({ undoStack: [...s.undoStack, entry] }))
+        toast.error(`Can't undo ${entry.label}`, { description: errorText(e) })
+      }
     } finally {
       undoBusy = false
       for (const t of get().tabs) void get().refresh(t.id)
@@ -655,7 +666,17 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       set((s) => ({ undoStack: [...s.undoStack, entry] }))
       toast(`Redid ${entry.label}`)
     } catch (e) {
-      toast.error(`Can't redo ${entry.label}`, { description: errorText(e) })
+      if (e instanceof PartialChangeError) {
+        // What did get redone can be undone; what is left stays to be redone.
+        set((s) => ({
+          redoStack: [...s.redoStack, { ...entry, change: e.rest }],
+          undoStack: [...s.undoStack, { ...entry, change: e.done }],
+        }))
+        toast.error(`Only part of ${entry.label} was redone`, { description: e.message })
+      } else {
+        set((s) => ({ redoStack: [...s.redoStack, entry] }))
+        toast.error(`Can't redo ${entry.label}`, { description: errorText(e) })
+      }
     } finally {
       undoBusy = false
       for (const t of get().tabs) void get().refresh(t.id)

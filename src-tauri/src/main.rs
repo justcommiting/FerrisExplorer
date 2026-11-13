@@ -97,6 +97,7 @@ fn main() {
             api::open_in_editor,
             api::rename_path,
             api::create_folder,
+            api::dir_is_empty,
             api::trash_paths,
             api::delete_permanently,
             api::restore_from_trash,

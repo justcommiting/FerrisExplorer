@@ -76,16 +76,34 @@ fn trash_one(trasher: &dyn Trasher, path: &Path) -> Result<(), String> {
     trasher.trash(path)
 }
 
+/// How far a batch of restores got. Restores run in order and stop at the
+/// first failure, so `done` lists the paths that came back and the caller
+/// keeps the rest.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RestoreOutcome {
+    pub done: Vec<PathBuf>,
+    /// The item that stopped the run, and why.
+    pub failure: Option<(PathBuf, String)>,
+}
+
 /// Put `paths` back where they came from. Refuses, before restoring anything,
 /// if any of those locations is occupied, so undo never overwrites a file.
-pub fn restore_items(trasher: &dyn Trasher, paths: &[PathBuf]) -> Result<(), String> {
+pub fn restore_items(trasher: &dyn Trasher, paths: &[PathBuf]) -> RestoreOutcome {
+    let mut out = RestoreOutcome::default();
     if let Some(p) = paths.iter().find(|p| std::fs::symlink_metadata(p).is_ok()) {
-        return Err(format!("{} already exists", p.display()));
+        out.failure = Some((p.clone(), format!("{} already exists", p.display())));
+        return out;
     }
     for path in paths {
-        trasher.restore(path)?;
+        match trasher.restore(path) {
+            Ok(()) => out.done.push(path.clone()),
+            Err(e) => {
+                out.failure = Some((path.clone(), e));
+                break;
+            }
+        }
     }
-    Ok(())
+    out
 }
 
 #[cfg(test)]
@@ -165,7 +183,8 @@ mod tests {
         let tmp = TempDir::new("recycle_restore_taken");
         let original = tmp.file("a.txt", b"now here");
         let stub = Stub::default();
-        assert!(restore_items(&stub, std::slice::from_ref(&original)).is_err());
+        let out = restore_items(&stub, std::slice::from_ref(&original));
+        assert!(out.done.is_empty() && out.failure.is_some());
         assert!(stub.restored.borrow().is_empty());
         assert_eq!(std::fs::read(&original).unwrap(), b"now here");
     }
@@ -176,7 +195,8 @@ mod tests {
         let free = tmp.path().join("free.txt");
         let taken = tmp.file("taken.txt", b"x");
         let stub = Stub::default();
-        assert!(restore_items(&stub, &[free, taken]).is_err());
+        let out = restore_items(&stub, &[free, taken]);
+        assert!(out.done.is_empty() && out.failure.is_some());
         assert!(stub.restored.borrow().is_empty());
     }
 
@@ -185,7 +205,44 @@ mod tests {
         let tmp = TempDir::new("recycle_restore_ok");
         let free = tmp.path().join("gone.txt");
         let stub = Stub::default();
-        restore_items(&stub, std::slice::from_ref(&free)).unwrap();
+        let out = restore_items(&stub, std::slice::from_ref(&free));
+        assert!(out.failure.is_none());
         assert_eq!(*stub.restored.borrow(), vec![free]);
+    }
+
+    /// Refuses to restore one path, and records the rest.
+    struct FailOn {
+        path: PathBuf,
+        restored: RefCell<Vec<PathBuf>>,
+    }
+
+    impl Trasher for FailOn {
+        fn trash(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore(&self, original: &Path) -> Result<(), String> {
+            if original == self.path {
+                return Err("the Trash refused".into());
+            }
+            self.restored.borrow_mut().push(original.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn restore_stops_at_the_first_failure_and_reports_what_came_back() {
+        let tmp = TempDir::new("recycle_restore_partial");
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        let c = tmp.path().join("c.txt");
+        let stub = FailOn {
+            path: b.clone(),
+            restored: RefCell::new(Vec::new()),
+        };
+        let out = restore_items(&stub, &[a.clone(), b.clone(), c.clone()]);
+        assert_eq!(out.done, vec![a.clone()]);
+        assert_eq!(out.failure.map(|(p, _)| p), Some(b));
+        // The item after the failure was never asked for.
+        assert_eq!(*stub.restored.borrow(), vec![a]);
     }
 }

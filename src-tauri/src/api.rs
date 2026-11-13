@@ -559,6 +559,18 @@ pub async fn create_folder(dir: PathBuf, name: String) -> CmdResult<PathBuf> {
     .await
 }
 
+/// Whether a folder has no entries at all. Reads the folder directly rather
+/// than through `list_dir`, which skips any entry whose metadata cannot be read.
+#[tauri::command]
+pub async fn dir_is_empty(path: PathBuf) -> CmdResult<bool> {
+    blocking(move || {
+        let mut entries =
+            std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(entries.next().is_none())
+    })
+    .await
+}
+
 /// Drop removed paths from the search index so they stop showing up in search.
 fn forget_in_index(paths: &[PathBuf]) {
     let db = IndexStatus::db_path();
@@ -594,14 +606,15 @@ pub async fn delete_permanently(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, 
 /// Undo a trash: put each item back where it was. Refuses if one of those
 /// places is occupied again.
 #[tauri::command]
-pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<()> {
-    blocking(move || recycle::restore_items(&recycle::OsTrasher, &paths)).await
+pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<recycle::RestoreOutcome> {
+    blocking(move || Ok(recycle::restore_items(&recycle::OsTrasher, &paths))).await
 }
 
 /// Undo or redo a move: each `(from, to)` pair is moved, refusing if any `to` exists.
+/// Reports the pairs that moved, so the caller can keep the rest.
 #[tauri::command]
-pub async fn move_exact(pairs: Vec<(PathBuf, PathBuf)>) -> CmdResult<()> {
-    blocking(move || ops::move_exact(&pairs)).await
+pub async fn move_exact(pairs: Vec<(PathBuf, PathBuf)>) -> CmdResult<ops::MoveOutcome> {
+    blocking(move || Ok(ops::move_exact(&pairs))).await
 }
 
 /// Copy or move `sources` into `dest_dir`. Progress arrives as `op-progress`.

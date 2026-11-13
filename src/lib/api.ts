@@ -113,6 +113,17 @@ export interface TrashOutcome {
   failures: [string, string][]
 }
 
+/** A batch that stopped at its first failure: what went through, and the item that stopped it. */
+export interface MoveOutcome {
+  done: [string, string][]
+  failure: [string, string] | null
+}
+
+export interface RestoreOutcome {
+  done: string[]
+  failure: [string, string] | null
+}
+
 /** Where a drop from another app lands and which of its items get copied. */
 export interface DropPlan {
   dest: string
@@ -162,10 +173,11 @@ export const api = {
 
   renamePath: (path: string, newName: string) => invoke<string>('rename_path', { path, newName }),
   createFolder: (dir: string, name: string) => invoke<string>('create_folder', { dir, name }),
+  dirIsEmpty: (path: string) => invoke<boolean>('dir_is_empty', { path }),
   trashPaths: (paths: string[]) => invoke<TrashOutcome>('trash_paths', { paths }),
-  restoreFromTrash: (paths: string[]) => invoke<void>('restore_from_trash', { paths }),
+  restoreFromTrash: (paths: string[]) => invoke<RestoreOutcome>('restore_from_trash', { paths }),
   deletePermanently: (paths: string[]) => invoke<[string, string][]>('delete_permanently', { paths }),
-  moveExact: (pairs: [string, string][]) => invoke<void>('move_exact', { pairs }),
+  moveExact: (pairs: [string, string][]) => invoke<MoveOutcome>('move_exact', { pairs }),
   transferPaths: (sources: string[], destDir: string, cut: boolean) =>
     invoke<number>('transfer_paths', { sources, destDir, cut }),
   resolveDrop: (sources: string[], hovered: string | null, paneDir: string) =>
