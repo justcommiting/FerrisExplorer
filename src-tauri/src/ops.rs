@@ -35,6 +35,9 @@ pub struct OpProgress {
     pub skipped: u64,
     /// Set while the operation is paused waiting for a conflict decision.
     pub conflict: Option<Conflict>,
+    /// `(source, result)` for each item that finished, so the UI can undo it.
+    /// Filled in only on the final message.
+    pub outcomes: Vec<(PathBuf, PathBuf)>,
 }
 
 /// A destination name that already exists, described for the UI.
@@ -278,16 +281,37 @@ pub(crate) fn is_protected(path: &Path) -> bool {
         .is_ok_and(|p| p.parent().is_none() || p == crate::sys::get_home_dir())
 }
 
-pub fn delete_path(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+/// Refuse the paths that must never be removed, whether to the trash or for good.
+pub(crate) fn check_deletable(path: &Path) -> Result<(), String> {
     if is_protected(path) {
         return Err(format!("refusing to delete {}", path.display()));
     }
+    Ok(())
+}
+
+pub fn delete_path(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    check_deletable(path)?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())
     } else {
         std::fs::remove_file(path).map_err(|e| e.to_string())
     }
+}
+
+/// Move each `(from, to)` pair, refusing before touching anything if any
+/// destination already exists. Used to undo and redo moves.
+pub fn move_exact(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    for (_, to) in pairs {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(format!("{} already exists", to.display()));
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    for (from, to) in pairs {
+        move_path(from, to, &cancel)?;
+    }
+    Ok(())
 }
 
 pub fn compress(src: &Path, dest_zip: &Path) -> Result<(), String> {
@@ -359,12 +383,14 @@ pub fn spawn_copy(
 
         let mut skipped = 0u64;
         let mut remembered: Option<Resolution> = None;
+        let mut outcomes: Vec<(PathBuf, PathBuf)> = Vec::new();
         let send = |bytes_done: u64,
                     files_done: u64,
                     skipped: u64,
                     error: Option<String>,
                     done: bool,
-                    conflict: Option<Conflict>| {
+                    conflict: Option<Conflict>,
+                    outcomes: &[(PathBuf, PathBuf)]| {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let _ = tx.send(OpProgress {
                 id,
@@ -398,10 +424,11 @@ pub fn spawn_copy(
                 bytes_per_sec: (bytes_done as f64 / elapsed) as u64,
                 skipped,
                 conflict,
+                outcomes: outcomes.to_vec(),
             });
         };
 
-        send(0, 0, 0, None, false, None);
+        send(0, 0, 0, None, false, None, &[]);
         let mut first_err = None;
         for (i, src) in sources.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -437,6 +464,7 @@ pub fn spawn_copy(
                                 dest_modified,
                                 remaining: (sources.len() - i - 1) as u64,
                             }),
+                            &[],
                         );
                         // Wait for the user, but stay responsive to Cancel.
                         let decision = loop {
@@ -468,7 +496,7 @@ pub fn spawn_copy(
                     Resolution::Skip => {
                         skipped += 1;
                         files_done += 1;
-                        send(bytes_done, files_done, skipped, None, false, None);
+                        send(bytes_done, files_done, skipped, None, false, None, &[]);
                         continue;
                     }
                     Resolution::Cancel => {
@@ -484,7 +512,7 @@ pub fn spawn_copy(
             } else {
                 copy_recursive(src, &dest, &cancel, &mut |n| {
                     bytes_done = bytes_done.saturating_add(n);
-                    send(bytes_done, files_done, skipped, None, false, None);
+                    send(bytes_done, files_done, skipped, None, false, None, &[]);
                 })
             };
             if let Err(e) = result {
@@ -495,10 +523,13 @@ pub fn spawn_copy(
                 first_err = Some(format!("{}: {e}", src.display()));
                 break;
             }
+            outcomes.push((src.clone(), dest));
             files_done += 1;
-            send(bytes_done, files_done, skipped, None, false, None);
+            send(bytes_done, files_done, skipped, None, false, None, &[]);
         }
-        send(bytes_done, files_done, skipped, first_err, true, None);
+        send(
+            bytes_done, files_done, skipped, first_err, true, None, &outcomes,
+        );
     });
 }
 
@@ -766,6 +797,49 @@ mod tests {
         assert!(last.error.is_none());
         assert_eq!(std::fs::read(dest_dir.join("a.txt")).unwrap(), b"existing");
         assert_eq!(std::fs::read(dest_dir.join("a copy.txt")).unwrap(), b"one");
+    }
+
+    #[test]
+    fn spawn_copy_reports_where_each_item_landed() {
+        let tmp = TempDir::new("ops_outcomes");
+        let src = tmp.file("a.txt", b"one");
+        let dest_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("a.txt"), b"existing").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_copy(
+            7,
+            vec![src.clone()],
+            dest_dir.clone(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            None,
+        );
+        let last = rx.iter().find(|p| p.done).expect("done message");
+        // KeepBoth names the copy differently, so the outcome must say so.
+        assert_eq!(last.outcomes, vec![(src, dest_dir.join("a copy.txt"))]);
+    }
+
+    #[test]
+    fn move_exact_moves_pairs_and_refuses_existing_destinations() {
+        let tmp = TempDir::new("ops_move_exact");
+        let a = tmp.file("a.txt", b"a");
+        let b = tmp.file("b.txt", b"b");
+        let a2 = tmp.path().join("a2.txt");
+        let b2 = tmp.path().join("b2.txt");
+        move_exact(&[(a.clone(), a2.clone()), (b.clone(), b2.clone())]).unwrap();
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(std::fs::read(&a2).unwrap(), b"a");
+
+        // One destination is taken: nothing at all may move.
+        let c = tmp.file("c.txt", b"c");
+        let taken = tmp.file("taken.txt", b"keep");
+        let c2 = tmp.path().join("c2.txt");
+        assert!(move_exact(&[(c.clone(), c2.clone()), (b2.clone(), taken.clone())]).is_err());
+        assert!(c.exists());
+        assert!(!c2.exists());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     }
 
     /// Run a transfer that hits one clash and answer it with `resolution`.

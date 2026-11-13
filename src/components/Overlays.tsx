@@ -228,7 +228,7 @@ const LARGE_BYTES = 1024 ** 3
 export function DeleteDialog() {
   const paths = useExplorer((s) => s.confirmDelete)
   const set = useExplorer((s) => s.set)
-  const deletePaths = useExplorer((s) => s.deletePaths)
+  const deletePermanently = useExplorer((s) => s.deletePermanently)
   const [busy, setBusy] = useState(false)
   const [summary, setSummary] = useState<DeleteSummary | null>(null)
   const [typed, setTyped] = useState('')
@@ -256,7 +256,7 @@ export function DeleteDialog() {
   const confirm = async () => {
     if (!paths || !summary || !confirmed) return
     setBusy(true)
-    await deletePaths(paths)
+    await deletePermanently(paths)
     setBusy(false)
     set({ confirmDelete: null })
   }

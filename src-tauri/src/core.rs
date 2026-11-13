@@ -148,6 +148,18 @@ pub fn list_dir(path: &Path) -> Result<Vec<VNode>, VfsError> {
     Ok(results)
 }
 
+/// Why a folder could not be listed, in words the UI shows under
+/// "Can't read this folder".
+pub fn describe_list_error(err: &VfsError) -> String {
+    match err {
+        VfsError::Io(e) => match e.kind() {
+            std::io::ErrorKind::NotFound => "the folder no longer exists".into(),
+            std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+            _ => e.to_string(),
+        },
+    }
+}
+
 pub struct LocalFileProvider;
 
 #[async_trait]
@@ -228,6 +240,24 @@ mod tests {
     fn list_dir_on_an_empty_directory_is_empty_not_an_error() {
         let tmp = TempDir::new("empty");
         assert!(list_dir(tmp.path()).expect("list").is_empty());
+    }
+
+    #[test]
+    fn describe_list_error_says_why_a_folder_cannot_be_read() {
+        let tmp = TempDir::new("list_describe");
+        let missing = list_dir(&tmp.path().join("nope")).unwrap_err();
+        assert_eq!(describe_list_error(&missing), "the folder no longer exists");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describe_list_error_reports_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("list_denied");
+        let locked = tmp.dir("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = list_dir(&locked).unwrap_err();
+        assert_eq!(describe_list_error(&err), "permission denied");
     }
 
     #[test]

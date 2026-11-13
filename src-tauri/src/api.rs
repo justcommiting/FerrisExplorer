@@ -16,6 +16,7 @@ use crate::ops::{self, OpKind, OpProgress};
 use crate::persistence::{
     FavoritesStore, IndexStatus, SavedSearch, SavedSearchesStore, SearchHistoryStore,
 };
+use crate::recycle;
 use crate::search::{ParsedQuery, TabId};
 use crate::state::{AppState, IndexState};
 
@@ -88,7 +89,8 @@ pub async fn drive_usage() -> CmdResult<Vec<DriveUsage>> {
 
 #[tauri::command]
 pub async fn list_dir(path: PathBuf) -> CmdResult<Vec<VNode>> {
-    blocking(move || crate::core::list_dir(&path).map_err(|e| e.to_string())).await
+    blocking(move || crate::core::list_dir(&path).map_err(|e| crate::core::describe_list_error(&e)))
+        .await
 }
 
 /// Resolve what the user typed in the location bar to an existing folder.
@@ -559,25 +561,49 @@ pub async fn create_folder(dir: PathBuf, name: String) -> CmdResult<PathBuf> {
     .await
 }
 
-/// Permanently delete. Returns the paths that could not be removed.
-#[tauri::command]
-pub async fn delete_paths(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, String)>> {
-    blocking(move || {
-        let db = IndexStatus::db_path();
-        let mut failures = Vec::new();
-        for p in &paths {
-            match ops::delete_path(p) {
-                Ok(()) => {
-                    if db.exists() {
-                        let _ = crate::db::DbManager::delete_from_index(&db, p);
-                    }
-                }
-                Err(e) => failures.push((p.clone(), e)),
-            }
+/// Drop removed paths from the search index so they stop showing up in search.
+fn forget_in_index(paths: &[PathBuf]) {
+    let db = IndexStatus::db_path();
+    if db.exists() {
+        for p in paths {
+            let _ = crate::db::DbManager::delete_from_index(&db, p);
         }
-        Ok(failures)
+    }
+}
+
+/// Move to the OS trash. Undo puts the items back with `restore_from_trash`.
+#[tauri::command]
+pub async fn trash_paths(paths: Vec<PathBuf>) -> CmdResult<recycle::Removed> {
+    blocking(move || {
+        let removed = recycle::delete_items(&recycle::OsTrasher, recycle::Mode::Trash, &paths);
+        forget_in_index(&removed.done);
+        Ok(removed)
     })
     .await
+}
+
+/// Permanently delete, with no way back. Returns the paths that could not be removed.
+#[tauri::command]
+pub async fn delete_permanently(paths: Vec<PathBuf>) -> CmdResult<Vec<(PathBuf, String)>> {
+    blocking(move || {
+        let removed = recycle::delete_items(&recycle::OsTrasher, recycle::Mode::Permanent, &paths);
+        forget_in_index(&removed.done);
+        Ok(removed.failures)
+    })
+    .await
+}
+
+/// Undo a trash: put each item back where it was. Refuses if one of those
+/// places is occupied again.
+#[tauri::command]
+pub async fn restore_from_trash(paths: Vec<PathBuf>) -> CmdResult<()> {
+    blocking(move || recycle::restore_items(&recycle::OsTrasher, &paths)).await
+}
+
+/// Undo or redo a move: each `(from, to)` pair is moved, refusing if any `to` exists.
+#[tauri::command]
+pub async fn move_exact(pairs: Vec<(PathBuf, PathBuf)>) -> CmdResult<()> {
+    blocking(move || ops::move_exact(&pairs)).await
 }
 
 /// Copy or move `sources` into `dest_dir`. Progress arrives as `op-progress`.
@@ -651,6 +677,7 @@ fn finished(
     fail_msg: &str,
     n: u64,
     err: Option<String>,
+    outcomes: Vec<(PathBuf, PathBuf)>,
 ) -> OpProgress {
     OpProgress {
         id,
@@ -665,6 +692,7 @@ fn finished(
         bytes_per_sec: 0,
         skipped: 0,
         conflict: None,
+        outcomes,
     }
 }
 
@@ -675,12 +703,14 @@ pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> Cmd
     std::thread::spawn(move || {
         let cancel = AtomicBool::new(false);
         let mut first_err = None;
+        let mut outcomes = Vec::new();
         for src in &sources {
             let dest = ops::unique_sibling(src);
             if let Err(e) = ops::copy_recursive(src, &dest, &cancel, &mut |_| {}) {
                 first_err = Some(e);
                 break;
             }
+            outcomes.push((src.clone(), dest));
         }
         let n = sources.len() as u64;
         let _ = tx.send(finished(
@@ -690,6 +720,7 @@ pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> Cmd
             "Duplicate failed",
             n,
             first_err,
+            outcomes,
         ));
     });
     Ok(id)
@@ -719,6 +750,7 @@ pub fn compress_path(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64
             "Compress failed",
             1,
             res.err(),
+            Vec::new(),
         ));
     });
     Ok(id)

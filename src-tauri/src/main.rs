@@ -11,6 +11,7 @@ mod nl;
 mod ops;
 mod persistence;
 mod preview;
+mod recycle;
 mod search;
 mod space;
 mod state;
@@ -96,7 +97,10 @@ fn main() {
             api::open_in_editor,
             api::rename_path,
             api::create_folder,
-            api::delete_paths,
+            api::trash_paths,
+            api::delete_permanently,
+            api::restore_from_trash,
+            api::move_exact,
             api::transfer_paths,
             api::cancel_op,
             api::resolve_conflict,

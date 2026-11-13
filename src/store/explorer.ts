@@ -12,6 +12,7 @@ import {
   type VNode,
 } from '@/lib/api'
 import { basename, parentOf } from '@/lib/format'
+import { isRedoable, reverseChange, replayChange, type UndoEntry } from '@/lib/undo'
 
 export type SortColumn = 'name' | 'size' | 'modified' | 'kind'
 export type SortDir = 'asc' | 'desc'
@@ -73,6 +74,10 @@ interface State {
   focusedPane: Pane
   dirSizes: Record<string, DirSize>
   clipboard: { cut: boolean; paths: string[] } | null
+  undoStack: UndoEntry[]
+  redoStack: UndoEntry[]
+  /** Finished operations whose result arrived before the start call returned. */
+  doneEarly: Record<number, OpProgress>
 
   showHidden: boolean
   showDetails: boolean
@@ -124,8 +129,16 @@ interface Actions {
   paste(): Promise<void>
   duplicateSelection(): Promise<void>
   compressSelection(): Promise<void>
-  deletePaths(paths: string[]): Promise<void>
+  trashPaths(paths: string[]): Promise<void>
+  deletePermanently(paths: string[]): Promise<void>
   submitPrompt(value: string): Promise<void>
+  pushUndo(entry: UndoEntry): void
+  undo(): Promise<void>
+  redo(): Promise<void>
+  /** Record an operation's outcomes as one undoable change. */
+  recordOp(p: OpProgress): void
+  /** Take ownership of an operation that started in this window. */
+  claimOp(id: number): void
 
   addFavorite(path: string): void
   removeFavorite(path: string): void
@@ -158,6 +171,10 @@ declare global {
 
 /** Folder sizes kept before old entries are dropped. */
 const DIR_SIZE_CAP = 5000
+/** Changes kept for undo. */
+const UNDO_LIMIT = 100
+/** Serialises undo and redo: each one reads and rewrites the stacks. */
+let undoBusy = false
 
 function makeTab(dir: string): Tab {
   return {
@@ -187,6 +204,11 @@ function reportError(title: string, e: unknown) {
   toast.error(title, { description: errorText(e) })
 }
 
+/** "“a.txt”" for one path, "3 items" for several. */
+function describeItems(paths: string[]): string {
+  return paths.length === 1 ? `“${basename(paths[0])}”` : `${paths.length} items`
+}
+
 export const useExplorer = create<State & Actions>()((set, get) => ({
   ready: false,
   home: '',
@@ -204,6 +226,9 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   focusedPane: 'primary',
   dirSizes: {},
   clipboard: null,
+  undoStack: [],
+  redoStack: [],
+  doneEarly: {},
   showHidden: false,
   showDetails: true,
   paletteOpen: false,
@@ -290,6 +315,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           [id]: { title: `${cut ? 'Move' : 'Copy'} ${what} to ${basename(dest) || dest}`, started: Date.now() },
         },
       }))
+      get().claimOp(id)
     } catch (e) {
       reportError(cut ? 'Move failed' : 'Copy failed', e)
     }
@@ -553,7 +579,16 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
 
   async duplicateSelection() {
     const paths = get().activeTab().selected
-    if (paths.length) await api.duplicatePaths(paths).catch((e) => reportError('Duplicate failed', e))
+    if (!paths.length) return
+    try {
+      const id = await api.duplicatePaths(paths)
+      set((s) => ({
+        opsMeta: { ...s.opsMeta, [id]: { title: `Duplicate ${describeItems(paths)}`, started: Date.now() } },
+      }))
+      get().claimOp(id)
+    } catch (e) {
+      reportError('Duplicate failed', e)
+    }
   },
 
   async compressSelection() {
@@ -561,9 +596,97 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (first) await api.compressPath(first).catch((e) => reportError('Compress failed', e))
   },
 
-  async deletePaths(paths) {
+  async trashPaths(paths) {
+    if (paths.length === 0) return
+    const t = get().activeTab()
     try {
-      const failures = await api.deletePaths(paths)
+      const out = await api.trashPaths(paths)
+      if (out.failures.length) {
+        toast.error(`Could not move ${out.failures.length} item${out.failures.length === 1 ? '' : 's'} to the Trash`, {
+          description: out.failures.map(([p, err]) => `${basename(p)}: ${err}`).join('\n'),
+        })
+      }
+      if (out.done.length) {
+        const what = describeItems(out.done)
+        get().pushUndo({ label: `move ${what} to the Trash`, change: { kind: 'trash', paths: out.done } })
+        toast(`Moved ${what} to the Trash`, { action: { label: 'Undo', onClick: () => void get().undo() } })
+      }
+    } catch (e) {
+      reportError('Move to Trash failed', e)
+    }
+    get().updateTab(t.id, { selected: [], anchor: null })
+    await get().refresh(t.id)
+    if (t.activeQuery) void get().runSearch(t.activeQuery)
+  },
+
+  pushUndo(entry) {
+    set((s) => ({ undoStack: [...s.undoStack, entry].slice(-UNDO_LIMIT), redoStack: [] }))
+  },
+
+  async undo() {
+    const { undoStack } = get()
+    const entry = undoStack[undoStack.length - 1]
+    if (!entry || undoBusy) return
+    undoBusy = true
+    set({ undoStack: undoStack.slice(0, -1) })
+    try {
+      await reverseChange(entry.change)
+      if (isRedoable(entry.change)) set((s) => ({ redoStack: [...s.redoStack, entry] }))
+      toast(`Undid ${entry.label}`)
+    } catch (e) {
+      toast.error(`Can't undo ${entry.label}`, { description: errorText(e) })
+    } finally {
+      undoBusy = false
+      for (const t of get().tabs) void get().refresh(t.id)
+    }
+  },
+
+  async redo() {
+    const { redoStack } = get()
+    const entry = redoStack[redoStack.length - 1]
+    if (!entry || undoBusy) return
+    undoBusy = true
+    set({ redoStack: redoStack.slice(0, -1) })
+    try {
+      await replayChange(entry.change)
+      set((s) => ({ undoStack: [...s.undoStack, entry] }))
+      toast(`Redid ${entry.label}`)
+    } catch (e) {
+      toast.error(`Can't redo ${entry.label}`, { description: errorText(e) })
+    } finally {
+      undoBusy = false
+      for (const t of get().tabs) void get().refresh(t.id)
+    }
+  },
+
+  recordOp(p) {
+    if (p.outcomes.length === 0) return
+    const sources = p.outcomes.map(([src]) => src)
+    if (p.kind === 'move') {
+      get().pushUndo({ label: `move ${describeItems(sources)}`, change: { kind: 'move', pairs: p.outcomes } })
+    } else {
+      const verb = p.kind === 'duplicate' ? 'duplicate' : 'copy'
+      get().pushUndo({
+        label: `${verb} ${describeItems(sources)}`,
+        change: { kind: 'copy', created: p.outcomes.map(([, dest]) => dest) },
+      })
+    }
+  },
+
+  claimOp(id) {
+    const early = get().doneEarly[id]
+    if (!early) return
+    set((s) => {
+      const doneEarly = { ...s.doneEarly }
+      delete doneEarly[id]
+      return { doneEarly }
+    })
+    get().recordOp(early)
+  },
+
+  async deletePermanently(paths) {
+    try {
+      const failures = await api.deletePermanently(paths)
       if (failures.length) {
         toast.error(`Could not delete ${failures.length} item${failures.length === 1 ? '' : 's'}`, {
           description: failures.map(([p, err]) => `${basename(p)}: ${err}`).join('\n'),
@@ -588,6 +711,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         case 'rename': {
           if (!value.trim() || value === basename(prompt.path)) return
           const dest = await api.renamePath(prompt.path, value)
+          get().pushUndo({ label: `rename to “${basename(dest)}”`, change: { kind: 'rename', from: prompt.path, to: dest } })
           await get().refresh(t.id)
           get().setSelection([dest], dest, dest)
           break
@@ -595,6 +719,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
         case 'newFolder': {
           if (!value.trim()) return
           const dest = await api.createFolder(t.dir, value)
+          get().pushUndo({ label: `create “${basename(dest)}”`, change: { kind: 'createFolder', path: dest } })
           await get().refresh(t.id)
           get().setSelection([dest], dest, dest)
           break
@@ -725,7 +850,22 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     // Every window hears every operation; only the one that started it reports.
     const mine = p.id in get().opsMeta
     for (const t of get().tabs) void get().refresh(t.id)
-    if (!mine) return
+    if (!mine) {
+      // This window may be hearing a finish that its own start call has not
+      // returned for yet. Keep it briefly so `claimOp` can still find it.
+      if (p.outcomes.length) {
+        set((s) => ({ doneEarly: { ...s.doneEarly, [p.id]: p } }))
+        setTimeout(() => {
+          set((s) => {
+            const doneEarly = { ...s.doneEarly }
+            delete doneEarly[p.id]
+            return { doneEarly }
+          })
+        }, 10_000)
+      }
+      return
+    }
+    get().recordOp(p)
     const title = get().opsMeta[p.id]?.title
     if (p.error === 'cancelled') {
       toast(title ? `Cancelled: ${title}` : 'Cancelled')

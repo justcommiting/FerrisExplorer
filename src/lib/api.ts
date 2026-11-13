@@ -74,6 +74,8 @@ export interface OpProgress {
   bytes_per_sec: number
   skipped: number
   conflict: Conflict | null
+  /** [source, result] for each item that finished; set on the final message. */
+  outcomes: [string, string][]
 }
 
 export interface Conflict {
@@ -104,6 +106,11 @@ export interface DeleteSummary {
   dirs: number
   bytes: number
   truncated: boolean
+}
+
+export interface TrashOutcome {
+  done: string[]
+  failures: [string, string][]
 }
 
 export interface SearchEvent {
@@ -149,7 +156,10 @@ export const api = {
 
   renamePath: (path: string, newName: string) => invoke<string>('rename_path', { path, newName }),
   createFolder: (dir: string, name: string) => invoke<string>('create_folder', { dir, name }),
-  deletePaths: (paths: string[]) => invoke<[string, string][]>('delete_paths', { paths }),
+  trashPaths: (paths: string[]) => invoke<TrashOutcome>('trash_paths', { paths }),
+  restoreFromTrash: (paths: string[]) => invoke<void>('restore_from_trash', { paths }),
+  deletePermanently: (paths: string[]) => invoke<[string, string][]>('delete_permanently', { paths }),
+  moveExact: (pairs: [string, string][]) => invoke<void>('move_exact', { pairs }),
   transferPaths: (sources: string[], destDir: string, cut: boolean) =>
     invoke<number>('transfer_paths', { sources, destDir, cut }),
   cancelOp: (id: number) => invoke<void>('cancel_op', { id }),

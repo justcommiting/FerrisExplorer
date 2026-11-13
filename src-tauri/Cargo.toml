@@ -21,6 +21,7 @@ async-trait = "0.1"
 notify = "6.1"
 base64 = "0.22"
 fs4 = { version = "1.1.0", features = ["sync"] }
+trash = "5"
 
 [profile.release]
 opt-level = 3

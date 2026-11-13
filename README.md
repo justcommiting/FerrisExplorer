@@ -57,8 +57,12 @@ Everything lives in your home directory:
 | `.ferris_explorer_saved_searches.json`, favorites, etc. | settings |
 | `.ferris_explorer_crash.log` | panic reports, including backtraces; attach to bug reports |
 
-Deletion is permanent (no trash). Renames and moves refuse to overwrite an existing file, and
-the app refuses to recursively delete a filesystem root or your home directory.
+Delete moves items to the system Trash (Shift+Delete, or Shift+⌘⌫ on macOS, deletes permanently
+with a confirmation). Undo (⌘Z / Ctrl+Z) reverses renames, new folders, moves, copies, duplicates
+and trashing; Redo (⇧⌘Z / Ctrl+Y) reapplies them. Undo restores trashed items on Windows and
+Linux; on macOS it cannot put them back, so restore those from the Trash in Finder. Permanent
+deletes cannot be undone. Renames, moves and undo refuse to overwrite an existing file, and the
+app refuses to delete a filesystem root or your home directory, whether to the Trash or for good.
 
 ## Development
 
