@@ -8,6 +8,7 @@ mod bulk_rename;
 mod core;
 mod db;
 mod desktop;
+mod duplicates;
 mod git;
 mod nl;
 mod ops;
@@ -114,6 +115,9 @@ fn main() {
             api::resolve_conflict,
             api::space_tree,
             api::cancel_space_scan,
+            api::start_duplicate_scan,
+            api::cancel_duplicate_scan,
+            api::trash_duplicates,
             api::folder_sizes,
             api::open_window,
             api::drop_tab,

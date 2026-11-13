@@ -81,6 +81,10 @@ pub struct AppState {
     pub index: Mutex<IndexWorkers>,
     pub space_cache: Arc<crate::space::SpaceCache>,
     pub space_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The running duplicate scan, if any.
+    pub dup_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The latest finished duplicate scan. Trashing checks its requests against this.
+    pub dup_scan: Mutex<Option<crate::duplicates::Scan>>,
     /// Folders each window wants watched, keyed by window label.
     pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
@@ -137,6 +141,8 @@ impl AppState {
                 index: Mutex::new(index),
                 space_cache: Arc::new(Mutex::new(None)),
                 space_scan_cancel: Mutex::new(None),
+                dup_cancel: Mutex::new(None),
+                dup_scan: Mutex::new(None),
                 watch_sets: Mutex::new(HashMap::new()),
             },
             PumpChannels { search_rx, op_rx },

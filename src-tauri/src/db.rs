@@ -373,6 +373,21 @@ impl DbManager {
     /// Larger than `MAX_VISIBLE_RESULTS` so `filter_and_rank` can pick the best.
     const INDEX_CANDIDATE_LIMIT: i64 = 2000;
 
+    /// Path of every indexed file. Unlike `query_disk_index` this is not capped,
+    /// so the duplicate finder sees the whole index.
+    pub fn indexed_file_paths(
+        db_path: &Path,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = open_db(db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT d.path, f.name FROM files f JOIN directories d ON f.directory_id = d.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PathBuf::from(row.get::<_, String>(0)?).join(row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn query_disk_index(
         db_path: &Path,
         parsed: &crate::search::ParsedQuery,

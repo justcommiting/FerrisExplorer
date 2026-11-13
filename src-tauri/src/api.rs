@@ -329,6 +329,176 @@ pub fn cancel_space_scan(state: State<'_, AppState>) {
     }
 }
 
+// ── Duplicate finder ──────────────────────────────────────────────────────
+
+const DUP_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What the duplicate finder searches.
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum DupScope {
+    /// The folder and everything under it.
+    Folder,
+    /// Every file in the search index.
+    Index,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct DupProgressEvent {
+    id: u64,
+    phase: &'static str,
+    done: u64,
+    total: u64,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct DupDoneEvent {
+    id: u64,
+    scan: crate::duplicates::Scan,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct DuplicateTrashOutcome {
+    pub removed: recycle::Removed,
+    /// Requested files left alone, with the reason.
+    pub skipped: Vec<(PathBuf, String)>,
+    /// The scan without the files that were trashed.
+    pub scan: crate::duplicates::Scan,
+}
+
+/// Start a duplicate scan on a background thread and return its id. Progress
+/// arrives as `duplicates-progress` events and the result as `duplicates-done`.
+/// Starting a scan cancels any scan still running.
+#[tauri::command]
+pub fn start_duplicate_scan(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    scope: DupScope,
+    root: PathBuf,
+) -> CmdResult<u64> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.dup_cancel.lock() {
+        if let Some(old) = slot.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
+    let id = crate::duplicates::next_id();
+    let db = IndexStatus::db_path();
+    std::thread::Builder::new()
+        .name("duplicate-finder".into())
+        .spawn(move || {
+            use tauri::{Emitter, Manager};
+
+            let mut last = std::time::Instant::now();
+            let mut progress = |phase: &'static str, done: u64, total: u64| {
+                if last.elapsed() >= DUP_PROGRESS_INTERVAL || done == total {
+                    last = std::time::Instant::now();
+                    let _ = app.emit(
+                        "duplicates-progress",
+                        DupProgressEvent {
+                            id,
+                            phase,
+                            done,
+                            total,
+                        },
+                    );
+                }
+            };
+            let found = match scope {
+                DupScope::Folder => Ok(crate::duplicates::scan_folder(
+                    id,
+                    &root,
+                    &cancel,
+                    &mut progress,
+                )),
+                DupScope::Index => crate::duplicates::collect_index(&db, &cancel).map(|found| {
+                    found.map(|c| crate::duplicates::group_copies(id, c, &cancel, &mut progress))
+                }),
+            };
+            let (scan, error) = match found {
+                Ok(Some(scan)) => (scan, None),
+                Ok(None) => (
+                    crate::duplicates::Scan {
+                        id,
+                        cancelled: true,
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                Err(e) => (
+                    crate::duplicates::Scan {
+                        id,
+                        ..Default::default()
+                    },
+                    Some(e),
+                ),
+            };
+            // A scan that was cancelled or superseded must not replace the current result.
+            if !cancel.load(Ordering::Relaxed) {
+                let state = app.state::<AppState>();
+                let mut slot = state.dup_scan.lock().ok();
+                if let Some(slot) = slot.as_deref_mut() {
+                    *slot = Some(scan.clone());
+                }
+            }
+            let _ = app.emit("duplicates-done", DupDoneEvent { id, scan, error });
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Stop the running duplicate scan, if there is one.
+#[tauri::command]
+pub fn cancel_duplicate_scan(state: State<'_, AppState>) {
+    if let Ok(mut slot) = state.dup_cancel.lock() {
+        if let Some(flag) = slot.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Move the chosen copies to the Trash, undoable like any other trash. The
+/// request is checked against scan `id`: files changed since the scan are
+/// skipped, and a request that would remove every copy in a set is refused.
+#[tauri::command]
+pub async fn trash_duplicates(
+    state: State<'_, AppState>,
+    id: u64,
+    paths: Vec<PathBuf>,
+) -> CmdResult<DuplicateTrashOutcome> {
+    let mut scan = {
+        let slot = state.dup_scan.lock().map_err(|e| e.to_string())?;
+        match slot.as_ref() {
+            Some(s) if s.id == id => s.clone(),
+            _ => return Err("These duplicates are out of date. Run the search again.".into()),
+        }
+    };
+    let plan = crate::duplicates::plan_trash(&scan, &paths, &crate::duplicates::disk_stat)?;
+    crate::archive::ensure_writable(&plan.to_trash)?;
+    let to_trash = plan.to_trash;
+    let removed = blocking(move || {
+        Ok(recycle::delete_items(
+            &recycle::OsTrasher,
+            recycle::Mode::Trash,
+            &to_trash,
+        ))
+    })
+    .await?;
+    forget_in_index(&removed.done);
+    crate::duplicates::forget(&mut scan, &removed.done);
+    if let Ok(mut slot) = state.dup_scan.lock() {
+        if let Some(s) = slot.as_mut().filter(|s| s.id == id) {
+            *s = scan.clone();
+        }
+    }
+    Ok(DuplicateTrashOutcome {
+        removed,
+        skipped: plan.skipped,
+        scan,
+    })
+}
+
 /// Total size of each folder in `paths`. Folders the index covers are
 /// answered at once from it; the rest (or all, with `fresh`) are measured
 /// on the background pool and arrive later as `dir-size` events.

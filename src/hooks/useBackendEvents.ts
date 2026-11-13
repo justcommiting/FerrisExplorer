@@ -15,6 +15,8 @@ export function useBackendEvents() {
       events.onDirSize((e) => st().onDirSize(e.path, e.size)),
       events.onDirChanged((d) => st().onDirChanged(d)),
       events.onIndexStatus((s) => st().setIndex(s)),
+      events.onDuplicatesProgress((p) => st().onDuplicatesProgress(p)),
+      events.onDuplicatesDone((d) => st().onDuplicatesDone(d)),
       // Sent only to this window, when a tab is dragged onto it from another.
       getCurrentWebviewWindow().listen<string>('tab-received', (e) => st().newTab(e.payload)),
     ]

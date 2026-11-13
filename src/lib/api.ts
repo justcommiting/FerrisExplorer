@@ -119,6 +119,46 @@ export interface TrashOutcome {
   failures: [string, string][]
 }
 
+export interface DupMember {
+  path: string
+  size: number
+  modified_at: number
+}
+
+/** Files with identical contents. `wasted` is what keeping one copy would free. */
+export interface DupGroup {
+  size: number
+  wasted: number
+  members: DupMember[]
+}
+
+export interface DupScan {
+  id: number
+  groups: DupGroup[]
+  reclaimable: number
+  files_checked: number
+  cancelled: boolean
+}
+
+export interface DupProgress {
+  id: number
+  phase: 'partial' | 'full'
+  done: number
+  total: number
+}
+
+export interface DupDone {
+  id: number
+  scan: DupScan
+  error: string | null
+}
+
+export interface DupTrashOutcome {
+  removed: TrashOutcome
+  skipped: [string, string][]
+  scan: DupScan
+}
+
 /** A batch that stopped at its first failure: what went through, and the item that stopped it. */
 export interface MoveOutcome {
   done: [string, string][]
@@ -207,6 +247,10 @@ export const api = {
     invoke<{ tree: SpaceNode; from_index: boolean }>('space_tree', { root, refresh }),
   deleteSummary: (paths: string[]) => invoke<DeleteSummary>('delete_summary', { paths }),
   cancelSpaceScan: () => invoke<void>('cancel_space_scan'),
+  startDuplicateScan: (scope: 'folder' | 'index', root: string) =>
+    invoke<number>('start_duplicate_scan', { scope, root }),
+  cancelDuplicateScan: () => invoke<void>('cancel_duplicate_scan'),
+  trashDuplicates: (id: number, paths: string[]) => invoke<DupTrashOutcome>('trash_duplicates', { id, paths }),
   folderSizes: (paths: string[], fresh: boolean) =>
     invoke<[string, number][]>('folder_sizes', { paths, fresh }),
   openWindow: (dir: string) => invoke<void>('open_window', { dir }),
@@ -232,6 +276,10 @@ export const events = {
     listen<string>('dir-changed', (e) => cb(e.payload)),
   onIndexStatus: (cb: (s: IndexState) => void): Promise<UnlistenFn> =>
     listen<IndexState>('index-status', (e) => cb(e.payload)),
+  onDuplicatesProgress: (cb: (e: DupProgress) => void): Promise<UnlistenFn> =>
+    listen<DupProgress>('duplicates-progress', (e) => cb(e.payload)),
+  onDuplicatesDone: (cb: (e: DupDone) => void): Promise<UnlistenFn> =>
+    listen<DupDone>('duplicates-done', (e) => cb(e.payload)),
 }
 
 /** Tauri rejects with the command's error string. */
