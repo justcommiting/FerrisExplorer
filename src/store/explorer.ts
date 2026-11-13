@@ -8,6 +8,7 @@ import {
   type GitStatus,
   type IndexState,
   type OpProgress,
+  type RenameOutcome,
   type SavedSearch,
   type SearchEvent,
   type VNode,
@@ -91,6 +92,8 @@ interface State {
   spaceFinderOpen: boolean
   prompt: Prompt | null
   confirmDelete: string[] | null
+  /** The items the bulk rename dialog is open for. */
+  bulkRename: string[] | null
   focusRequest: { target: FocusTarget; n: number }
   /** The pane and folder row an external drag is over, for the drop highlight. */
   dropHover: { tabId: number; dir: string | null } | null
@@ -141,6 +144,8 @@ interface Actions {
   trashPaths(paths: string[]): Promise<void>
   deletePermanently(paths: string[]): Promise<void>
   submitPrompt(value: string): Promise<void>
+  /** Rename `[item, newName]` pairs as one batch and record it as one undo entry. Resolves true when all were renamed. */
+  renameBatch(renames: [string, string][]): Promise<boolean>
   pushUndo(entry: UndoEntry): void
   undo(): Promise<void>
   redo(): Promise<void>
@@ -255,6 +260,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   spaceFinderOpen: false,
   prompt: null,
   confirmDelete: null,
+  bulkRename: null,
   focusRequest: { target: 'list', n: 0 },
   dropHover: null,
 
@@ -772,6 +778,34 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     get().updateTab(t.id, { selected: [], anchor: null })
     await get().refresh(t.id)
     if (t.activeQuery) void get().runSearch(t.activeQuery)
+  },
+
+  async renameBatch(renames) {
+    const t = get().activeTab()
+    if (refuseInArchive(t, 'Renaming')) return false
+    let out: RenameOutcome
+    try {
+      out = await api.renameBatch(renames)
+    } catch (e) {
+      reportError('Rename failed', e)
+      return false
+    }
+    const done = out.done
+    if (done.length) {
+      const label = done.length === 1 ? `rename to “${basename(done[0][1])}”` : `rename ${done.length} items`
+      get().pushUndo({ label, change: { kind: 'batchRename', pairs: done } })
+    }
+    await get().refresh(t.id)
+    if (done.length) get().setSelection(done.map(([, to]) => to), done[0][1], done[0][1])
+    if (out.failure) {
+      const [at, why] = out.failure
+      const stuck = out.stranded.map(([now, was]) => `${basename(was)} is now at ${basename(now)}`)
+      toast.error(stuck.length ? 'Rename stopped and could not be fully rolled back' : 'Rename stopped. Nothing was renamed', {
+        description: [`${basename(at)}: ${why}`, ...stuck].join('\n'),
+      })
+      return false
+    }
+    return true
   },
 
   async submitPrompt(value) {

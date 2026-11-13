@@ -4,6 +4,7 @@
 mod analyzer;
 mod api;
 mod archive;
+mod bulk_rename;
 mod core;
 mod db;
 mod desktop;
@@ -99,6 +100,7 @@ fn main() {
             api::open_terminal,
             api::open_in_editor,
             api::rename_path,
+            api::rename_batch,
             api::create_folder,
             api::dir_is_empty,
             api::trash_paths,

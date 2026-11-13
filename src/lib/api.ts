@@ -125,6 +125,14 @@ export interface MoveOutcome {
   failure: [string, string] | null
 }
 
+/** A rename batch: what was renamed, what stopped it, and what a rollback could not put back. */
+export interface RenameOutcome {
+  done: [string, string][]
+  failure: [string, string] | null
+  /** Where each stranded item is now, and where it started. */
+  stranded: [string, string][]
+}
+
 export interface RestoreOutcome {
   done: string[]
   failure: [string, string] | null
@@ -180,6 +188,7 @@ export const api = {
   openInEditor: (path: string) => invoke<void>('open_in_editor', { path }),
 
   renamePath: (path: string, newName: string) => invoke<string>('rename_path', { path, newName }),
+  renameBatch: (renames: [string, string][]) => invoke<RenameOutcome>('rename_batch', { renames }),
   createFolder: (dir: string, name: string) => invoke<string>('create_folder', { dir, name }),
   dirIsEmpty: (path: string) => invoke<boolean>('dir_is_empty', { path }),
   trashPaths: (paths: string[]) => invoke<TrashOutcome>('trash_paths', { paths }),

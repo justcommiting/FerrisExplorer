@@ -76,7 +76,8 @@ export function useShortcuts() {
         '/': 'search',
         ' ': 'toggle-details',
       }
-      const id = map[combo]
+      // F2 renames one item, or opens bulk rename when several are selected.
+      const id = combo === 'f2' && st.activeTab().selected.length > 1 ? 'bulk-rename' : map[combo]
       if (id) {
         e.preventDefault()
         runCommand(id)

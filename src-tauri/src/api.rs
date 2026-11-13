@@ -573,6 +573,22 @@ pub async fn rename_path(path: PathBuf, new_name: String) -> CmdResult<PathBuf> 
     .await
 }
 
+/// Rename several items as one batch. Each request is `(item, new name)`; the
+/// name is checked and placed in the item's own folder. Cycles and swaps are
+/// fine, nothing is overwritten, and a failure rolls the batch back.
+#[tauri::command]
+pub async fn rename_batch(
+    renames: Vec<(PathBuf, String)>,
+) -> CmdResult<crate::bulk_rename::RenameOutcome> {
+    let sources: Vec<PathBuf> = renames.iter().map(|(path, _)| path.clone()).collect();
+    crate::archive::ensure_writable(&sources)?;
+    blocking(move || {
+        let pairs = crate::bulk_rename::targets(&renames)?;
+        crate::bulk_rename::run(&pairs)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn create_folder(dir: PathBuf, name: String) -> CmdResult<PathBuf> {
     blocking(move || {

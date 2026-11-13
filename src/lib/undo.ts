@@ -1,7 +1,7 @@
 // Undo and redo for the changes the user makes. Each change records the paths
 // it touched, so the reverse can be asked of the backend, which refuses
 // anything that would overwrite a file.
-import { api } from '@/lib/api'
+import { api, type RenameOutcome } from '@/lib/api'
 import { basename, parentOf } from '@/lib/format'
 
 export type Change =
@@ -13,6 +13,8 @@ export type Change =
   | { kind: 'copy'; created: string[] }
   /** Items moved to the Trash; undo restores them. */
   | { kind: 'trash'; paths: string[] }
+  /** Renames done as one batch, as [from, to]. Swaps and cycles need the batch, not single moves. */
+  | { kind: 'batchRename'; pairs: [string, string][] }
 
 export interface UndoEntry {
   /** Past tense, without the verb's subject: "rename to “b.txt”". */
@@ -37,6 +39,8 @@ export function itemCount(change: Change): number {
       return change.created.length
     case 'trash':
       return change.paths.length
+    case 'batchRename':
+      return change.pairs.length
   }
 }
 
@@ -87,6 +91,13 @@ function stopMove(change: Extract<Change, { kind: 'move' }>, done: [string, stri
   )
 }
 
+/** A batch that failed. It was rolled back, except for any items listed as stranded. */
+function batchStopped(out: RenameOutcome): never {
+  const lines = out.failure ? [failReason(out.failure)] : []
+  for (const [now, was] of out.stranded) lines.push(`${basename(was)} is now at ${basename(now)}`)
+  throw new Error(lines.join('\n'))
+}
+
 function pathChange(kind: 'trash' | 'copy', paths: string[]): Change {
   return kind === 'trash' ? { kind: 'trash', paths } : { kind: 'copy', created: paths }
 }
@@ -134,6 +145,11 @@ export async function reverseChange(change: Change): Promise<void> {
       }
       return
     }
+    case 'batchRename': {
+      const out = await api.renameBatch(change.pairs.map(([from, to]): [string, string] => [to, basename(from)]))
+      if (out.failure) batchStopped(out)
+      return
+    }
   }
 }
 
@@ -160,6 +176,11 @@ export async function replayChange(change: Change): Promise<void> {
         const failed = out.failures.map(([p]) => p)
         stopPaths('trash', change.paths.length, out.done, failed, out.failures.map(failReason).join('\n'))
       }
+      return
+    }
+    case 'batchRename': {
+      const out = await api.renameBatch(change.pairs.map(([from, to]): [string, string] => [from, basename(to)]))
+      if (out.failure) batchStopped(out)
       return
     }
     case 'copy':

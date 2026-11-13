@@ -78,7 +78,7 @@ function EmptyState({ icon, title, detail }: { icon: React.ReactNode; title: str
 
 const MENU: (string | '-')[] = [
   'open', 'editor', 'reveal', '-', 'copy', 'cut', 'paste', '-', 'copy-path', 'copy-name', '-',
-  'rename', 'duplicate', 'move-to', 'compress', 'extract-here', 'extract-to', 'dir-size', 'git-diff', '-', 'new-folder', 'terminal', '-', 'delete',
+  'rename', 'bulk-rename', 'duplicate', 'move-to', 'compress', 'extract-here', 'extract-to', 'dir-size', 'git-diff', '-', 'new-folder', 'terminal', '-', 'delete',
 ]
 
 function RowMenu() {

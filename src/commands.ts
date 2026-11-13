@@ -63,6 +63,7 @@ export const commands: Command[] = [
       const p = tab().selected[0]
       s().set({ prompt: { kind: 'rename', path: p, initial: basename(p) } })
     } },
+  { id: 'bulk-rename', label: 'Bulk Rename…', keywords: 'rename many batch template regex find replace case', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ bulkRename: [...tab().selected] }) },
   { id: 'new-folder', label: 'New Folder…', keywords: 'mkdir create directory', shortcut: `${mod}⇧N`, group: 'File', enabled: writable, run: () => s().set({ prompt: { kind: 'newFolder', initial: 'New folder' } }) },
   { id: 'move-to', label: 'Move to…', keywords: 'move relocate', group: 'File', enabled: () => hasSelection() && writable(), run: () => s().set({ prompt: { kind: 'moveTo', initial: tab().dir } }) },
   { id: 'duplicate', label: 'Duplicate', keywords: 'copy clone', shortcut: `${mod}⇧D`, group: 'File', enabled: () => hasSelection() && writable(), run: () => void s().duplicateSelection() },

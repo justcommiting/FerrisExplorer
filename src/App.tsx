@@ -3,7 +3,7 @@ import { Loader2 } from 'lucide-react'
 
 import { DetailsPanel } from '@/components/DetailsPanel'
 import { FileList } from '@/components/FileList'
-import { CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
+import { BulkRenameDialog, CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
 import { ConflictDialog, OperationsPanel } from '@/components/Operations'
 import { SpaceUsage } from '@/components/SpaceUsage'
 import { Sidebar } from '@/components/Sidebar'
@@ -62,6 +62,7 @@ export default function App() {
       <CommandPalette />
       <QuickOpen />
       <PromptDialog />
+      <BulkRenameDialog />
       <DeleteDialog />
       <SpaceUsage />
       <OperationsPanel />
