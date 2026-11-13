@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 
 import { DetailsPanel } from '@/components/DetailsPanel'
+import { CompareFolders } from '@/components/CompareFolders'
 import { DuplicateFinder } from '@/components/DuplicateFinder'
 import { FileList } from '@/components/FileList'
 import { BulkRenameDialog, CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
@@ -67,6 +68,7 @@ export default function App() {
       <DeleteDialog />
       <SpaceUsage />
       <DuplicateFinder />
+      <CompareFolders />
       <OperationsPanel />
       <ConflictDialog />
       <Toaster position="bottom-right" />

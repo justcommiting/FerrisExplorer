@@ -119,6 +119,7 @@ export const commands: Command[] = [
   { id: 'ops', label: 'Show Operations', keywords: 'progress copies moves queue jobs', group: 'View', run: () => s().set({ opsPanelOpen: true }) },
   { id: 'space', label: 'Find What Uses Space', keywords: 'space hogger disk usage large folders', group: 'Search', run: () => s().set({ spaceFinderOpen: true }) },
   { id: 'duplicates', label: 'Find Duplicates…', keywords: 'duplicate copies same identical clean up dedupe', group: 'Search', enabled: () => !tab().archive, run: () => s().openDuplicateFinder() },
+  { id: 'compare', label: 'Compare Folders…', keywords: 'compare diff sync mirror update two folders side by side backup', group: 'File', enabled: () => !tab().archive, run: () => s().openCompare() },
 
   // Index
   { id: 'rebuild-index', label: 'Rebuild Search Index', keywords: 'reindex scan', group: 'Index', run: () => void api.rebuildIndex() },

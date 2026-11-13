@@ -17,6 +17,10 @@ export function useBackendEvents() {
       events.onIndexStatus((s) => st().setIndex(s)),
       events.onDuplicatesProgress((p) => st().onDuplicatesProgress(p)),
       events.onDuplicatesDone((d) => st().onDuplicatesDone(d)),
+      events.onCompareProgress((p) => st().onCompareProgress(p)),
+      events.onCompareDone((d) => st().onCompareDone(d)),
+      events.onSyncProgress((p) => st().onSyncProgress(p)),
+      events.onSyncDone((d) => st().onSyncDone(d)),
       // Sent only to this window, when a tab is dragged onto it from another.
       getCurrentWebviewWindow().listen<string>('tab-received', (e) => st().newTab(e.payload)),
     ]

@@ -15,6 +15,12 @@ export type Change =
   | { kind: 'trash'; paths: string[] }
   /** Renames done as one batch, as [from, to]. Swaps and cycles need the batch, not single moves. */
   | { kind: 'batchRename'; pairs: [string, string][] }
+  /**
+   * A folder sync: items written, and old versions or removed items moved to the
+   * Trash. Undo trashes the written items, then puts the trashed ones back.
+   * Not redoable, like copies.
+   */
+  | { kind: 'sync'; created: string[]; trashed: string[] }
 
 export interface UndoEntry {
   /** Past tense, without the verb's subject: "rename to “b.txt”". */
@@ -24,7 +30,7 @@ export interface UndoEntry {
 
 /** Copies are not replayed: the copies may since have been trashed or changed. */
 export function isRedoable(change: Change): boolean {
-  return change.kind !== 'copy'
+  return change.kind !== 'copy' && change.kind !== 'sync'
 }
 
 /** How many items a change touches. */
@@ -41,6 +47,8 @@ export function itemCount(change: Change): number {
       return change.paths.length
     case 'batchRename':
       return change.pairs.length
+    case 'sync':
+      return change.created.length + change.trashed.length
   }
 }
 
@@ -150,6 +158,28 @@ export async function reverseChange(change: Change): Promise<void> {
       if (out.failure) batchStopped(out)
       return
     }
+    case 'sync': {
+      const total = itemCount(change)
+      // The written items go first, so their places are free for the trashed versions.
+      if (change.created.length) {
+        const out = await api.trashPaths(change.created)
+        if (out.failures.length) {
+          const rest: Change = { kind: 'sync', created: out.failures.map(([p]) => p), trashed: change.trashed }
+          const done = out.done.length ? { kind: 'sync' as const, created: out.done, trashed: [] } : null
+          stop(total, done, rest, out.failures.map(failReason).join('\n'))
+        }
+      }
+      if (change.trashed.length) {
+        const out = await api.restoreFromTrash(change.trashed)
+        if (out.failure) {
+          const rest: Change = { kind: 'sync', created: [], trashed: change.trashed.filter((p) => !out.done.includes(p)) }
+          const someDone = change.created.length > 0 || out.done.length > 0
+          const done = someDone ? { kind: 'sync' as const, created: change.created, trashed: out.done } : null
+          stop(total, done, rest, failReason(out.failure))
+        }
+      }
+      return
+    }
   }
 }
 
@@ -184,6 +214,7 @@ export async function replayChange(change: Change): Promise<void> {
       return
     }
     case 'copy':
+    case 'sync':
       return
   }
 }

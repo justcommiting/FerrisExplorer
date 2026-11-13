@@ -5,6 +5,7 @@ mod analyzer;
 mod api;
 mod archive;
 mod bulk_rename;
+mod compare;
 mod core;
 mod db;
 mod desktop;
@@ -118,6 +119,12 @@ fn main() {
             api::start_duplicate_scan,
             api::cancel_duplicate_scan,
             api::trash_duplicates,
+            api::start_compare,
+            api::cancel_compare,
+            api::compare_bulk,
+            api::plan_sync,
+            api::run_sync,
+            api::cancel_sync,
             api::folder_sizes,
             api::open_window,
             api::drop_tab,

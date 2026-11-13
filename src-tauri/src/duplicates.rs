@@ -183,6 +183,12 @@ fn digest_file(
     Some(hasher.finalize().into())
 }
 
+/// SHA-256 of a whole file, as the duplicate finder computes it. None if the
+/// file cannot be read or the cancel flag is raised first.
+pub fn whole_file_digest(path: &Path, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    digest_file(path, None, cancel)
+}
+
 /// Split each group by `digest`, keeping only the parts that still have two
 /// or more files. None if cancelled.
 fn refine(

@@ -85,6 +85,14 @@ pub struct AppState {
     pub dup_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// The latest finished duplicate scan. Trashing checks its requests against this.
     pub dup_scan: Mutex<Option<crate::duplicates::Scan>>,
+    /// The running folder comparison, if any.
+    pub compare_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The latest finished folder comparison. Sync plans are built from it.
+    pub comparison: Mutex<Option<crate::compare::Comparison>>,
+    /// The running sync, if any.
+    pub sync_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The planned sync waiting to run. Running it takes it.
+    pub sync_plan: Mutex<Option<crate::compare::Plan>>,
     /// Folders each window wants watched, keyed by window label.
     pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
@@ -143,6 +151,10 @@ impl AppState {
                 space_scan_cancel: Mutex::new(None),
                 dup_cancel: Mutex::new(None),
                 dup_scan: Mutex::new(None),
+                compare_cancel: Mutex::new(None),
+                comparison: Mutex::new(None),
+                sync_cancel: Mutex::new(None),
+                sync_plan: Mutex::new(None),
                 watch_sets: Mutex::new(HashMap::new()),
             },
             PumpChannels { search_rx, op_rx },

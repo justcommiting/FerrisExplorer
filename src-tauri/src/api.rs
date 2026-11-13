@@ -499,6 +499,211 @@ pub async fn trash_duplicates(
     })
 }
 
+// ── Folder compare and sync ───────────────────────────────────────────────
+
+const COMPARE_STALE: &str = "This comparison is out of date. Compare the folders again.";
+const PLAN_STALE: &str = "This sync is out of date. Review it again.";
+
+#[derive(serde::Serialize, Clone)]
+struct CompareProgressEvent {
+    id: u64,
+    phase: &'static str,
+    done: u64,
+    total: u64,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct CompareDoneEvent {
+    id: u64,
+    /// None when the comparison was cancelled.
+    comparison: Option<crate::compare::Comparison>,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct SyncProgressEvent {
+    id: u64,
+    done: u64,
+    total: u64,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct SyncDoneEvent {
+    id: u64,
+    outcome: Option<crate::compare::Outcome>,
+    error: Option<String>,
+}
+
+/// Compare two folders on a background thread and return its id. Progress
+/// arrives as `compare-progress` and the result as `compare-done`. Starting a
+/// comparison cancels any still running. Folders that cannot be compared are
+/// refused here, before anything starts.
+#[tauri::command]
+pub fn start_compare(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    left: PathBuf,
+    right: PathBuf,
+    by: crate::compare::CompareBy,
+) -> CmdResult<u64> {
+    crate::compare::check_roots(&left, &right)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.compare_cancel.lock() {
+        if let Some(old) = slot.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
+    let id = crate::compare::next_id();
+    std::thread::Builder::new()
+        .name("folder-compare".into())
+        .spawn(move || {
+            use tauri::{Emitter, Manager};
+
+            let mut last = std::time::Instant::now();
+            let mut progress = |phase: &'static str, done: u64, total: u64| {
+                if last.elapsed() >= DUP_PROGRESS_INTERVAL || (total > 0 && done == total) {
+                    last = std::time::Instant::now();
+                    let _ = app.emit(
+                        "compare-progress",
+                        CompareProgressEvent {
+                            id,
+                            phase,
+                            done,
+                            total,
+                        },
+                    );
+                }
+            };
+            let (comparison, error) =
+                match crate::compare::compare(id, &left, &right, by, &cancel, &mut progress) {
+                    Ok(found) => (found, None),
+                    Err(e) => (None, Some(e)),
+                };
+            // A comparison that was cancelled or superseded must not replace the current one.
+            if let Some(c) = comparison
+                .as_ref()
+                .filter(|_| !cancel.load(Ordering::Relaxed))
+            {
+                let state = app.state::<AppState>();
+                let stored = c.clone();
+                if let Ok(mut slot) = state.comparison.lock() {
+                    *slot = Some(stored);
+                };
+            }
+            let _ = app.emit(
+                "compare-done",
+                CompareDoneEvent {
+                    id,
+                    comparison,
+                    error,
+                },
+            );
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Stop the running comparison, if there is one.
+#[tauri::command]
+pub fn cancel_compare(state: State<'_, AppState>) {
+    if let Ok(mut slot) = state.compare_cancel.lock() {
+        if let Some(flag) = slot.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The picks a bulk rule makes for comparison `id`. The client replaces its
+/// picks with these.
+#[tauri::command]
+pub fn compare_bulk(
+    state: State<'_, AppState>,
+    id: u64,
+    bulk: crate::compare::Bulk,
+) -> CmdResult<Vec<(String, crate::compare::Pick)>> {
+    let slot = state.comparison.lock().map_err(|e| e.to_string())?;
+    match slot.as_ref() {
+        Some(c) if c.id == id => Ok(crate::compare::bulk_picks(c, bulk)),
+        _ => Err(COMPARE_STALE.into()),
+    }
+}
+
+/// Plan the sync of comparison `id` from the picks. Nothing on disk changes
+/// yet. The summary says what `run_sync` will do, and replaces any earlier plan.
+#[tauri::command]
+pub async fn plan_sync(
+    state: State<'_, AppState>,
+    id: u64,
+    picks: Vec<(String, crate::compare::Pick)>,
+) -> CmdResult<crate::compare::SyncSummary> {
+    let comparison = {
+        let slot = state.comparison.lock().map_err(|e| e.to_string())?;
+        match slot.as_ref() {
+            Some(c) if c.id == id => c.clone(),
+            _ => return Err(COMPARE_STALE.into()),
+        }
+    };
+    let plan_id = crate::compare::next_id();
+    let plan = blocking(move || crate::compare::plan(&comparison, plan_id, &picks)).await?;
+    let summary = plan.summary();
+    if let Ok(mut slot) = state.sync_plan.lock() {
+        *slot = Some(plan);
+    }
+    Ok(summary)
+}
+
+/// Run the planned sync `plan_id` on a background thread and return its id.
+/// Progress arrives as `sync-progress` and the outcome as `sync-done`. Every
+/// item that is replaced or removed goes to the Trash.
+#[tauri::command]
+pub fn run_sync(app: tauri::AppHandle, state: State<'_, AppState>, plan_id: u64) -> CmdResult<u64> {
+    let plan = match state.sync_plan.lock().map_err(|e| e.to_string())?.take() {
+        Some(p) if p.id == plan_id => p,
+        _ => return Err(PLAN_STALE.into()),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.sync_cancel.lock() {
+        if let Some(old) = slot.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+    }
+    let id = plan.id;
+    std::thread::Builder::new()
+        .name("folder-sync".into())
+        .spawn(move || {
+            use tauri::Emitter;
+
+            let mut last = std::time::Instant::now();
+            let mut progress = |done: u64, total: u64| {
+                if last.elapsed() >= DUP_PROGRESS_INTERVAL || done == total {
+                    last = std::time::Instant::now();
+                    let _ = app.emit("sync-progress", SyncProgressEvent { id, done, total });
+                }
+            };
+            let (outcome, error) =
+                match crate::compare::execute(&recycle::OsTrasher, &plan, &cancel, &mut progress) {
+                    Ok(outcome) => (Some(outcome), None),
+                    Err(e) => (None, Some(e)),
+                };
+            if let Some(o) = &outcome {
+                forget_in_index(&o.trashed);
+            }
+            let _ = app.emit("sync-done", SyncDoneEvent { id, outcome, error });
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Stop the running sync between actions. Finished actions stay done and can be undone.
+#[tauri::command]
+pub fn cancel_sync(state: State<'_, AppState>) {
+    if let Ok(mut slot) = state.sync_cancel.lock() {
+        if let Some(flag) = slot.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Total size of each folder in `paths`. Folders the index covers are
 /// answered at once from it; the rest (or all, with `fresh`) are measured
 /// on the background pool and arrive later as `dir-size` events.
