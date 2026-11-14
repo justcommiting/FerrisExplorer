@@ -1094,6 +1094,7 @@ filename a.txt
 
     /// A repo whose `tracked.txt` is run through a clean filter that touches `marker`
     /// when it runs. The filter is defined only after the setup commit.
+    #[cfg(unix)]
     fn repo_with_hostile_filter(tmp: &crate::testutil::TempDir) -> (PathBuf, PathBuf) {
         let root = repo_with_commit(tmp);
         let marker = tmp.path().join("marker");
@@ -1106,7 +1107,9 @@ filename a.txt
         (root, marker)
     }
 
+    // The hostile filter is a `sh` script, which git only runs on Unix here.
     #[test]
+    #[cfg(unix)]
     fn repo_filters_do_not_run_on_reads() {
         if !have_git() {
             return;

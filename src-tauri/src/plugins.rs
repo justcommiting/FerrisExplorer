@@ -870,7 +870,9 @@ max_output = 4096
             ("version = \"1\"\n".to_string(), "name"),
             ("name = \"\"\nversion = \"1\"\n".to_string(), "name is empty"),
             (base("[[action]]\nid = \"Bad Id\"\nlabel = \"A\"\ncommand = \"ls\"\n"), "a-z"),
-            (action("echo '{}'"), "quoted automatically"),
+            // Double quotes are refused by both quoting modes; single quotes only
+            // count as quoting on POSIX shells, not under cmd.
+            (action("echo \\\"{}\\\""), "quoted automatically"),
             (action("ls\\nrm"), "control character"),
             (action(""), "command is empty"),
             (

@@ -1126,6 +1126,12 @@ mod tests {
             .collect()
     }
 
+    /// The path `paths` builds for `name`, as a string. It uses `join` like the
+    /// planner does, so the separator is `\` on Windows and `/` elsewhere.
+    fn joined(name: &str) -> String {
+        Path::new("/work").join(name).display().to_string()
+    }
+
     #[test]
     fn per_file_placeholders_run_once_per_file() {
         let got = plan(
@@ -1138,8 +1144,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                "convert '/work/a.png' 'a'.webp",
-                "convert '/work/b c.jpg' 'b c'.webp",
+                format!("convert '{}' 'a'.webp", joined("a.png")),
+                format!("convert '{}' 'b c'.webp", joined("b c.jpg")),
             ]
         );
     }
@@ -1168,7 +1174,14 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["tar czf out.tgz '/work/a' '/work/b c'"]);
+        assert_eq!(
+            got,
+            vec![format!(
+                "tar czf out.tgz '{}' '{}'",
+                joined("a"),
+                joined("b c")
+            )]
+        );
     }
 
     #[test]
@@ -1180,7 +1193,10 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["wc -l '/work/a' '/work/b'"]);
+        assert_eq!(
+            got,
+            vec![format!("wc -l '{}' '{}'", joined("a"), joined("b"))]
+        );
     }
 
     #[test]
@@ -1193,7 +1209,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '/work/{dir}'"]);
+        assert_eq!(got, vec![format!("echo '{}'", joined("{dir}"))]);
     }
 
     #[test]
@@ -1205,7 +1221,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["awk '{print $1}' '/work/x'"]);
+        assert_eq!(got, vec![format!("awk '{{print $1}}' '{}'", joined("x"))]);
     }
 
     #[test]
@@ -1255,7 +1271,7 @@ mod tests {
             )
             .unwrap()
             .remove(0);
-            let expected = format!("printf %s {}", quote_posix(&format!("/work/{name}")));
+            let expected = format!("printf %s {}", quote_posix(&joined(name)));
             assert_eq!(line, expected, "name {name:?}");
         }
     }
@@ -1428,7 +1444,13 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '/work/b'", "echo '/work/a'"]);
+        assert_eq!(
+            got,
+            vec![
+                format!("echo '{}'", joined("b")),
+                format!("echo '{}'", joined("a")),
+            ]
+        );
     }
 
     #[test]
@@ -1481,7 +1503,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo 'a' \"b\" '/work/x'"]);
+        assert_eq!(got, vec![format!("echo 'a' \"b\" '{}'", joined("x"))]);
         // A double quote inside single quotes does not open a quote.
         let got = plan(
             "echo '\"' {}",
@@ -1490,7 +1512,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '\"' '/work/x'"]);
+        assert_eq!(got, vec![format!("echo '\"' '{}'", joined("x"))]);
         let good = vec![PathBuf::from("C:\\w\\notes.txt")];
         let ok = plan("type {}", &good, Path::new("C:\\w"), Quoting::Cmd).unwrap();
         assert_eq!(ok, vec!["type \"C:\\w\\notes.txt\""]);
@@ -1519,7 +1541,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo `date` '/work/x'"]);
+        assert_eq!(got, vec![format!("echo `date` '{}'", joined("x"))]);
     }
 
     #[test]
@@ -1540,7 +1562,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["# it's\necho '/work/x'"]);
+        assert_eq!(got, vec![format!("# it's\necho '{}'", joined("x"))]);
         // A placeholder inside the comment is refused: a line break in a file
         // name would end the comment and run the rest of the name as a command.
         let err = plan(
@@ -1559,7 +1581,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo a#b \"#'\" '/work/x'"]);
+        assert_eq!(got, vec![format!("echo a#b \"#'\" '{}'", joined("x"))]);
     }
 
     #[test]
@@ -1588,10 +1610,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(
-            got,
-            vec![format!("echo {}", quote_posix(&format!("/work/{name}")))]
-        );
+        assert_eq!(got, vec![format!("echo {}", quote_posix(&joined(name)))]);
     }
 
     #[test]
