@@ -554,6 +554,14 @@ function listenForChunks(): Promise<UnlistenFn> {
   return chunkListener
 }
 
+/** A newer release found on the update endpoint. Snake_case, like the other Rust structs. */
+export interface UpdateInfo {
+  version: string
+  current_version: string
+  notes: string | null
+  date: string | null
+}
+
 export const api = {
   places: () => invoke<Places>('places'),
   driveUsage: () => invoke<DriveUsage[]>('drive_usage'),
@@ -616,6 +624,10 @@ export const api = {
   pluginPreview: (path: string, request: number) =>
     invoke<PluginPreviewResult | null>('plugin_preview', { path, request }),
   cancelPluginPreview: (request: number) => invoke<void>('cancel_plugin_preview', { request }),
+
+  checkForUpdate: () => invoke<UpdateInfo | null>('check_for_update'),
+  /** Downloads, verifies and installs the update, then restarts the app. */
+  installUpdate: (expectedVersion: string) => invoke<void>('install_update', { expectedVersion }),
 
   openPath: (path: string) => invoke<void>('open_path', { path }),
   revealPath: (path: string) => invoke<void>('reveal_path', { path }),

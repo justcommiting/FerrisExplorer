@@ -93,6 +93,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: FerrisExplorer v__VERSION__
@@ -101,6 +103,8 @@ jobs:
 
             These builds are not code-signed yet: Windows SmartScreen and macOS Gatekeeper will warn
             on first launch. On macOS, right-click the app and choose Open the first time.
+
+            Existing installs (v0.3.1 and later) update themselves from inside the app.
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

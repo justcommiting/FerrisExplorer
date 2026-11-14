@@ -1869,3 +1869,72 @@ pub async fn plugin_preview(
 pub fn cancel_plugin_preview(request: u64) {
     crate::plugins::cancel_preview(request);
 }
+
+// ── Updates ───────────────────────────────────────────────────────────────
+
+/// A newer release on the update endpoint. Shown to the user before anything installs.
+#[derive(serde::Serialize)]
+pub struct UpdateInfo {
+    version: String,
+    current_version: String,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+fn updater(app: &tauri::AppHandle) -> CmdResult<tauri_plugin_updater::Updater> {
+    use tauri_plugin_updater::UpdaterExt;
+    app.updater().map_err(|e| e.to_string())
+}
+
+/// Only the main window may check or install updates.
+fn require_main_window(window: &tauri::WebviewWindow) -> CmdResult<()> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err("Updates are only available from the main window".to_string())
+    }
+}
+
+/// Ask the update endpoint whether a newer release exists. Never installs.
+#[tauri::command]
+pub async fn check_for_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> CmdResult<Option<UpdateInfo>> {
+    require_main_window(&window)?;
+    let update = updater(&app)?.check().await.map_err(|e| e.to_string())?;
+    Ok(update.map(|u| UpdateInfo {
+        version: u.version,
+        current_version: u.current_version,
+        notes: u.body,
+        date: u.date.map(|d| d.to_string()),
+    }))
+}
+
+/// Download, verify and install the latest release, then restart. The plugin checks
+/// the signature against the pubkey in tauri.conf.json; nothing here skips that check.
+/// `expected_version` is the release the user was shown; a different one is not installed.
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    expected_version: String,
+) -> CmdResult<()> {
+    require_main_window(&window)?;
+    let update = updater(&app)?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No update available".to_string())?;
+    if update.version != expected_version {
+        return Err(format!(
+            "A different update ({}) is now available; check again",
+            update.version
+        ));
+    }
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart()
+}

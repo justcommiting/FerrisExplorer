@@ -25,6 +25,7 @@ allow = [
     "Unlicense",
     "CC0-1.0",
     "Unicode-3.0",
+    "CDLA-Permissive-2.0", # webpki-root-certs (Mozilla CA data), via the updater
     # Weak, file-level copyleft (Servo's cssparser/selectors, option-ext):
     # fine to link into an MIT app as long as those files are not modified.
     "MPL-2.0",
