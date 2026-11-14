@@ -105,6 +105,12 @@ pub fn safe_child(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join(name))
 }
 
+/// True when anything is at `path`, including a symlink whose target is
+/// missing. `exists()` follows links and would call that free.
+pub(crate) fn path_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Unique sibling path: `name copy.ext`, then `name copy 2.ext`, …
 pub fn unique_sibling(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -117,12 +123,12 @@ pub fn unique_sibling(path: &Path) -> PathBuf {
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
     let candidate = parent.join(format!("{stem} copy{ext}"));
-    if !candidate.exists() {
+    if !path_occupied(&candidate) {
         return candidate;
     }
     for n in 2..10_000 {
         let candidate = parent.join(format!("{stem} copy {n}{ext}"));
-        if !candidate.exists() {
+        if !path_occupied(&candidate) {
             return candidate;
         }
     }
@@ -135,11 +141,46 @@ pub fn unique_sibling(path: &Path) -> PathBuf {
     parent.join(format!("{stem} copy {nanos}{ext}"))
 }
 
+/// Copy `src` to `dst`, which must not exist yet (a dangling symlink counts as
+/// existing). If the copy fails or is cancelled, the entries this call created
+/// are removed again. Anything that was already at `dst` is never touched.
 pub fn copy_recursive(
     src: &Path,
     dst: &Path,
     cancel: &AtomicBool,
     on_file: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let mut created = Vec::new();
+    let result = copy_tree(src, dst, cancel, on_file, &mut created);
+    if result.is_err() {
+        // Deepest entries first, so each directory is empty when it is removed.
+        for path in created.iter().rev() {
+            remove_created(path);
+        }
+    }
+    result
+}
+
+/// Remove an entry that a failed copy created. Directories are removed only
+/// when empty, so anything someone else put inside them stays.
+fn remove_created(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    on_file: &mut dyn FnMut(u64),
+    created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -154,19 +195,26 @@ pub fn copy_recursive(
     let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
         copy_symlink(src, dst)?;
+        created.push(dst.to_path_buf());
         on_file(meta.len());
         return Ok(());
     }
     if meta.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // `create_dir`, not `create_dir_all`: an existing directory at `dst`
+        // must fail the copy, not be merged into and later removed.
+        std::fs::create_dir(dst).map_err(|e| e.to_string())?;
+        created.push(dst.to_path_buf());
         for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
-            copy_recursive(&entry.path(), &dst.join(name), cancel, on_file)?;
+            copy_tree(&entry.path(), &dst.join(name), cancel, on_file, created)?;
         }
         Ok(())
     } else {
-        copy_file(src, dst, cancel, on_file)
+        copy_file(src, dst, cancel, on_file, created)
     }
 }
 
@@ -186,10 +234,37 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let _ = target;
-        std::fs::copy(src, dst)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        // Recreate the link rather than copying what it points at. The link
+        // kind has to match the target, and a dangling link is made as a file
+        // link.
+        let to_dir = std::fs::metadata(src).is_ok_and(|m| m.is_dir());
+        let made = if to_dir {
+            std::os::windows::fs::symlink_dir(&target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dst)
+        };
+        match made {
+            Ok(()) => Ok(()),
+            // ERROR_PRIVILEGE_NOT_HELD: creating links needs Developer Mode or
+            // elevation. A file link then falls back to copying what it points
+            // at, as before; a folder link has no such fallback.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1314) =>
+            {
+                if to_dir {
+                    Err(format!(
+                        "cannot copy the folder link {}: creating symbolic links needs Developer Mode or administrator rights",
+                        src.display()
+                    ))
+                } else {
+                    std::fs::copy(src, dst)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -205,16 +280,23 @@ fn copy_file(
     dst: &Path,
     cancel: &AtomicBool,
     on_file: &mut dyn FnMut(u64),
+    created: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut inf = std::fs::File::open(src).map_err(|e| e.to_string())?;
-    let mut out = std::fs::File::create(dst).map_err(|e| e.to_string())?;
+    // `create_new` fails on any existing entry, a dangling symlink included, so
+    // the copy never writes through a link that is already at `dst`.
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| e.to_string())?;
+    created.push(dst.to_path_buf());
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(dst);
             return Err("cancelled".into());
         }
         let n = inf.read(&mut buf).map_err(|e| e.to_string())?;
@@ -225,11 +307,6 @@ fn copy_file(
         on_file(n as u64);
     }
     Ok(())
-}
-
-/// Remove whatever a failed or cancelled copy left at `dst`.
-fn discard_partial(dst: &Path) {
-    let _ = delete_path(dst);
 }
 
 fn is_cross_device(e: &std::io::Error) -> bool {
@@ -262,11 +339,9 @@ pub fn move_path(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), Stri
         // Only a cross-device move may fall back to copy + delete. Any other
         // failure (permissions, bad name, ...) must not delete the source.
         Err(e) if is_cross_device(&e) => {
+            // A failed copy removes what it made, so nothing partial is left.
             let mut sink = |_n| {};
-            if let Err(e) = copy_recursive(src, dst, cancel, &mut sink) {
-                discard_partial(dst);
-                return Err(e);
-            }
+            copy_recursive(src, dst, cancel, &mut sink)?;
             // The copy is complete; only now is it safe to remove the source.
             delete_path(src)
         }
@@ -306,9 +381,23 @@ pub fn delete_path(path: &Path) -> Result<(), String> {
     check_deletable(path)?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+    } else if is_dir_symlink(&meta) {
+        // Windows removes a directory link with `remove_dir`; `remove_file` fails.
+        std::fs::remove_dir(path).map_err(|e| e.to_string())
     } else {
         std::fs::remove_file(path).map_err(|e| e.to_string())
     }
+}
+
+#[cfg(windows)]
+fn is_dir_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    meta.file_type().is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn is_dir_symlink(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Where items dropped from another app land, and which of them get copied.
@@ -394,52 +483,66 @@ pub fn move_exact(pairs: &[(PathBuf, PathBuf)]) -> MoveOutcome {
     out
 }
 
-pub fn compress(src: &Path, dest_zip: &Path) -> Result<(), String> {
+/// Zip `src` into `dest_zip`. Cancelling kills the archiver, and the caller
+/// removes the partial archive.
+pub fn compress(src: &Path, dest_zip: &Path, cancel: &AtomicBool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("ditto")
+        let child = std::process::Command::new("ditto")
             .args(["-c", "-k", "--keepParent"])
             .arg(src)
             .arg(dest_zip)
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("ditto failed".into())
-        }
+        wait_or_cancel(child, cancel, "ditto")
     }
     // Windows has no `zip` command, but ships bsdtar, which picks the zip
     // format from the archive's extension with `-a`.
     #[cfg(target_os = "windows")]
     {
-        let status = std::process::Command::new("tar")
+        let child = std::process::Command::new("tar")
             .args(["-a", "-c", "-f"])
             .arg(dest_zip)
             .arg(src.file_name().unwrap_or_default())
             .current_dir(src.parent().unwrap_or_else(|| Path::new(".")))
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("tar failed".into())
-        }
+        wait_or_cancel(child, cancel, "tar")
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let status = std::process::Command::new("zip")
+        let child = std::process::Command::new("zip")
             .args(["-r", "-q"])
             .arg(dest_zip)
             .arg(src.file_name().unwrap_or_default())
             .current_dir(src.parent().unwrap_or_else(|| Path::new(".")))
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("zip failed".into())
+        wait_or_cancel(child, cancel, "zip")
+    }
+}
+
+/// Wait for an external tool, checking `cancel` between polls. On cancel the
+/// process is killed and reaped before returning.
+fn wait_or_cancel(
+    mut child: std::process::Child,
+    cancel: &AtomicBool,
+    tool: &str,
+) -> Result<(), String> {
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("{tool} failed"))
+            };
         }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -521,7 +624,7 @@ pub fn spawn_copy(
                 files_done += 1;
                 continue;
             }
-            let dest = if dst.exists() {
+            let dest = if path_occupied(&dst) {
                 let resolution = match (remembered, &decisions) {
                     (Some(r), _) => r,
                     (None, None) => Resolution::KeepBoth,
@@ -596,10 +699,7 @@ pub fn spawn_copy(
                 })
             };
             if let Err(e) = result {
-                // `dest` was chosen to not exist, so anything there is ours.
-                if !cut {
-                    discard_partial(&dest);
-                }
+                // A failed copy has already removed what it created.
                 first_err = Some(format!("{}: {e}", src.display()));
                 break;
             }
@@ -665,17 +765,30 @@ pub fn open_terminal(dir: &Path) {
                         .arg(format!("--working-directory={}", dir.display()))
                         .spawn()
                 })
-                .or_else(|_| {
-                    std::process::Command::new("xterm")
-                        .arg("-e")
-                        .arg(format!("cd '{}' && exec $SHELL", dir.display()))
-                        .spawn()
-                })
+                .or_else(|_| xterm_command(dir, &login_shell()).spawn())
         }
     };
     if let Err(e) = result {
         eprintln!("Failed to open terminal: {e}");
     }
+}
+
+/// The shell to run in a terminal: `$SHELL`, or `sh` when it is unset.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn login_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "sh".into())
+}
+
+/// `xterm` running `shell` in `dir`. The directory is the working directory and
+/// never part of a shell command, so a name with quotes or `;` stays a path.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn xterm_command(dir: &Path, shell: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("xterm");
+    cmd.arg("-e").arg(shell).current_dir(dir);
+    cmd
 }
 
 pub fn open_in_editor(path: &Path) {
@@ -1019,6 +1132,83 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read(&src).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn xterm_fallback_keeps_the_directory_out_of_the_command() {
+        let dir = Path::new("/work/a'; touch pwned; echo '");
+        let cmd = xterm_command(dir, "/bin/zsh");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-e", "/bin/zsh"]);
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_sibling_treats_a_dangling_symlink_as_taken() {
+        let tmp = TempDir::new("ops_unique_dangling");
+        let src = tmp.file("notes.txt", b"hi");
+        std::os::unix::fs::symlink(
+            tmp.path().join("nowhere"),
+            tmp.path().join("notes copy.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            unique_sibling(&src).file_name().unwrap(),
+            "notes copy 2.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_does_not_write_through_a_dangling_symlink() {
+        let tmp = TempDir::new("ops_copy_dangling");
+        let src = tmp.file("notes.txt", b"mine");
+        let target = tmp.path().join("outside.txt");
+        let dst = tmp.path().join("dst.txt");
+        std::os::unix::fs::symlink(&target, &dst).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut sink = |_| {};
+        assert!(copy_recursive(&src, &dst, &cancel, &mut sink).is_err());
+        // The link's target is not created, and the link itself is not removed.
+        assert!(!target.exists());
+        assert!(std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&src).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_copy_keeps_a_dangling_symlink_and_copies_beside_it() {
+        let tmp = TempDir::new("ops_spawn_dangling");
+        let src = tmp.file("a.txt", b"one");
+        let dest_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let target = tmp.path().join("outside.txt");
+        std::os::unix::fs::symlink(&target, dest_dir.join("a.txt")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_copy(
+            3,
+            vec![src],
+            dest_dir.clone(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            None,
+        );
+        let last = rx.iter().find(|p| p.done).expect("done message");
+        assert!(last.error.is_none());
+        assert!(!target.exists());
+        assert!(std::fs::symlink_metadata(dest_dir.join("a.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(dest_dir.join("a copy.txt")).unwrap(), b"one");
     }
 
     #[cfg(unix)]

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { AlertTriangle, ChevronRight, Loader2 } from 'lucide-react'
 
@@ -159,22 +159,47 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
   const typeahead = useRef<TypeaheadState>({ text: '', at: 0 })
   const [listings, setListings] = useState<Record<string, Listing>>({})
 
+  // Each read gets a token from one counter, and only the newest token for a path may store its
+  // result. A slow read that finishes after a newer one (or after the tab changed) is dropped.
+  const readCounter = useRef(0)
+  const latestRead = useRef<Record<string, number>>({})
+  const loadListing = useCallback((path: string) => {
+    const token = ++readCounter.current
+    latestRead.current[path] = token
+    void readFolder(path).then((got) => {
+      if (latestRead.current[path] !== token) return
+      setListings((l) => ({ ...l, [path]: got }))
+    })
+  }, [])
+
   const colPath = tab.colPath
   const colKey = colPath.join('\u0000')
   const last = colPath.length
 
+  // Cached listings belong to one tab. On a tab switch they are dropped, and reads still in
+  // flight for the old tab are abandoned.
+  const openedBefore = useRef<string[]>([])
+  const tabId = tab.id
+  const shownTab = useRef(tabId)
+  useEffect(() => {
+    if (shownTab.current === tabId) return
+    shownTab.current = tabId
+    latestRead.current = {}
+    openedBefore.current = []
+    setListings((l) => (Object.keys(l).length ? {} : l))
+  }, [tabId])
+
   // A folder is read when it is first opened. Once open, watchers keep it current, so moving
   // the cursor within the columns does not read them again. Column 0 comes from the tab.
-  const openedBefore = useRef<string[]>([])
   useEffect(() => {
     const prev = openedBefore.current
     openedBefore.current = colPath
     for (const path of colPath) {
       if (prev.includes(path)) continue
-      void readFolder(path).then((got) => setListings((l) => ({ ...l, [path]: got })))
+      loadListing(path)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [colKey])
+  }, [colKey, tabId, loadListing])
 
   // A change in an open folder re-reads just that folder. The store refreshes the tab's own folder.
   const colPathRef = useRef(colPath)
@@ -184,13 +209,13 @@ export function ColumnView({ tab, pane }: { tab: Tab; pane: Pane }) {
       const key = normDir(dir)
       for (const path of colPathRef.current) {
         if (normDir(path) !== key) continue
-        void readFolder(path).then((got) => setListings((l) => ({ ...l, [path]: got })))
+        loadListing(path)
       }
     })
     return () => {
       void sub.then((un) => un())
     }
-  }, [setListings])
+  }, [loadListing])
 
   // Sizes only change the order when sorting by size; otherwise they are left out of the memo.
   const sizesInOrder = tab.sort.col === 'size' ? dirSizes : NO_SIZES

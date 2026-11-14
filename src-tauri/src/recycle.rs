@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// What undo says on macOS, where the `trash` crate cannot put items back.
+#[cfg(target_os = "macos")]
 pub const RESTORE_UNSUPPORTED: &str = "Restore from Trash in Finder";
 
 /// Whether [`delete_items`] trashes or removes for good.

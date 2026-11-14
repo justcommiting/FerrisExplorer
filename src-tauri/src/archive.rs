@@ -778,13 +778,16 @@ fn place_all(
     for sel in selections {
         let src = staging.join(&sel.name);
         // `unique_sibling` names a copy, so it is only used when the name is taken.
+        // Both checks look at the entry itself, so a dangling symlink counts as taken.
         let wanted = dest_dir.join(&sel.name);
-        let dest = if fs::symlink_metadata(&wanted).is_ok() {
+        let dest = if ops::path_occupied(&wanted) {
             ops::unique_sibling(&wanted)
         } else {
             wanted
         };
-        if let Err(e) = fs::rename(&src, &dest) {
+        // `rename_noreplace` refuses an existing `dest`, which also covers an
+        // entry created after the check above.
+        if let Err(e) = crate::desktop::rename_noreplace(&src, &dest) {
             for path in &placed {
                 remove_created(path);
             }
@@ -1649,5 +1652,39 @@ mod tests {
             .is_none());
         // The archive file itself is a normal file to copy.
         assert!(copy_out_request(&[archive]).expect("ok").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_all_does_not_replace_dangling_symlinks() {
+        let tmp = TempDir::new("archive_place_dangling");
+        let staging = tmp.dir("staging");
+        std::fs::write(staging.join("a.txt"), b"new").unwrap();
+        let dest_dir = tmp.dir("out");
+        let outside = tmp.path().join("outside.txt");
+        let outside_copy = tmp.path().join("outside_copy.txt");
+        std::os::unix::fs::symlink(&outside, dest_dir.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_copy, dest_dir.join("a copy.txt")).unwrap();
+        let selections = [Selection {
+            inner: String::new(),
+            name: "a.txt".into(),
+        }];
+        let archive_path = tmp.path().join("archive.zip");
+        let placed = place_all(&archive_path, &selections, &staging, &dest_dir).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].1, dest_dir.join("a copy 2.txt"));
+        assert_eq!(
+            std::fs::read(dest_dir.join("a copy 2.txt")).unwrap(),
+            b"new"
+        );
+        // Both dangling links are still links, and their targets were not created.
+        for link in ["a.txt", "a copy.txt"] {
+            assert!(std::fs::symlink_metadata(dest_dir.join(link))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+        assert!(!outside.exists());
+        assert!(!outside_copy.exists());
     }
 }
