@@ -24,6 +24,18 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyRkY0QTIzNDlDOEQ3OTYKUldTVzE4aEpJMHIvRXIwbTdtK2Q5UFJEZmRVaDdDVHVkOUNGOWU4bjhwTGt2NEc4WGx6WUVtZU0K",
+      "endpoints": [
+        "https://github.com/justcommiting/FerrisExplorer/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

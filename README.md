@@ -66,6 +66,13 @@ Linux; on macOS it cannot put them back, so restore those from the Trash in Find
 deletes cannot be undone. Renames, moves and undo refuse to overwrite an existing file, and the
 app refuses to delete a filesystem root or your home directory, whether to the Trash or for good.
 
+## Updates
+
+On start, FerrisExplorer checks GitHub Releases for a newer version and shows a bar if one exists.
+Nothing installs until you click *Update and restart*, and every update is signature-verified
+against the public key built into the app. The first install of an unsigned build still triggers
+Gatekeeper (macOS) or SmartScreen (Windows).
+
 ## Plugins
 
 A plugin is a TOML manifest in `~/.ferris_explorer/plugins/`, one file per plugin. It adds

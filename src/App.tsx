@@ -12,6 +12,7 @@ import { SpaceUsage } from '@/components/SpaceUsage'
 import { Sidebar, WorkspaceDialogs } from '@/components/Sidebar'
 import { StatusBar } from '@/components/StatusBar'
 import { TabBar } from '@/components/TabBar'
+import { UpdateBanner } from '@/components/UpdateBanner'
 import { Toolbar } from '@/components/Toolbar'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -51,6 +52,7 @@ export default function App() {
   return (
     <TooltipProvider delay={500}>
       <div className="flex h-full flex-col bg-background text-foreground">
+        <UpdateBanner />
         <TabBar />
         <Toolbar />
         <div className="flex min-h-0 flex-1">

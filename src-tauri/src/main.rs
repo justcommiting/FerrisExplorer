@@ -65,6 +65,7 @@ fn main() {
     let (state, channels) = state::AppState::new();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             state::spawn_pump(app.handle().clone(), channels);
@@ -172,6 +173,8 @@ fn main() {
             api::run_plugin_action,
             api::plugin_preview,
             api::cancel_plugin_preview,
+            api::check_for_update,
+            api::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");
