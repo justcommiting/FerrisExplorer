@@ -1032,6 +1032,7 @@ pub fn cancel(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::testutil::TempDir;
 
     /// Names that have broken naive quoting before, plus unicode.

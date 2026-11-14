@@ -768,6 +768,13 @@ mod tests {
     /// A repo with one commit holding `tracked.txt` ("original").
     fn repo_with_commit(tmp: &crate::testutil::TempDir) -> PathBuf {
         git(tmp.path(), &["init", "-q"]);
+        // `commit` runs plain `git commit`, so the repo needs its own identity
+        // where no global one is set (CI).
+        git(tmp.path(), &["config", "user.name", "Test"]);
+        git(
+            tmp.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
         tmp.file("tracked.txt", b"original");
         git(tmp.path(), &["add", "tracked.txt"]);
         git(tmp.path(), &["commit", "-q", "-m", "init"]);
