@@ -11,6 +11,16 @@ with a SQLite-backed search index that stays current while the app runs.
 - Space usage finder for finding what is eating a disk
 - Copy / move / duplicate / compress with progress and cancel; git status marks
 
+## Install
+
+Download from the [Releases](https://github.com/justcommiting/FerrisExplorer/releases) page.
+
+Builds are unsigned:
+- **macOS**: Right-click the app, Open, the first time (or `xattr -dr com.apple.quarantine /Applications/FerrisExplorer.app`).
+- **Windows**: SmartScreen, More info, Run anyway.
+
+Verify downloads against `SHA256SUMS.txt` (`shasum -a 256 -c SHA256SUMS.txt --ignore-missing` on macOS/Linux, `Get-FileHash` on Windows).
+
 ## Build and run
 
 Requires a stable Rust toolchain and Node.js 20+. On Windows, the WebView2 runtime
@@ -140,6 +150,10 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check        # dependency advisories; policy in deny.toml
 ```
+
+## Privacy
+
+FerrisExplorer contains no telemetry or analytics. The only network request the app makes on its own is the update check to GitHub Releases. All data stays in local files, see [Data and files](#data-and-files).
 
 ## License
 

@@ -105,6 +105,8 @@ jobs:
             on first launch. On macOS, right-click the app and choose Open the first time.
 
             Existing installs (v0.3.1 and later) update themselves from inside the app.
+
+            See CHANGELOG.md for what changed: https://github.com/justcommiting/FerrisExplorer/blob/private/CHANGELOG.md
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
