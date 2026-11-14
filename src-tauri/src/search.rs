@@ -594,30 +594,21 @@ pub fn fuzzy_match(name: &str, query: &str) -> bool {
     name_lower.contains(&query_lower)
 }
 
-const MAX_CONTENT_BYTES: u64 = 1_048_576;
-
-/// Case-insensitive substring search inside a text file. Skips missing,
-/// oversized, and binary files rather than failing the whole query.
+/// Case-insensitive substring search inside a file's text. Documents (PDF,
+/// Office, OpenDocument) are searched through their extracted text. Missing,
+/// oversized, and binary files are skipped rather than failing the whole query.
 pub fn file_contains_text(path: &Path, needle: &str) -> bool {
+    file_contains_text_until(path, needle, &|| false)
+}
+
+fn file_contains_text_until(path: &Path, needle: &str, cancelled: &dyn Fn() -> bool) -> bool {
     if needle.is_empty() {
         return true;
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() > MAX_CONTENT_BYTES {
-        return false;
+    match crate::extract::text_for_search(path, cancelled) {
+        Ok(text) => crate::extract::find_ci(&text, needle).is_some(),
+        Err(_) => false,
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    if bytes.contains(&0) {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    text.to_lowercase().contains(&needle.to_lowercase())
 }
 
 /// Keep files whose contents (cheap fingerprint) appear more than once.
@@ -753,7 +744,12 @@ pub fn walk_dir_search(
 
             if query.matches(&node, now_secs) {
                 let content_ok = match query.content.as_deref() {
-                    Some(needle) => !is_dir && file_contains_text(&path, needle),
+                    Some(needle) => {
+                        !is_dir
+                            && file_contains_text_until(&path, needle, &|| {
+                                cancel.load(std::sync::atomic::Ordering::Relaxed)
+                            })
+                    }
                     None => true,
                 };
                 if content_ok {
@@ -1171,6 +1167,20 @@ mod tests {
         assert!(file_contains_text(&text, "todo"));
         assert!(!file_contains_text(&text, "missing"));
         assert!(!file_contains_text(&bin, "hello"));
+    }
+
+    #[test]
+    fn content_search_reads_inside_docx() {
+        let tmp = crate::testutil::TempDir::new("content_docx");
+        let doc = crate::extract::fixtures::docx(
+            &tmp,
+            "memo.docx",
+            "<w:p><w:r><w:t>The Quarterly Budget is due</w:t></w:r></w:p>",
+        );
+        assert!(file_contains_text(&doc, "quarterly budget"));
+        assert!(!file_contains_text(&doc, "missing"));
+        let q = ParsedQuery::parse(r#"content:"budget""#);
+        assert_eq!(q.content.as_deref(), Some("budget"));
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub trait FileProvider: Send + Sync {
 }
 
 /// Best-effort MIME type from the file extension.
-fn mime_for(path: &Path, is_dir: bool) -> &'static str {
+pub(crate) fn mime_for(path: &Path, is_dir: bool) -> &'static str {
     if is_dir {
         return "inode/directory";
     }
@@ -148,6 +148,112 @@ pub fn list_dir(path: &Path) -> Result<Vec<VNode>, VfsError> {
     Ok(results)
 }
 
+/// Entries in the first batch of a streamed listing. Small enough to read and
+/// encode in a few milliseconds, so the first paint never waits for the whole
+/// folder.
+pub const FIRST_CHUNK: usize = 2_000;
+/// Entries in each later batch of a streamed listing.
+pub const CHUNK: usize = 5_000;
+
+/// How a streamed listing ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListEnd {
+    /// Every entry was read and handed to the callback.
+    Complete,
+    /// The cancel flag was set; the rest of the folder was not read.
+    Cancelled,
+}
+
+/// Collects entries and releases them in batches: `first` entries in the first
+/// batch, then `rest` at a time, then whatever is left over.
+struct Batcher {
+    first: usize,
+    rest: usize,
+    sent_any: bool,
+    pending: Vec<VNode>,
+}
+
+impl Batcher {
+    fn new(first: usize, rest: usize) -> Self {
+        Self {
+            first: first.max(1),
+            rest: rest.max(1),
+            sent_any: false,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Adds an entry. Returns a full batch when one is ready.
+    fn push(&mut self, node: VNode) -> Option<Vec<VNode>> {
+        self.pending.push(node);
+        let target = if self.sent_any { self.rest } else { self.first };
+        if self.pending.len() >= target {
+            self.sent_any = true;
+            return Some(std::mem::take(&mut self.pending));
+        }
+        None
+    }
+
+    /// The entries not yet released (possibly none).
+    fn finish(self) -> Vec<VNode> {
+        self.pending
+    }
+}
+
+/// Lists a directory in batches, handing each to `on_chunk` as soon as it is
+/// ready. Entries whose metadata cannot be read are skipped, as in
+/// [`list_dir`]. A directory that cannot be opened is an error before any
+/// batch is sent. The cancel flag is checked between entries, so a stale
+/// request stops within a few entries of being cancelled.
+pub fn list_dir_chunked(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_chunk: impl FnMut(Vec<VNode>),
+) -> Result<ListEnd, VfsError> {
+    list_dir_batched(path, cancel, FIRST_CHUNK, CHUNK, on_chunk)
+}
+
+/// [`list_dir_chunked`] with the batch sizes given explicitly, so tests can
+/// use small folders.
+pub fn list_dir_batched(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    first: usize,
+    rest: usize,
+    mut on_chunk: impl FnMut(Vec<VNode>),
+) -> Result<ListEnd, VfsError> {
+    use std::sync::atomic::Ordering;
+    let entries = std::fs::read_dir(path)?;
+    let mut batcher = Batcher::new(first, rest);
+    for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(ListEnd::Cancelled);
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Some(batch) = batcher.push(node_from_metadata(entry.path(), &meta)) {
+                on_chunk(batch);
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ListEnd::Cancelled);
+    }
+    on_chunk(batcher.finish());
+    Ok(ListEnd::Complete)
+}
+
+/// Why a folder could not be listed, in words the UI shows under
+/// "Can't read this folder".
+pub fn describe_list_error(err: &VfsError) -> String {
+    match err {
+        VfsError::Io(e) => match e.kind() {
+            std::io::ErrorKind::NotFound => "the folder no longer exists".into(),
+            std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+            _ => e.to_string(),
+        },
+    }
+}
+
 pub struct LocalFileProvider;
 
 #[async_trait]
@@ -231,6 +337,24 @@ mod tests {
     }
 
     #[test]
+    fn describe_list_error_says_why_a_folder_cannot_be_read() {
+        let tmp = TempDir::new("list_describe");
+        let missing = list_dir(&tmp.path().join("nope")).unwrap_err();
+        assert_eq!(describe_list_error(&missing), "the folder no longer exists");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describe_list_error_reports_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("list_denied");
+        let locked = tmp.dir("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = list_dir(&locked).unwrap_err();
+        assert_eq!(describe_list_error(&err), "permission denied");
+    }
+
+    #[test]
     fn list_dir_errors_on_a_missing_directory() {
         let tmp = TempDir::new("missing");
         assert!(list_dir(&tmp.path().join("nope")).is_err());
@@ -254,6 +378,186 @@ mod tests {
             is_navigable_directory(link),
             "activating a folder symlink must still enter it"
         );
+    }
+
+    /// Creates `n` empty files and returns the directory holding them.
+    fn populated(tag: &str, n: usize) -> TempDir {
+        let tmp = TempDir::new(tag);
+        for i in 0..n {
+            std::fs::File::create(tmp.path().join(format!("file_{i:06}.txt"))).expect("create");
+        }
+        tmp
+    }
+
+    /// Benchmark: what a folder open costs before any chunk can paint.
+    /// Run with `cargo test --release -- --ignored perf_ --nocapture`.
+    /// Times the full blocking listing plus the JSON encoding that Tauri
+    /// sends over IPC, for 10k and 100k entries.
+    #[test]
+    #[ignore = "benchmark: run with --release -- --ignored perf_ --nocapture"]
+    fn perf_list_dir_and_serialize() {
+        use std::time::Instant;
+        for n in [10_000usize, 100_000] {
+            let tmp = populated(&format!("perf_list_{n}"), n);
+            let _warm = list_dir(tmp.path()).expect("warm");
+
+            let t = Instant::now();
+            let nodes = list_dir(tmp.path()).expect("list");
+            let list_ms = t.elapsed().as_secs_f64() * 1e3;
+
+            let t = Instant::now();
+            let json = serde_json::to_vec(&nodes).expect("serialize");
+            let ser_ms = t.elapsed().as_secs_f64() * 1e3;
+
+            eprintln!(
+                "PERF full_listing n={n} list_dir={list_ms:.1}ms serialize={ser_ms:.1}ms total={:.1}ms ipc_bytes={}",
+                list_ms + ser_ms,
+                json.len()
+            );
+            assert_eq!(nodes.len(), n);
+        }
+    }
+
+    #[test]
+    fn chunked_listing_sends_a_small_first_batch_then_larger_ones() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks");
+        for i in 0..25 {
+            tmp.file(&format!("f{i:02}.txt"), b"");
+        }
+        let cancel = AtomicBool::new(false);
+        let mut sizes = Vec::new();
+        let mut seen = Vec::new();
+        let end = list_dir_batched(tmp.path(), &cancel, 4, 10, |batch| {
+            sizes.push(batch.len());
+            seen.extend(batch.into_iter().map(|n| n.name));
+        })
+        .expect("list");
+
+        assert_eq!(end, ListEnd::Complete);
+        assert_eq!(sizes, vec![4, 10, 10, 1]);
+        seen.sort();
+        assert_eq!(seen, names(&list_dir(tmp.path()).expect("list")));
+    }
+
+    #[test]
+    fn chunked_listing_of_a_small_folder_is_one_batch() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks_small");
+        tmp.file("a.txt", b"");
+        tmp.file("b.txt", b"");
+        let cancel = AtomicBool::new(false);
+        let mut batches = 0;
+        list_dir_chunked(tmp.path(), &cancel, |batch| {
+            batches += 1;
+            assert_eq!(batch.len(), 2);
+        })
+        .expect("list");
+        assert_eq!(batches, 1);
+    }
+
+    #[test]
+    fn chunked_listing_of_an_empty_folder_still_reports_completion() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks_empty");
+        let cancel = AtomicBool::new(false);
+        let mut batches = Vec::new();
+        let end = list_dir_chunked(tmp.path(), &cancel, |b| batches.push(b.len())).expect("list");
+        assert_eq!(end, ListEnd::Complete);
+        assert_eq!(batches, vec![0]);
+    }
+
+    #[test]
+    fn chunked_listing_of_a_large_folder_keeps_every_entry() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks_big");
+        for i in 0..5_500 {
+            tmp.file(&format!("f{i}.txt"), b"");
+        }
+        let cancel = AtomicBool::new(false);
+        let mut batches = Vec::new();
+        list_dir_chunked(tmp.path(), &cancel, |b| batches.push(b.len())).expect("list");
+        assert_eq!(batches.first(), Some(&FIRST_CHUNK));
+        assert_eq!(batches.iter().sum::<usize>(), 5_500);
+        assert!(batches.len() >= 2);
+    }
+
+    #[test]
+    fn cancelling_a_listing_stops_it_and_sends_nothing_more() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = TempDir::new("chunks_cancel");
+        for i in 0..40 {
+            tmp.file(&format!("f{i:02}.txt"), b"");
+        }
+        // Stale request: the user navigated away after the first batch.
+        let cancel = AtomicBool::new(false);
+        let mut batches = 0;
+        let end = list_dir_batched(tmp.path(), &cancel, 5, 5, |_| {
+            batches += 1;
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .expect("list");
+        assert_eq!(end, ListEnd::Cancelled);
+        assert_eq!(batches, 1, "no batch is sent after cancellation");
+    }
+
+    #[test]
+    fn a_listing_cancelled_before_it_starts_reads_nothing() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks_precancel");
+        tmp.file("a.txt", b"");
+        let cancel = AtomicBool::new(true);
+        let mut batches = 0;
+        let end = list_dir_chunked(tmp.path(), &cancel, |_| batches += 1).expect("list");
+        assert_eq!(end, ListEnd::Cancelled);
+        assert_eq!(batches, 0);
+    }
+
+    #[test]
+    fn chunked_listing_reports_a_missing_folder_as_an_error() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = TempDir::new("chunks_missing");
+        let cancel = AtomicBool::new(false);
+        let mut called = false;
+        let err = list_dir_chunked(&tmp.path().join("nope"), &cancel, |_| called = true);
+        assert!(err.is_err());
+        assert!(
+            !called,
+            "no batch is sent for a folder that cannot be opened"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release -- --ignored perf_ --nocapture"]
+    fn perf_first_chunk_latency() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+        for n in [10_000usize, 100_000] {
+            let tmp = populated(&format!("perf_chunk_{n}"), n);
+            let _warm = list_dir(tmp.path()).expect("warm");
+            let cancel = AtomicBool::new(false);
+
+            let t = Instant::now();
+            let mut first_ms = None;
+            let mut first_bytes = 0;
+            let mut total_ms = 0.0;
+            let mut chunks = 0;
+            list_dir_chunked(tmp.path(), &cancel, |batch| {
+                // Encoding is part of what the IPC sends, so time it too.
+                let json = serde_json::to_vec(&batch).expect("serialize");
+                chunks += 1;
+                if first_ms.is_none() {
+                    first_ms = Some(t.elapsed().as_secs_f64() * 1e3);
+                    first_bytes = json.len();
+                }
+            })
+            .expect("list");
+            total_ms += t.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "PERF first_chunk n={n} first_paint={:.1}ms first_chunk_bytes={first_bytes} chunks={chunks} stream_total={total_ms:.1}ms",
+                first_ms.unwrap_or(0.0)
+            );
+        }
     }
 
     #[test]

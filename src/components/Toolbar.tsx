@@ -3,9 +3,11 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Columns3,
   Command as CommandIcon,
   GitBranch,
   History,
+  List,
   Loader2,
   RotateCw,
   Search,
@@ -18,7 +20,7 @@ import { isMac } from '@/commands'
 import { api, errorText } from '@/lib/api'
 import { crumbs, parentOf, sepOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useExplorer } from '@/store/explorer'
+import { effectiveView, useExplorer, type ViewMode } from '@/store/explorer'
 
 const mod = isMac ? '⌘' : 'Ctrl '
 
@@ -130,7 +132,21 @@ function LocationBar() {
       title="Click empty space to type a path"
       className="flex h-8 min-w-0 flex-1 cursor-text items-center overflow-hidden rounded-md border bg-field px-1.5 font-mono text-[12.5px] hover:border-input"
     >
-      {parts.map(([label, path], i) => (
+      {tab.archive && (
+        <span
+          className="mr-1 shrink-0 rounded border border-input px-1.5 font-sans text-[10.5px] tracking-wide text-muted-foreground uppercase"
+          title="Read-only archive"
+        >
+          archive
+        </span>
+      )}
+      {tab.smart ? (
+        <span className="flex min-w-0 items-center gap-2 px-1.5 font-sans text-[12.5px]" title={tab.smart.query}>
+          <Search className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.6} />
+          <span className="truncate font-medium">{tab.smart.name}</span>
+          <span className="truncate font-mono text-[11.5px] text-muted-foreground">{tab.smart.query}</span>
+        </span>
+      ) : parts.map(([label, path], i) => (
         <div key={path} className="flex min-w-0 shrink items-center">
           {i > 1 && <span aria-hidden className="px-0.5 text-dim">{sep}</span>}
           <button
@@ -271,6 +287,46 @@ function SearchBox() {
   )
 }
 
+/** List or columns layout for the focused tab. Columns are off while the tab shows a smart folder or a search. */
+function ViewToggle() {
+  const tab = useExplorer((s) => s.activeTab())
+  const setView = useExplorer((s) => s.setView)
+  const shown = effectiveView(tab)
+  const views: { view: ViewMode; label: string; icon: React.ReactNode }[] = [
+    { view: 'list', label: 'List view', icon: <List className="size-4" strokeWidth={1.6} /> },
+    { view: 'columns', label: 'Columns view', icon: <Columns3 className="size-4" strokeWidth={1.6} /> },
+  ]
+  const noColumns = tab.smart !== null || tab.activeQuery !== null
+  return (
+    <div role="group" aria-label="View" className="flex gap-0.5">
+      {views.map(({ view, label, icon }) => (
+        <Tooltip key={view}>
+          <TooltipTrigger
+            render={
+              <button
+                aria-label={label}
+                aria-pressed={shown === view}
+                disabled={view === 'columns' && noColumns}
+                onClick={() => setView(view, tab.id)}
+                className={cn(
+                  'grid size-8 place-items-center rounded-md text-foreground/90 transition-colors hover:bg-accent disabled:pointer-events-none disabled:text-dim/60',
+                  shown === view && 'bg-accent text-foreground',
+                )}
+              />
+            }
+          >
+            {icon}
+          </TooltipTrigger>
+          <TooltipContent>
+            {label}
+            {view === 'columns' && noColumns && <span className="ml-2 opacity-60">folders only</span>}
+          </TooltipContent>
+        </Tooltip>
+      ))}
+    </div>
+  )
+}
+
 export function Toolbar() {
   const tab = useExplorer((s) => s.activeTab())
   const goBack = useExplorer((s) => s.goBack)
@@ -293,7 +349,7 @@ export function Toolbar() {
         >
           <ArrowRight className="size-4" strokeWidth={1.6} />
         </NavButton>
-        <NavButton label="Up one folder" shortcut="Alt+↑" disabled={!parentOf(tab.dir)} onClick={goUp}>
+        <NavButton label="Up one folder" shortcut="Alt+↑" disabled={!tab.smart && !parentOf(tab.dir)} onClick={goUp}>
           <ArrowUp className="size-4" strokeWidth={1.6} />
         </NavButton>
         <NavButton label="Refresh" shortcut={`${mod}R`} onClick={() => void refresh()}>
@@ -304,6 +360,7 @@ export function Toolbar() {
         <LocationBar />
       </div>
       <SearchBox />
+      <ViewToggle />
       <button
         onClick={() => set({ paletteOpen: true })}
         className="flex h-8 shrink-0 items-center gap-2 rounded-md border bg-muted px-2.5 hover:bg-accent"

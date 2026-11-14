@@ -7,10 +7,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -65,7 +65,54 @@ impl IndexWorkers {
         self.status.indexing = true;
         self.status.syncing = false;
         self.status.message = "Starting indexer…".into();
-        self.worker = Some(IndexWorker::start(&IndexStatus::db_path()));
+        let db = IndexStatus::db_path();
+        // The rebuild deletes the index file; keep its size history.
+        let _ = crate::space::stash_history(&db);
+        self.worker = Some(IndexWorker::start(&db));
+    }
+}
+
+/// The folder listing each tab is waiting on, as a request id and its cancel
+/// flag. Starting a listing cancels the tab's previous one, so a folder the
+/// user has navigated away from stops being read.
+#[derive(Default)]
+pub struct ListingRegistry {
+    current: HashMap<TabId, (u64, Arc<AtomicBool>)>,
+}
+
+impl ListingRegistry {
+    /// Registers `request` as the tab's listing and returns its cancel flag.
+    /// Any earlier listing for the tab is cancelled.
+    pub fn begin(&mut self, tab: TabId, request: u64) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Some((_, previous)) = self.current.insert(tab, (request, flag.clone())) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        flag
+    }
+
+    /// Cancels `request` if it is still the tab's current listing. A request
+    /// that has already been superseded or finished is left alone.
+    pub fn cancel(&mut self, tab: TabId, request: u64) -> bool {
+        match self.current.get(&tab) {
+            Some((current, flag)) if *current == request => {
+                flag.store(true, Ordering::Relaxed);
+                self.current.remove(&tab);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forgets `request` once it has completed, if it is still the tab's current listing.
+    pub fn finish(&mut self, tab: TabId, request: u64) {
+        if self
+            .current
+            .get(&tab)
+            .is_some_and(|(current, _)| *current == request)
+        {
+            self.current.remove(&tab);
+        }
     }
 }
 
@@ -73,6 +120,8 @@ pub struct AppState {
     pub search_tx: Sender<SearchUpdate>,
     pub search_cancels: Mutex<HashMap<TabId, Arc<AtomicBool>>>,
     pub dir_sizes: Mutex<DirSizeWorker>,
+    /// Streamed folder listings in progress, keyed by tab.
+    pub listings: Mutex<ListingRegistry>,
     pub watcher: Mutex<DirWatcher>,
     pub op_tx: Sender<OpProgress>,
     pub op_cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -81,8 +130,22 @@ pub struct AppState {
     pub index: Mutex<IndexWorkers>,
     pub space_cache: Arc<crate::space::SpaceCache>,
     pub space_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The running duplicate scan, if any.
+    pub dup_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The latest finished duplicate scan. Trashing checks its requests against this.
+    pub dup_scan: Mutex<Option<crate::duplicates::Scan>>,
+    /// The running folder comparison, if any.
+    pub compare_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The latest finished folder comparison. Sync plans are built from it.
+    pub comparison: Mutex<Option<crate::compare::Comparison>>,
+    /// The running sync, if any.
+    pub sync_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The planned sync waiting to run. Running it takes it.
+    pub sync_plan: Mutex<Option<crate::compare::Plan>>,
     /// Folders each window wants watched, keyed by window label.
     pub watch_sets: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// The latest command run on the selection, running or finished. One at a time.
+    pub shell_run: Mutex<Option<Arc<crate::shell::ShellRun>>>,
 }
 
 impl AppState {
@@ -130,6 +193,7 @@ impl AppState {
                 search_tx,
                 search_cancels: Mutex::new(HashMap::new()),
                 dir_sizes: Mutex::new(DirSizeWorker::new()),
+                listings: Mutex::new(ListingRegistry::default()),
                 watcher: Mutex::new(DirWatcher::new()),
                 op_tx,
                 op_cancels: Mutex::new(HashMap::new()),
@@ -137,7 +201,14 @@ impl AppState {
                 index: Mutex::new(index),
                 space_cache: Arc::new(Mutex::new(None)),
                 space_scan_cancel: Mutex::new(None),
+                dup_cancel: Mutex::new(None),
+                dup_scan: Mutex::new(None),
+                compare_cancel: Mutex::new(None),
+                comparison: Mutex::new(None),
+                sync_cancel: Mutex::new(None),
+                sync_plan: Mutex::new(None),
                 watch_sets: Mutex::new(HashMap::new()),
+                shell_run: Mutex::new(None),
             },
             PumpChannels { search_rx, op_rx },
         )
@@ -163,11 +234,93 @@ struct DirSizeEvent {
 pub fn spawn_pump(app: AppHandle, channels: PumpChannels) {
     std::thread::Builder::new()
         .name("event-pump".into())
-        .spawn(move || loop {
-            pump_once(&app, &channels);
-            std::thread::sleep(PUMP_INTERVAL);
+        .spawn(move || {
+            let mut index_notice = IndexChangeNotifier::default();
+            let mut snapshot_check = None;
+            loop {
+                pump_once(&app, &channels);
+                if index_notice.due(crate::db::index_generation(), Instant::now()) {
+                    let _ = app.emit("index-changed", ());
+                }
+                snapshot_tick(&app, &mut snapshot_check, Instant::now());
+                std::thread::sleep(PUMP_INTERVAL);
+            }
         })
         .expect("spawn event pump");
+}
+
+/// Set when a full index build finishes. The next tick takes a snapshot.
+static SNAPSHOT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Held while a timer-driven snapshot is being written.
+static SNAPSHOT_RUNNING: AtomicBool = AtomicBool::new(false);
+/// How often the timer checks whether a daily snapshot is due.
+const SNAPSHOT_CHECK_GAP: Duration = Duration::from_secs(600);
+
+/// Take size snapshots for the "what grew" view: one after each full build,
+/// and otherwise at most one a day while the app runs. Writes happen on a
+/// thread so the pump never waits on them.
+fn snapshot_tick(app: &AppHandle, next_check: &mut Option<Instant>, now: Instant) {
+    let requested = SNAPSHOT_REQUESTED.swap(false, Ordering::AcqRel);
+    let timer_due = next_check.is_none_or(|t| now >= t);
+    if !requested && !timer_due {
+        return;
+    }
+    if timer_due {
+        *next_check = Some(now + SNAPSHOT_CHECK_GAP);
+    }
+    let db = IndexStatus::db_path();
+    let idle = app
+        .state::<AppState>()
+        .index
+        .lock()
+        .map(|i| !i.status.indexing)
+        .unwrap_or(false);
+    if !idle || !db.exists() {
+        return;
+    }
+    let unix_now = crate::space::now_unix();
+    if requested {
+        std::thread::spawn(move || {
+            let _ = crate::space::take_snapshot(&db, unix_now);
+        });
+    } else if !SNAPSHOT_RUNNING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            if crate::space::snapshot_due(&db, unix_now) {
+                let _ = crate::space::take_snapshot(&db, unix_now);
+            }
+            SNAPSHOT_RUNNING.store(false, Ordering::Release);
+        });
+    }
+}
+
+/// Emit `index-changed` at most once per `INDEX_CHANGED_GAP`. A change that
+/// lands inside the gap is announced by a later poll, so the last one is
+/// never dropped.
+const INDEX_CHANGED_GAP: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub struct IndexChangeNotifier {
+    seen: u64,
+    last_emit: Option<Instant>,
+}
+
+impl IndexChangeNotifier {
+    /// True when the index generation has moved since the last announcement
+    /// and the gap since that announcement has passed.
+    pub fn due(&mut self, generation: u64, now: Instant) -> bool {
+        if generation == self.seen {
+            return false;
+        }
+        if self
+            .last_emit
+            .is_some_and(|t| now.duration_since(t) < INDEX_CHANGED_GAP)
+        {
+            return false;
+        }
+        self.seen = generation;
+        self.last_emit = Some(now);
+        true
+    }
 }
 
 fn pump_once(app: &AppHandle, ch: &PumpChannels) {
@@ -265,6 +418,7 @@ fn pump_index(app: &AppHandle, state: &AppState) {
                         .unwrap_or(0);
                     idx.status.message = format!("Index ✓ ({count} files, {kb} KB)");
                     idx.start_live();
+                    SNAPSHOT_REQUESTED.store(true, Ordering::Release);
                     // Sizes read mid-build are wrong; the next request reloads.
                     if let Ok(mut cache) = state.space_cache.lock() {
                         *cache = None;
@@ -289,5 +443,78 @@ fn pump_index(app: &AppHandle, state: &AppState) {
     idx.status.exists = IndexStatus::db_path().exists();
     if idx.status != before {
         let _ = app.emit("index-status", idx.status.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_a_listing_cancels_the_tabs_previous_one() {
+        let mut reg = ListingRegistry::default();
+        let first = reg.begin(7, 1);
+        let second = reg.begin(7, 2);
+        assert!(
+            first.load(Ordering::Relaxed),
+            "the superseded listing is cancelled"
+        );
+        assert!(!second.load(Ordering::Relaxed));
+        assert!(
+            reg.cancel(7, 2),
+            "the second request is the one still registered"
+        );
+        assert!(!reg.cancel(7, 1), "the first was superseded");
+    }
+
+    #[test]
+    fn a_stale_cancel_does_not_touch_the_current_listing() {
+        let mut reg = ListingRegistry::default();
+        let _old = reg.begin(7, 1);
+        let current = reg.begin(7, 2);
+        assert!(!reg.cancel(7, 1), "request 1 was already replaced");
+        assert!(!current.load(Ordering::Relaxed));
+        assert!(reg.cancel(7, 2));
+        assert!(current.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn listings_in_other_tabs_are_independent() {
+        let mut reg = ListingRegistry::default();
+        let a = reg.begin(1, 10);
+        let _b = reg.begin(2, 20);
+        assert!(!a.load(Ordering::Relaxed));
+        assert!(reg.cancel(2, 20));
+        assert!(!a.load(Ordering::Relaxed), "tab 1 is unaffected");
+    }
+
+    #[test]
+    fn a_finished_listing_cannot_be_cancelled_later() {
+        let mut reg = ListingRegistry::default();
+        let flag = reg.begin(3, 5);
+        reg.finish(3, 5);
+        assert!(!reg.cancel(3, 5));
+        assert!(!flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn index_changes_are_throttled_and_the_last_one_is_announced() {
+        let t0 = Instant::now();
+        let mut n = IndexChangeNotifier::default();
+        assert!(!n.due(0, t0), "no write yet, nothing to announce");
+        assert!(n.due(1, t0), "the first change is announced at once");
+        assert!(!n.due(2, t0 + Duration::from_millis(300)), "inside the gap");
+        assert!(
+            !n.due(3, t0 + Duration::from_millis(600)),
+            "still inside the gap"
+        );
+        assert!(
+            n.due(3, t0 + INDEX_CHANGED_GAP),
+            "trailing change announced after the gap"
+        );
+        assert!(
+            !n.due(3, t0 + INDEX_CHANGED_GAP * 3),
+            "no new write, no new event"
+        );
     }
 }

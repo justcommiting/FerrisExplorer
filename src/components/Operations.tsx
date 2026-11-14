@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertTriangle, Archive, Check, Copy, CopyPlus, MoveRight, Trash2, X } from 'lucide-react'
+import { AlertTriangle, Archive, Check, Copy, CopyPlus, MoveRight, PackageOpen, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -8,7 +8,7 @@ import { basename, formatFullDate, formatSize, parentOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useExplorer } from '@/store/explorer'
 
-const GLYPH = { copy: Copy, move: MoveRight, delete: Trash2, duplicate: CopyPlus, compress: Archive }
+const GLYPH = { copy: Copy, move: MoveRight, delete: Trash2, duplicate: CopyPlus, compress: Archive, extract: PackageOpen }
 
 export function opPercent(op: OpProgress): number {
   if (op.done && !op.error) return 100

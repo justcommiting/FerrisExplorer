@@ -2,17 +2,21 @@ import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 
 import { DetailsPanel } from '@/components/DetailsPanel'
+import { CompareFolders } from '@/components/CompareFolders'
+import { DuplicateFinder } from '@/components/DuplicateFinder'
 import { FileList } from '@/components/FileList'
-import { CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
+import { BulkRenameDialog, CommandPalette, DeleteDialog, PromptDialog, QuickOpen } from '@/components/Overlays'
 import { ConflictDialog, OperationsPanel } from '@/components/Operations'
+import { ShellPanel, ShellRunDialog } from '@/components/ShellPanel'
 import { SpaceUsage } from '@/components/SpaceUsage'
-import { Sidebar } from '@/components/Sidebar'
+import { Sidebar, WorkspaceDialogs } from '@/components/Sidebar'
 import { StatusBar } from '@/components/StatusBar'
 import { TabBar } from '@/components/TabBar'
 import { Toolbar } from '@/components/Toolbar'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useBackendEvents } from '@/hooks/useBackendEvents'
+import { useFileDrop } from '@/hooks/useFileDrop'
 import { useShortcuts } from '@/hooks/useShortcuts'
 import { errorText } from '@/lib/api'
 import { useExplorer } from '@/store/explorer'
@@ -26,6 +30,7 @@ export default function App() {
 
   useBackendEvents()
   useShortcuts()
+  useFileDrop()
 
   useEffect(() => {
     useExplorer
@@ -55,13 +60,19 @@ export default function App() {
           </div>
           {showDetails && <DetailsPanel />}
         </div>
+        <ShellPanel />
         <StatusBar />
       </div>
       <CommandPalette />
       <QuickOpen />
       <PromptDialog />
+      <BulkRenameDialog />
       <DeleteDialog />
       <SpaceUsage />
+      <DuplicateFinder />
+      <CompareFolders />
+      <ShellRunDialog />
+      <WorkspaceDialogs />
       <OperationsPanel />
       <ConflictDialog />
       <Toaster position="bottom-right" />

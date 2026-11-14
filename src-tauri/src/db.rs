@@ -1,5 +1,24 @@
 use rusqlite::{Connection, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Bumped after every index write, so the UI can tell the index changed.
+static INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How many index writes have finished in this process.
+pub fn index_generation() -> u64 {
+    INDEX_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Marks one index write. Declared first in a write function so it drops
+/// last, after the transaction or statements inside it have committed.
+struct IndexWriteMark;
+
+impl Drop for IndexWriteMark {
+    fn drop(&mut self) {
+        INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Open a connection with foreign keys enabled. SQLite keeps them off unless
 /// each connection sets the pragma, so `ON DELETE CASCADE` is otherwise a no-op.
@@ -130,6 +149,18 @@ CREATE INDEX IF NOT EXISTS idx_files_directory ON files(directory_id);
 CREATE INDEX IF NOT EXISTS idx_files_dir_size ON files(directory_id, size);
 CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
 CREATE INDEX IF NOT EXISTS idx_files_metadata ON files(extension, size, modified_at);
+
+CREATE TABLE IF NOT EXISTS size_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    taken_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_size_snapshots_taken ON size_snapshots(taken_at);
+CREATE TABLE IF NOT EXISTS size_snapshot_dirs (
+    snapshot_id INTEGER NOT NULL REFERENCES size_snapshots(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, path)
+) WITHOUT ROWID;
 "#;
 
 // ── Walk helpers ──────────────────────────────────────────────────────────────
@@ -371,7 +402,22 @@ impl DbManager {
 
     /// Candidate rows pulled from the index before in-process ranking.
     /// Larger than `MAX_VISIBLE_RESULTS` so `filter_and_rank` can pick the best.
-    const INDEX_CANDIDATE_LIMIT: i64 = 2000;
+    pub const INDEX_CANDIDATE_LIMIT: i64 = 2000;
+
+    /// Path of every indexed file. Unlike `query_disk_index` this is not capped,
+    /// so the duplicate finder sees the whole index.
+    pub fn indexed_file_paths(
+        db_path: &Path,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = open_db(db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT d.path, f.name FROM files f JOIN directories d ON f.directory_id = d.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PathBuf::from(row.get::<_, String>(0)?).join(row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 
     pub fn query_disk_index(
         db_path: &Path,
@@ -573,6 +619,7 @@ impl DbManager {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_tx: std::sync::mpsc::Sender<usize>,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -719,12 +766,134 @@ impl DbManager {
         Ok(results)
     }
 
+    /// Open the index for size-history work, creating the snapshot tables if
+    /// an older database lacks them.
+    pub fn open_history(
+        db_path: &Path,
+    ) -> Result<Connection, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = open_db(db_path)?;
+        DbManager::init_db(&conn)?;
+        Ok(conn)
+    }
+
+    /// Store one snapshot: its time and the (path, bytes) rows, in one transaction.
+    pub fn insert_size_snapshot(
+        conn: &mut Connection,
+        taken_at: i64,
+        rows: &[(String, u64)],
+    ) -> Result<i64> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO size_snapshots (taken_at) VALUES (?1)",
+            [taken_at],
+        )?;
+        let id = tx.last_insert_rowid();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO size_snapshot_dirs (snapshot_id, path, size) VALUES (?1, ?2, ?3)",
+            )?;
+            for (path, size) in rows {
+                stmt.execute(rusqlite::params![id, path, *size as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Every snapshot as (id, taken_at), oldest first.
+    pub fn size_snapshot_ids(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = conn.prepare("SELECT id, taken_at FROM size_snapshots ORDER BY taken_at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// The (path, bytes) rows of one snapshot.
+    pub fn size_snapshot_rows(conn: &Connection, id: i64) -> Result<Vec<(String, u64)>> {
+        let mut stmt =
+            conn.prepare("SELECT path, size FROM size_snapshot_dirs WHERE snapshot_id = ?1")?;
+        let rows = stmt.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        rows.collect()
+    }
+
+    /// Time of the oldest and newest snapshot, if there are any.
+    pub fn size_snapshot_bounds(conn: &Connection) -> Result<Option<(i64, i64)>> {
+        conn.query_row(
+            "SELECT MIN(taken_at), MAX(taken_at) FROM size_snapshots",
+            [],
+            |r| {
+                Ok(
+                    match (r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?) {
+                        (Some(oldest), Some(newest)) => Some((oldest, newest)),
+                        _ => None,
+                    },
+                )
+            },
+        )
+    }
+
+    /// The snapshot taken closest to `target`, as (id, taken_at).
+    pub fn nearest_size_snapshot(conn: &Connection, target: i64) -> Result<Option<(i64, i64)>> {
+        match conn.query_row(
+            "SELECT id, taken_at FROM size_snapshots ORDER BY ABS(taken_at - ?1) LIMIT 1",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(found) => Ok(Some(found)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Drop snapshots older than `max_age`. Those older than `keep_all` are
+    /// thinned to the newest one per `bucket` seconds. Returns how many went.
+    pub fn prune_size_snapshots(
+        conn: &mut Connection,
+        now: i64,
+        keep_all: i64,
+        max_age: i64,
+        bucket: i64,
+    ) -> Result<usize> {
+        let tx = conn.transaction()?;
+        let cutoff = now - max_age;
+        tx.execute(
+            "DELETE FROM size_snapshot_dirs WHERE snapshot_id IN
+                (SELECT id FROM size_snapshots WHERE taken_at < ?1)",
+            [cutoff],
+        )?;
+        let mut removed = tx.execute("DELETE FROM size_snapshots WHERE taken_at < ?1", [cutoff])?;
+
+        let older: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, taken_at FROM size_snapshots WHERE taken_at < ?1 ORDER BY taken_at DESC",
+            )?;
+            let rows = stmt.query_map([now - keep_all], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_>>()?
+        };
+        // Newest first, so the first snapshot seen in a bucket is the one kept.
+        let mut kept_buckets = std::collections::HashSet::new();
+        for (id, taken_at) in older {
+            if kept_buckets.insert(taken_at.div_euclid(bucket)) {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM size_snapshot_dirs WHERE snapshot_id = ?1",
+                [id],
+            )?;
+            removed += tx.execute("DELETE FROM size_snapshots WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Re-read one directory's immediate files into the index. Used by the
     /// filesystem watcher so a single create/delete does not rebuild the world.
     pub fn refresh_directory(
         db_path: &Path,
         dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if !db_path.exists() {
             return Ok(());
         }
@@ -821,6 +990,7 @@ impl DbManager {
         cancel: &std::sync::atomic::AtomicBool,
         progress_tx: &std::sync::mpsc::Sender<usize>,
     ) -> Result<SyncStats, Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -913,6 +1083,7 @@ impl DbManager {
         db_path: &Path,
         path: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         if !db_path.exists() || ignored_index_path(path) {
             return Ok(());
         }
@@ -1171,6 +1342,7 @@ impl DbManager {
         db_path: &Path,
         target_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _mark = IndexWriteMark;
         let conn = open_db(db_path)?;
         Self::delete_from_index_conn(&conn, target_path)?;
         Ok(())
@@ -1611,6 +1783,120 @@ mod tests {
             )
             .unwrap();
         assert_eq!((size, mtime), (7, 0));
+    }
+
+    #[test]
+    fn size_snapshots_round_trip_and_find_the_nearest() {
+        let tmp = TempDir::new("db_snap_rw");
+        let db_path = tmp.path().join("index.db");
+        let mut conn = DbManager::open_history(&db_path).unwrap();
+        let a = vec![("/x".to_string(), 100u64), ("/x/y".to_string(), 60)];
+        let id_a = DbManager::insert_size_snapshot(&mut conn, 1_000, &a).unwrap();
+        let id_b = DbManager::insert_size_snapshot(&mut conn, 5_000, &[]).unwrap();
+
+        assert_eq!(DbManager::size_snapshot_rows(&conn, id_a).unwrap(), a);
+        assert!(DbManager::size_snapshot_rows(&conn, id_b)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            DbManager::size_snapshot_bounds(&conn).unwrap(),
+            Some((1_000, 5_000))
+        );
+        assert_eq!(
+            DbManager::nearest_size_snapshot(&conn, 1_900).unwrap(),
+            Some((id_a, 1_000))
+        );
+        assert_eq!(
+            DbManager::nearest_size_snapshot(&conn, 4_000).unwrap(),
+            Some((id_b, 5_000))
+        );
+        assert_eq!(
+            DbManager::size_snapshot_ids(&conn).unwrap(),
+            vec![(id_a, 1_000), (id_b, 5_000)]
+        );
+    }
+
+    #[test]
+    fn empty_history_has_no_bounds_or_nearest() {
+        let tmp = TempDir::new("db_snap_empty");
+        let conn = DbManager::open_history(&tmp.path().join("index.db")).unwrap();
+        assert_eq!(DbManager::size_snapshot_bounds(&conn).unwrap(), None);
+        assert_eq!(DbManager::nearest_size_snapshot(&conn, 10).unwrap(), None);
+    }
+
+    #[test]
+    fn pruning_drops_old_snapshots_and_thins_the_middle_to_weekly() {
+        const DAY: i64 = 86_400;
+        const WEEK: i64 = 7 * DAY;
+        let tmp = TempDir::new("db_snap_prune");
+        let mut conn = DbManager::open_history(&tmp.path().join("index.db")).unwrap();
+        let now = 100 * WEEK;
+        let row = vec![("/big".to_string(), 1u64)];
+
+        // Two snapshots in the same week, both older than 30 days: keep the newer.
+        let week_start = (now - 40 * DAY).div_euclid(WEEK) * WEEK;
+        let older_in_week =
+            DbManager::insert_size_snapshot(&mut conn, week_start + 100, &row).unwrap();
+        let newer_in_week =
+            DbManager::insert_size_snapshot(&mut conn, week_start + 200, &row).unwrap();
+        // Older than 90 days: dropped outright.
+        let too_old = DbManager::insert_size_snapshot(&mut conn, now - 100 * DAY, &row).unwrap();
+        // Within 30 days: all kept.
+        let recent_a = DbManager::insert_size_snapshot(&mut conn, now - 10 * DAY, &row).unwrap();
+        let recent_b =
+            DbManager::insert_size_snapshot(&mut conn, now - 10 * DAY + 3600, &row).unwrap();
+
+        let removed =
+            DbManager::prune_size_snapshots(&mut conn, now, 30 * DAY, 90 * DAY, WEEK).unwrap();
+        assert_eq!(removed, 2);
+        let left: Vec<i64> = DbManager::size_snapshot_ids(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(left, vec![newer_in_week, recent_a, recent_b]);
+        assert!(!left.contains(&older_in_week) && !left.contains(&too_old));
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM size_snapshot_dirs WHERE snapshot_id NOT IN (SELECT id FROM size_snapshots)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0, "rows of pruned snapshots are removed too");
+    }
+
+    #[test]
+    fn old_index_without_snapshot_tables_upgrades_in_place() {
+        let tmp = TempDir::new("db_snap_upgrade");
+        let db_path = tmp.path().join("index.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE directories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_id INTEGER REFERENCES directories(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL, path TEXT NOT NULL,
+                    direct_size INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO directories (name, path, direct_size) VALUES ('old', '/old', 7);",
+            )
+            .unwrap();
+        }
+        let mut conn = DbManager::open_history(&db_path).expect("upgrade");
+        let id =
+            DbManager::insert_size_snapshot(&mut conn, 42, &[("/old".into(), 7)]).expect("write");
+        assert_eq!(
+            DbManager::size_snapshot_rows(&conn, id).unwrap(),
+            vec![("/old".to_string(), 7)]
+        );
+        let size: i64 = conn
+            .query_row(
+                "SELECT direct_size FROM directories WHERE path = '/old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(size, 7, "existing rows are untouched");
     }
 
     /// Scale check, run on demand:

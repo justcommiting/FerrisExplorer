@@ -520,3 +520,35 @@ Nothing here is a regression from this work; all of it predates it.
 6. Minor: `update_node_size` takes `&PathBuf` rather than `&Path`;
    `search_service.rs` is entirely `#[allow(dead_code)]` and unused — either
    wire it up or delete it.
+
+## Performance
+
+Measured with `cargo test --release -- --ignored perf_ --nocapture` (`perf_list_dir_and_serialize`,
+`perf_first_chunk_latency` in `core.rs`), on macOS, 100,000 empty files in one folder. The 100k
+"before" figure was measured on a quiet machine (217 ms); the other rows were measured while another
+build was running, so the first-paint row is compared against the same-conditions full listing (284 ms).
+
+| Measure | Before | After |
+|---|---|---|
+| Full listing, `list_dir` + JSON encode (100k) | 217 ms quiet / 284 ms under load | 279 ms total, now delivered in 21 batches |
+| Time to first paint (100k) | 217 ms (nothing sent until all entries are read) | 4.7 ms quiet / 5.4 ms under load (first 2,000 entries) |
+| Time to first paint (10k) | 19 ms quiet / 25 ms under load | 4.6 ms quiet / 5.0 ms under load |
+| First IPC payload (100k) | 28.7 MB (whole folder) | 0.58 MB (first batch) |
+| Re-sort per selection or cursor change (100k, name sort) | 93 ms, every store change | 0 ms: `FileList` and `ColumnView` memoise on items, sort, filter and (for size sort only) sizes |
+| Re-sort while streaming (100k, JS) | not streamed | 0 per batch; one sort at the end (93 ms). Sorting every batch would cost ~985 ms |
+| Folder-size walks queued when a 100k folder opens | one per subfolder, all at once | visible rows only, unless sorting by size (then all, behind visible rows) |
+
+JS timings come from `displayItems` bundled and run in Node (V8) with 100k synthetic rows, so
+`Intl.Collator` costs will differ in WebKit. Other sorts at 100k: size 20 ms, modified 23 ms, kind 174 ms.
+
+Notes:
+- Listing already ran on the blocking pool (`list_dir` is `async` + `spawn_blocking`); the streamed
+  listing (`list_dir_stream`) uses the same pool and returns immediately. Directory watching runs on
+  its own thread, and `watch_dirs` and `request_dir_sizes` were made `async` so no sync command runs on
+  the main thread.
+- A stale listing (the user navigated away) is cancelled on the Rust side between entries and its
+  batches are dropped on the JS side by request id. A read that is already blocked inside the OS on a
+  dead network mount cannot be interrupted; its result is simply discarded.
+- The Cancel button on "Waiting for <volume>…" goes back in history (or up) and cancels the listing.
+- Not done: sorting in Rust. Sorting 100k rows in JS is 93 ms, once per listing, so the measured gain
+  did not justify moving it.

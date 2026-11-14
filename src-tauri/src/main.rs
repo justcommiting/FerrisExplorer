@@ -3,15 +3,23 @@
 
 mod analyzer;
 mod api;
+mod archive;
+mod bulk_rename;
+mod compare;
 mod core;
 mod db;
 mod desktop;
+mod duplicates;
+mod extract;
 mod git;
 mod nl;
 mod ops;
 mod persistence;
+mod plugins;
 mod preview;
+mod recycle;
 mod search;
+mod shell;
 mod space;
 mod state;
 mod sys;
@@ -77,6 +85,10 @@ fn main() {
             api::places,
             api::drive_usage,
             api::list_dir,
+            api::list_dir_stream,
+            api::cancel_listing,
+            api::archive_context,
+            api::extract_archive,
             api::resolve_location,
             api::is_navigable,
             api::watch_dirs,
@@ -84,24 +96,50 @@ fn main() {
             api::start_search,
             api::cancel_search,
             api::quick_search,
+            api::count_smart_folder,
             api::index_status,
             api::rebuild_index,
             api::space_hoggers,
             api::git_status,
             api::git_diff,
+            api::git_stage,
+            api::git_unstage,
+            api::git_discard,
+            api::git_commit,
+            api::git_ignored,
+            api::git_blame,
             api::preview,
+            api::content_matches,
             api::open_path,
             api::reveal_path,
             api::open_terminal,
             api::open_in_editor,
             api::rename_path,
+            api::rename_batch,
             api::create_folder,
-            api::delete_paths,
+            api::dir_is_empty,
+            api::trash_paths,
+            api::delete_permanently,
+            api::restore_from_trash,
+            api::trash_unchanged_created,
+            api::move_exact,
             api::transfer_paths,
+            api::resolve_drop,
+            api::start_drag,
             api::cancel_op,
             api::resolve_conflict,
             api::space_tree,
+            api::space_changes,
             api::cancel_space_scan,
+            api::start_duplicate_scan,
+            api::cancel_duplicate_scan,
+            api::trash_duplicates,
+            api::start_compare,
+            api::cancel_compare,
+            api::compare_bulk,
+            api::plan_sync,
+            api::run_sync,
+            api::cancel_sync,
             api::folder_sizes,
             api::open_window,
             api::drop_tab,
@@ -112,6 +150,28 @@ fn main() {
             api::save_favorites,
             api::save_searches,
             api::push_history,
+            api::record_visit,
+            api::jump_folders,
+            api::load_key_prefs,
+            api::save_key_prefs,
+            api::plan_shell,
+            api::start_shell,
+            api::cancel_shell,
+            api::load_shell_history,
+            api::push_shell_history,
+            api::load_workspaces,
+            api::load_last_session,
+            api::save_workspace,
+            api::save_last_session,
+            api::delete_workspace,
+            api::set_restore_on_launch,
+            api::resolve_restore_dirs,
+            api::load_plugins,
+            api::set_plugin_enabled,
+            api::plan_plugin_action,
+            api::run_plugin_action,
+            api::plugin_preview,
+            api::cancel_plugin_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");
