@@ -12,8 +12,38 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version numbers agree
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          conf=$(jq -r '.version' src-tauri/tauri.conf.json)
+          pkg=$(jq -r '.version' package.json)
+          cargo=$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d'"' -f2)
+          echo "tauri.conf.json: $conf | package.json: $pkg | Cargo.toml: $cargo"
+          if [ "$conf" != "$pkg" ] || [ "$conf" != "$cargo" ]; then
+            echo "::error::Version mismatch: tauri.conf.json=$conf, package.json=$pkg, Cargo.toml=$cargo. Make them equal before releasing."
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$conf" ]; then
+            echo "::error::Tag $REF_NAME does not match version v$conf. Delete the tag and re-tag with v$conf, or fix the version."
+            exit 1
+          fi
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.name }})
+    needs: [verify, ci]
     strategy:
       fail-fast: false
       matrix:
@@ -74,3 +104,37 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  checksums:
+    name: Publish SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute and upload SHA256SUMS
+        run: |
+          set -euo pipefail
+          TAG="v$(jq -r '.version' src-tauri/tauri.conf.json)"
+          rm -rf assets && mkdir assets
+          if ! gh release download "$TAG" --dir assets --pattern '*'; then
+            echo "gh release download failed; falling back to the REST API"
+            release_id=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+            if [ -z "$release_id" ]; then
+              echo "::error::No release found for tag $TAG"
+              exit 1
+            fi
+            gh api "repos/$GH_REPO/releases/$release_id/assets" --paginate --jq '.[] | "\(.id) \(.name)"' |
+              while read -r asset_id asset_name; do
+                gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$asset_id" > "assets/$asset_name"
+              done
+          fi
+          cd assets
+          rm -f SHA256SUMS.txt
+          sha256sum -- * > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+          cd ..
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
