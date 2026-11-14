@@ -15,19 +15,57 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Open a file with the OS default application.
+/// Open a file, folder or URL with the OS default application.
 pub fn launch_file(path: &Path) -> Result<(), String> {
-    let result = match std::env::consts::OS {
-        "macos" => std::process::Command::new("open").arg(path).spawn(),
-        "windows" => std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn(),
-        _ => std::process::Command::new("xdg-open").arg(path).spawn(),
-    };
-    result
-        .map(|_| ())
-        .map_err(|e| format!("failed to open '{}': {e}", path.display()))
+    #[cfg(windows)]
+    {
+        shell_open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let result = match std::env::consts::OS {
+            "macos" => std::process::Command::new("open").arg(path).spawn(),
+            _ => std::process::Command::new("xdg-open").arg(path).spawn(),
+        };
+        result
+            .map(|_| ())
+            .map_err(|e| format!("failed to open '{}': {e}", path.display()))
+    }
+}
+
+/// `ShellExecuteW` with the "open" verb: the default-handler lookup a double
+/// click uses, with no command line for cmd.exe to parse.
+#[cfg(windows)]
+fn shell_open(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `verb` and `file` are NUL-terminated and outlive the call. A null
+    // window handle, parameters and directory are all allowed by the API.
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    // ShellExecute returns a value above 32 on success, and 32 or less on error.
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to open '{}': ShellExecute returned {code}",
+            path.display()
+        ))
+    }
 }
 
 /// True when `a` and `b` are the same directory entry under two spellings of

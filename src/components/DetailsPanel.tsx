@@ -5,7 +5,16 @@ import type { LanguageFn } from 'highlight.js'
 import { toast } from 'sonner'
 
 import { FileIcon } from '@/components/FileIcon'
-import { api, errorText, type ContentMatches, type GitBlame, type Preview, type PluginPreviewResult, type VNode } from '@/lib/api'
+import {
+  api,
+  errorText,
+  newRequestId,
+  type ContentMatches,
+  type GitBlame,
+  type Preview,
+  type PluginPreviewResult,
+  type VNode,
+} from '@/lib/api'
 import { basename, formatFullDate, formatSize, kindLabel } from '@/lib/format'
 import { filterValue } from '@/lib/query'
 import { cn } from '@/lib/utils'
@@ -242,9 +251,6 @@ function ActionButton({ primary, onClick, children }: { primary?: boolean; onCli
   )
 }
 
-/** Plugin previews are keyed by request, so the backend can cancel one that is still running. */
-let pluginPreviewSeq = 0
-
 /** A plugin previewer's output, as plain text. React escapes it, so nothing in it runs. */
 function PluginPreviewBox({ box, result }: { box: string; result: PluginPreviewResult }) {
   return (
@@ -266,7 +272,8 @@ export function PreviewView({ path }: { path: string }) {
   useEffect(() => {
     let live = true
     // An enabled plugin previewer for this file wins; the built-in preview is the fallback.
-    const request = ++pluginPreviewSeq
+    // Unique across windows: the backend's preview registry is shared by all of them.
+    const request = newRequestId()
     api
       .pluginPreview(path, request)
       .then((r) => {

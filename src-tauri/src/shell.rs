@@ -152,11 +152,41 @@ fn pieces(template: &str) -> Vec<Piece<'_>> {
 /// how the inserted text parses is refused rather than guessed at. Only the
 /// template is scanned, never the paths, so a quote in a file name can't
 /// confuse this.
+/// True when a POSIX template has an unquoted `<<` (a here-document, `<<-`, or a
+/// here-string). An unquoted here-document body expands `$()` and backticks,
+/// and quotes in it are literal, so a placeholder there cannot be quoted safely.
+fn has_heredoc(template: &str) -> bool {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if single {
+            single = c != '\'';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        } else if c == '<' && !double && chars.peek() == Some(&'<') {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
+    let heredoc = q == Quoting::Posix && has_heredoc(template);
     // Quote state as the shell sees it. POSIX: `'` is literal inside single
     // quotes, and `\` escapes outside them and inside double quotes. cmd: `"`
     // toggles, and `^` escapes outside double quotes.
     let (mut single, mut double, mut escaped) = (false, false, false);
+    // POSIX only. `backtick` is an open `...` command substitution. `comment`
+    // is a `#` comment, which starts at a word start outside quotes and runs to
+    // the end of the line, so its quotes do not count.
+    let (mut backtick, mut comment) = (false, false);
+    let mut word_start = true;
     let mut i = 0;
     while let Some(c) = template[i..].chars().next() {
         let tail = &template[i..];
@@ -164,6 +194,23 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
             if single || double {
                 return Err(format!(
                     "Placeholders are quoted automatically — remove the quotes around {token}"
+                ));
+            }
+            if heredoc {
+                return Err(format!(
+                    "{token} can't go in a template with a here-document (<<), whose body expands $() and backticks"
+                ));
+            }
+            // A line break in a file name would end a comment early, and a path
+            // inside backticks would run as part of a command.
+            if comment {
+                return Err(format!(
+                    "{token} can't go in a # comment, so write it outside one"
+                ));
+            }
+            if backtick {
+                return Err(format!(
+                    "{token} can't go inside `...` command substitution, so write it outside the backticks"
                 ));
             }
             let before = template[..i].chars().next_back();
@@ -185,9 +232,16 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
                 ));
             }
             i += token.len();
+            word_start = false;
             continue;
         }
-        if single {
+        let (was_quoted, was_escaped) = (single || double, escaped);
+        if comment {
+            // Quotes and backticks are ignored until the line ends.
+            if c == '\n' {
+                comment = false;
+            }
+        } else if single {
             single = c != '\'';
         } else if escaped {
             escaped = false;
@@ -197,7 +251,15 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
             double = !double;
         } else if q == Quoting::Posix && c == '\'' && !double {
             single = true;
+        } else if q == Quoting::Posix && c == '`' {
+            backtick = !backtick;
+        } else if q == Quoting::Posix && c == '#' && word_start && !double {
+            comment = true;
         }
+        // A word starts after an unquoted, unescaped blank or operator.
+        word_start = !was_quoted
+            && !was_escaped
+            && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'));
         i += c.len_utf8();
     }
     Ok(())
@@ -970,6 +1032,7 @@ pub fn cancel(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::testutil::TempDir;
 
     /// Names that have broken naive quoting before, plus unicode.
@@ -990,6 +1053,7 @@ mod tests {
         "trailing\\",
     ];
 
+    #[cfg(unix)]
     fn posix_round_trip(name: &str) {
         let quoted = quote_posix(name);
         let out = Command::new("/bin/sh")
@@ -1062,6 +1126,12 @@ mod tests {
             .collect()
     }
 
+    /// The path `paths` builds for `name`, as a string. It uses `join` like the
+    /// planner does, so the separator is `\` on Windows and `/` elsewhere.
+    fn joined(name: &str) -> String {
+        Path::new("/work").join(name).display().to_string()
+    }
+
     #[test]
     fn per_file_placeholders_run_once_per_file() {
         let got = plan(
@@ -1074,8 +1144,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                "convert '/work/a.png' 'a'.webp",
-                "convert '/work/b c.jpg' 'b c'.webp",
+                format!("convert '{}' 'a'.webp", joined("a.png")),
+                format!("convert '{}' 'b c'.webp", joined("b c.jpg")),
             ]
         );
     }
@@ -1104,7 +1174,14 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["tar czf out.tgz '/work/a' '/work/b c'"]);
+        assert_eq!(
+            got,
+            vec![format!(
+                "tar czf out.tgz '{}' '{}'",
+                joined("a"),
+                joined("b c")
+            )]
+        );
     }
 
     #[test]
@@ -1116,7 +1193,10 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["wc -l '/work/a' '/work/b'"]);
+        assert_eq!(
+            got,
+            vec![format!("wc -l '{}' '{}'", joined("a"), joined("b"))]
+        );
     }
 
     #[test]
@@ -1129,7 +1209,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '/work/{dir}'"]);
+        assert_eq!(got, vec![format!("echo '{}'", joined("{dir}"))]);
     }
 
     #[test]
@@ -1141,7 +1221,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["awk '{print $1}' '/work/x'"]);
+        assert_eq!(got, vec![format!("awk '{{print $1}}' '{}'", joined("x"))]);
     }
 
     #[test]
@@ -1191,7 +1271,7 @@ mod tests {
             )
             .unwrap()
             .remove(0);
-            let expected = format!("printf %s {}", quote_posix(&format!("/work/{name}")));
+            let expected = format!("printf %s {}", quote_posix(&joined(name)));
             assert_eq!(line, expected, "name {name:?}");
         }
     }
@@ -1230,6 +1310,7 @@ mod tests {
     }
 
     /// Runs `commands` with a collector and returns every event.
+    #[cfg(unix)]
     fn run_collect(commands: &[&str], stop_on_error: bool) -> (Arc<ShellRun>, Vec<ShellEvent>) {
         let dir = TempDir::new("shell_run");
         let run = Arc::new(ShellRun::new(7));
@@ -1241,6 +1322,7 @@ mod tests {
         (run, events)
     }
 
+    #[cfg(unix)]
     fn all_lines(events: &[ShellEvent]) -> Vec<(bool, String)> {
         events
             .iter()
@@ -1253,6 +1335,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn exits(events: &[ShellEvent]) -> Vec<Option<i32>> {
         events
             .iter()
@@ -1361,7 +1444,13 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '/work/b'", "echo '/work/a'"]);
+        assert_eq!(
+            got,
+            vec![
+                format!("echo '{}'", joined("b")),
+                format!("echo '{}'", joined("a")),
+            ]
+        );
     }
 
     #[test]
@@ -1414,7 +1503,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo 'a' \"b\" '/work/x'"]);
+        assert_eq!(got, vec![format!("echo 'a' \"b\" '{}'", joined("x"))]);
         // A double quote inside single quotes does not open a quote.
         let got = plan(
             "echo '\"' {}",
@@ -1423,10 +1512,92 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(got, vec!["echo '\"' '/work/x'"]);
+        assert_eq!(got, vec![format!("echo '\"' '{}'", joined("x"))]);
         let good = vec![PathBuf::from("C:\\w\\notes.txt")];
         let ok = plan("type {}", &good, Path::new("C:\\w"), Quoting::Cmd).unwrap();
         assert_eq!(ok, vec!["type \"C:\\w\\notes.txt\""]);
+    }
+
+    #[test]
+    fn placeholders_in_backticks_are_refused() {
+        for template in ["echo `basename {}`", "echo `cat {}`"] {
+            let err = plan(
+                template,
+                &paths(&["a`id`b"]),
+                Path::new("/work"),
+                Quoting::Posix,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("command substitution"),
+                "{template:?} gave {err:?}"
+            );
+        }
+        // A backtick pair that closes before the placeholder is fine.
+        let got = plan(
+            "echo `date` {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec![format!("echo `date` '{}'", joined("x"))]);
+    }
+
+    #[test]
+    fn a_hash_comment_does_not_affect_quote_tracking() {
+        // The quote in the comment must not open a quote that hides the placeholder.
+        let err = plan(
+            "# it's\necho '{}'",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap_err();
+        assert!(err.contains("remove the quotes around"), "{err:?}");
+        let got = plan(
+            "# it's\necho {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec![format!("# it's\necho '{}'", joined("x"))]);
+        // A placeholder inside the comment is refused: a line break in a file
+        // name would end the comment and run the rest of the name as a command.
+        let err = plan(
+            "# {}\necho hi",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap_err();
+        assert!(err.contains("# comment"), "{err:?}");
+        // A `#` inside a word, or inside double quotes, does not start a comment.
+        let got = plan(
+            "echo a#b \"#'\" {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec![format!("echo a#b \"#'\" '{}'", joined("x"))]);
+    }
+
+    #[test]
+    fn placeholders_in_a_heredoc_are_refused() {
+        for template in [
+            "cat <<EOF\n{}\nEOF",
+            "cat <<-EOF\n\t{}\nEOF",
+            "cat <<EOF {}\nx\nEOF",
+        ] {
+            let err = check_placeholders(template, Quoting::Posix).unwrap_err();
+            assert!(err.contains("here-document"), "{template:?} gave {err:?}");
+        }
+        // Without a placeholder a here-document is fine.
+        assert!(check_placeholders("cat <<EOF\nhi\nEOF", Quoting::Posix).is_ok());
+        // A `<<` inside quotes is literal text, not a here-document.
+        assert!(check_placeholders("echo '<<' {}", Quoting::Posix).is_ok());
     }
 
     #[test]
@@ -1439,10 +1610,7 @@ mod tests {
             Quoting::Posix,
         )
         .unwrap();
-        assert_eq!(
-            got,
-            vec![format!("echo {}", quote_posix(&format!("/work/{name}")))]
-        );
+        assert_eq!(got, vec![format!("echo {}", quote_posix(&joined(name)))]);
     }
 
     #[test]

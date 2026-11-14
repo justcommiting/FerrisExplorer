@@ -21,6 +21,9 @@ import { useShortcuts } from '@/hooks/useShortcuts'
 import { errorText } from '@/lib/api'
 import { useExplorer } from '@/store/explorer'
 
+/** The one startup run. StrictMode mounts twice, and a second init would overwrite the first one's tabs. */
+let starting: Promise<void> | null = null
+
 export default function App() {
   const ready = useExplorer((s) => s.ready)
   const showDetails = useExplorer((s) => s.showDetails)
@@ -33,10 +36,8 @@ export default function App() {
   useFileDrop()
 
   useEffect(() => {
-    useExplorer
-      .getState()
-      .init()
-      .catch((e) => setFailed(errorText(e)))
+    starting ??= useExplorer.getState().init()
+    starting.catch((e) => setFailed(errorText(e)))
   }, [])
 
   if (!ready) {

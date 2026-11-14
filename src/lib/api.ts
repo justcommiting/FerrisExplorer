@@ -520,21 +520,36 @@ export interface ListingChunk {
 
 type ChunkHandler = (chunk: ListingChunk) => void
 
-/** Handlers for in-flight listings, keyed by request id. */
-const chunkHandlers = new Map<number, ChunkHandler>()
+/**
+ * Request ids are shared by every window (the backend emits to all of them and
+ * runs one registry), so each window starts from a random 31-bit base instead
+ * of 1. The base is shifted left 20 bits so the counter stays a safe integer.
+ */
+const requestBase = Math.floor(Math.random() * 0x7fffffff) * 0x100000
+let requestCounter = 0
+
+/** A request id that is unique across windows, for listings, shell runs and previews. */
+export function newRequestId(): number {
+  requestCounter = (requestCounter + 1) % 0x100000
+  return requestBase + requestCounter
+}
+
+/** Handlers for in-flight listings, keyed by request id; each remembers its tab. */
+const chunkHandlers = new Map<number, { tab: number; handler: ChunkHandler }>()
 let chunkListener: Promise<UnlistenFn> | null = null
 
 /**
  * One window-wide listener for `listing-chunk`, attached before the first
  * listing starts so no batch can be missed. Each batch goes to its request's
- * handler; the last batch of a request removes the handler.
+ * handler when both the request and the tab match; the last batch of a
+ * request removes the handler.
  */
 function listenForChunks(): Promise<UnlistenFn> {
   chunkListener ??= listen<ListingChunk>('listing-chunk', (e) => {
-    const handler = chunkHandlers.get(e.payload.request)
-    if (!handler) return
+    const entry = chunkHandlers.get(e.payload.request)
+    if (!entry || entry.tab !== e.payload.tab) return
     if (e.payload.done) chunkHandlers.delete(e.payload.request)
-    handler(e.payload)
+    entry.handler(e.payload)
   })
   return chunkListener
 }
@@ -546,7 +561,7 @@ export const api = {
   /** Starts a streamed listing. Batches arrive through `onListingChunk` until one has `done` set. */
   listDirStream: async (tab: number, request: number, path: string, onChunk: ChunkHandler) => {
     await listenForChunks()
-    chunkHandlers.set(request, onChunk)
+    chunkHandlers.set(request, { tab, handler: onChunk })
     try {
       await invoke<void>('list_dir_stream', { tab, request, path })
     } catch (e) {
@@ -556,7 +571,7 @@ export const api = {
   },
   /** Stops a streamed listing; a request that is no longer current does nothing. */
   cancelListing: (tab: number, request: number) => {
-    chunkHandlers.delete(request)
+    if (chunkHandlers.get(request)?.tab === tab) chunkHandlers.delete(request)
     return invoke<void>('cancel_listing', { tab, request })
   },
   archiveContext: (path: string) => invoke<ArchiveLocation | null>('archive_context', { path }),

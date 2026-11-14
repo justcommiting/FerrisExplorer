@@ -133,7 +133,9 @@ pub async fn list_dir_stream(
     tauri::async_runtime::spawn_blocking(move || {
         use tauri::{Emitter, Manager};
         let emit = |entries: Vec<VNode>, done: bool, error: Option<String>| {
-            let _ = window.emit(
+            // `emit` would reach every window; only this one is listing `path`.
+            let _ = window.emit_to(
+                window.label(),
                 "listing-chunk",
                 ListingChunk {
                     tab,
@@ -1490,13 +1492,21 @@ fn finished(
 pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> CmdResult<u64> {
     crate::archive::ensure_writable(&sources)?;
     let id = ops::next_id();
+    // Registered under the op id so `cancel_op` can reach it. The pump drops the
+    // entry when the final progress message arrives.
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .op_cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, cancel.clone());
     let tx = state.op_tx.clone();
     std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
         let mut first_err = None;
         let mut outcomes = Vec::new();
         for src in &sources {
             let dest = ops::unique_sibling(src);
+            // A failed copy removes what it made, so no partial copy is left.
             if let Err(e) = ops::copy_recursive(src, &dest, &cancel, &mut |_| {}) {
                 first_err = Some(e);
                 break;
@@ -1521,6 +1531,13 @@ pub fn duplicate_paths(state: State<'_, AppState>, sources: Vec<PathBuf>) -> Cmd
 pub fn compress_path(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64> {
     crate::archive::ensure_writable(&[&path])?;
     let id = ops::next_id();
+    // Registered under the op id so `cancel_op` can stop the archiver.
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .op_cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, cancel.clone());
     let tx = state.op_tx.clone();
     std::thread::spawn(move || {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1528,13 +1545,17 @@ pub fn compress_path(state: State<'_, AppState>, path: PathBuf) -> CmdResult<u64
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "archive".into());
-        let dest = parent.join(format!("{stem}.zip"));
-        let dest = if dest.exists() {
-            ops::unique_sibling(&dest)
+        let wanted = parent.join(format!("{stem}.zip"));
+        let dest = if ops::path_occupied(&wanted) {
+            ops::unique_sibling(&wanted)
         } else {
-            dest
+            wanted
         };
-        let res = ops::compress(&path, &dest);
+        let res = ops::compress(&path, &dest, &cancel);
+        // `dest` was chosen to be free, so a partial archive there is ours.
+        if res.is_err() {
+            let _ = ops::delete_path(&dest);
+        }
         let _ = tx.send(finished(
             id,
             OpKind::Compress,
