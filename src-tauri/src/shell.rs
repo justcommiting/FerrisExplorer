@@ -152,11 +152,41 @@ fn pieces(template: &str) -> Vec<Piece<'_>> {
 /// how the inserted text parses is refused rather than guessed at. Only the
 /// template is scanned, never the paths, so a quote in a file name can't
 /// confuse this.
+/// True when a POSIX template has an unquoted `<<` (a here-document, `<<-`, or a
+/// here-string). An unquoted here-document body expands `$()` and backticks,
+/// and quotes in it are literal, so a placeholder there cannot be quoted safely.
+fn has_heredoc(template: &str) -> bool {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if single {
+            single = c != '\'';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        } else if c == '<' && !double && chars.peek() == Some(&'<') {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
+    let heredoc = q == Quoting::Posix && has_heredoc(template);
     // Quote state as the shell sees it. POSIX: `'` is literal inside single
     // quotes, and `\` escapes outside them and inside double quotes. cmd: `"`
     // toggles, and `^` escapes outside double quotes.
     let (mut single, mut double, mut escaped) = (false, false, false);
+    // POSIX only. `backtick` is an open `...` command substitution. `comment`
+    // is a `#` comment, which starts at a word start outside quotes and runs to
+    // the end of the line, so its quotes do not count.
+    let (mut backtick, mut comment) = (false, false);
+    let mut word_start = true;
     let mut i = 0;
     while let Some(c) = template[i..].chars().next() {
         let tail = &template[i..];
@@ -164,6 +194,23 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
             if single || double {
                 return Err(format!(
                     "Placeholders are quoted automatically — remove the quotes around {token}"
+                ));
+            }
+            if heredoc {
+                return Err(format!(
+                    "{token} can't go in a template with a here-document (<<), whose body expands $() and backticks"
+                ));
+            }
+            // A line break in a file name would end a comment early, and a path
+            // inside backticks would run as part of a command.
+            if comment {
+                return Err(format!(
+                    "{token} can't go in a # comment, so write it outside one"
+                ));
+            }
+            if backtick {
+                return Err(format!(
+                    "{token} can't go inside `...` command substitution, so write it outside the backticks"
                 ));
             }
             let before = template[..i].chars().next_back();
@@ -185,9 +232,16 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
                 ));
             }
             i += token.len();
+            word_start = false;
             continue;
         }
-        if single {
+        let (was_quoted, was_escaped) = (single || double, escaped);
+        if comment {
+            // Quotes and backticks are ignored until the line ends.
+            if c == '\n' {
+                comment = false;
+            }
+        } else if single {
             single = c != '\'';
         } else if escaped {
             escaped = false;
@@ -197,7 +251,15 @@ fn check_placeholders(template: &str, q: Quoting) -> Result<(), String> {
             double = !double;
         } else if q == Quoting::Posix && c == '\'' && !double {
             single = true;
+        } else if q == Quoting::Posix && c == '`' {
+            backtick = !backtick;
+        } else if q == Quoting::Posix && c == '#' && word_start && !double {
+            comment = true;
         }
+        // A word starts after an unquoted, unescaped blank or operator.
+        word_start = !was_quoted
+            && !was_escaped
+            && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'));
         i += c.len_utf8();
     }
     Ok(())
@@ -1427,6 +1489,88 @@ mod tests {
         let good = vec![PathBuf::from("C:\\w\\notes.txt")];
         let ok = plan("type {}", &good, Path::new("C:\\w"), Quoting::Cmd).unwrap();
         assert_eq!(ok, vec!["type \"C:\\w\\notes.txt\""]);
+    }
+
+    #[test]
+    fn placeholders_in_backticks_are_refused() {
+        for template in ["echo `basename {}`", "echo `cat {}`"] {
+            let err = plan(
+                template,
+                &paths(&["a`id`b"]),
+                Path::new("/work"),
+                Quoting::Posix,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("command substitution"),
+                "{template:?} gave {err:?}"
+            );
+        }
+        // A backtick pair that closes before the placeholder is fine.
+        let got = plan(
+            "echo `date` {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec!["echo `date` '/work/x'"]);
+    }
+
+    #[test]
+    fn a_hash_comment_does_not_affect_quote_tracking() {
+        // The quote in the comment must not open a quote that hides the placeholder.
+        let err = plan(
+            "# it's\necho '{}'",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap_err();
+        assert!(err.contains("remove the quotes around"), "{err:?}");
+        let got = plan(
+            "# it's\necho {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec!["# it's\necho '/work/x'"]);
+        // A placeholder inside the comment is refused: a line break in a file
+        // name would end the comment and run the rest of the name as a command.
+        let err = plan(
+            "# {}\necho hi",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap_err();
+        assert!(err.contains("# comment"), "{err:?}");
+        // A `#` inside a word, or inside double quotes, does not start a comment.
+        let got = plan(
+            "echo a#b \"#'\" {}",
+            &paths(&["x"]),
+            Path::new("/work"),
+            Quoting::Posix,
+        )
+        .unwrap();
+        assert_eq!(got, vec!["echo a#b \"#'\" '/work/x'"]);
+    }
+
+    #[test]
+    fn placeholders_in_a_heredoc_are_refused() {
+        for template in [
+            "cat <<EOF\n{}\nEOF",
+            "cat <<-EOF\n\t{}\nEOF",
+            "cat <<EOF {}\nx\nEOF",
+        ] {
+            let err = check_placeholders(template, Quoting::Posix).unwrap_err();
+            assert!(err.contains("here-document"), "{template:?} gave {err:?}");
+        }
+        // Without a placeholder a here-document is fine.
+        assert!(check_placeholders("cat <<EOF\nhi\nEOF", Quoting::Posix).is_ok());
+        // A `<<` inside quotes is literal text, not a here-document.
+        assert!(check_placeholders("echo '<<' {}", Quoting::Posix).is_ok());
     }
 
     #[test]

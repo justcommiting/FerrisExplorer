@@ -137,8 +137,28 @@ export function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const st = useExplorer.getState()
-      const conflict = Object.values(st.ops).some((o) => o.conflict && !o.done)
-      const modal = st.paletteOpen || st.quickOpenOpen || st.prompt || st.confirmDelete || st.spaceFinderOpen || st.opsPanelOpen || conflict
+      // Only this window's operations: each window has its own dialogs, and a conflict elsewhere is not ours to answer.
+      const conflict = Object.values(st.ops).some((o) => o.conflict && !o.done && o.id in st.opsMeta)
+      // Every dialog or overlay that takes keys. While one is open, window shortcuts stay off.
+      const modal =
+        st.paletteOpen ||
+        st.quickOpenOpen ||
+        st.jumpOpen ||
+        st.shortcutsOpen ||
+        st.pluginsOpen ||
+        st.pluginRequest !== null ||
+        st.prompt !== null ||
+        st.confirmDelete !== null ||
+        st.confirmDiscard !== null ||
+        st.commitOpen ||
+        st.bulkRename !== null ||
+        st.workspaceDialog !== null ||
+        st.spaceFinderOpen ||
+        st.duplicateFinderOpen ||
+        st.compareOpen ||
+        st.shellTarget !== null ||
+        st.opsPanelOpen ||
+        conflict
       const cmd = isMac ? e.metaKey : e.ctrlKey
       const key = e.key.toLowerCase()
       const typing = typingInField(e.target)

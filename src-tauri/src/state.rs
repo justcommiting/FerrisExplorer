@@ -5,11 +5,11 @@
 //! channels that the egui frame loop polled every repaint. Here one thread
 //! does that polling and turns each result into an event instead.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -380,17 +380,40 @@ fn pump_once(app: &AppHandle, ch: &PumpChannels) {
         let db = IndexStatus::db_path();
         for dir in changed {
             if db.exists() {
-                let db = db.clone();
-                let dir = dir.clone();
-                std::thread::spawn(move || {
-                    let _ = crate::db::DbManager::refresh_directory(&db, &dir);
-                });
+                queue_index_refresh(db.clone(), dir.clone());
             }
             let _ = app.emit("dir-changed", dir);
         }
     }
 
     pump_index(app, &state);
+}
+
+/// Hand a changed folder to the refresh worker. Events are not each given a
+/// thread, so a burst of them cannot open a SQLite connection apiece.
+fn queue_index_refresh(db: PathBuf, dir: PathBuf) {
+    static TX: OnceLock<Sender<(PathBuf, PathBuf)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, PathBuf)>();
+        std::thread::Builder::new()
+            .name("index-refresh".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    // Everything queued while the last batch ran, once each.
+                    let mut batch = BTreeSet::new();
+                    batch.insert(first);
+                    while let Ok(next) = rx.try_recv() {
+                        batch.insert(next);
+                    }
+                    for (db, dir) in batch {
+                        let _ = crate::db::DbManager::refresh_directory(&db, &dir);
+                    }
+                }
+            })
+            .expect("spawn index refresh worker");
+        tx
+    });
+    let _ = tx.send((db, dir));
 }
 
 fn pump_index(app: &AppHandle, state: &AppState) {

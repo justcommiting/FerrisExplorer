@@ -25,6 +25,9 @@ impl Drop for IndexWriteMark {
 fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Watcher refreshes and the index writer share the file; wait for the
+    // lock instead of failing with SQLITE_BUSY at once.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
 
@@ -80,10 +83,17 @@ pub fn quarantine_index(db_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Escape `s` for a `LIKE` pattern. Every such query says `ESCAPE '!'`: the
+/// escape character must not be `\`, which is the path separator on Windows.
 fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+    s.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+}
+
+/// `LIKE` pattern matching every path strictly below `path`. Uses the native
+/// separator, because stored paths are built from `Path` on each platform.
+fn descendants_pattern(path: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("{}{sep}%", escape_like(path.trim_end_matches(sep)))
 }
 
 fn scope_conditions(
@@ -93,18 +103,18 @@ fn scope_conditions(
 ) -> Option<String> {
     let scope = parsed.scope_path.as_ref()?;
     let mut scope_str = scope.to_string_lossy().into_owned();
-    while scope_str.len() > 1 && scope_str.ends_with('/') {
+    while scope_str.len() > 1 && scope_str.ends_with(std::path::MAIN_SEPARATOR) {
         scope_str.pop();
     }
     if parsed.scope_current_dir {
         params.push(Box::new(scope_str));
         Some(format!("{path_expr} = ?"))
     } else {
-        let like = format!("{}/%", escape_like(&scope_str));
+        let like = descendants_pattern(&scope_str);
         params.push(Box::new(scope_str));
         params.push(Box::new(like));
         Some(format!(
-            "({path_expr} = ? OR {path_expr} LIKE ? ESCAPE '\\')"
+            "({path_expr} = ? OR {path_expr} LIKE ? ESCAPE '!')"
         ))
     }
 }
@@ -378,6 +388,9 @@ struct ListedDir {
     upserted: usize,
     removed: usize,
     child_dirs: Vec<PathBuf>,
+    /// The folder could not be read. Nothing was changed, and its mtime must
+    /// not be stamped, so the next sync tries it again.
+    unreadable: bool,
 }
 
 pub struct DbManager;
@@ -447,12 +460,12 @@ impl DbManager {
 
         if !parsed.text.is_empty() {
             let like_val = format!("%{}%", escape_like(&parsed.text));
-            conditions.push("f.name LIKE ? ESCAPE '\\'".to_string());
+            conditions.push("f.name LIKE ? ESCAPE '!'".to_string());
             param_values.push(Box::new(like_val));
         }
         if let Some(ref name) = parsed.name {
             let like_val = format!("%{}%", escape_like(name));
-            conditions.push("f.name LIKE ? ESCAPE '\\'".to_string());
+            conditions.push("f.name LIKE ? ESCAPE '!'".to_string());
             param_values.push(Box::new(like_val));
         }
 
@@ -460,10 +473,13 @@ impl DbManager {
             // Match the stored extension, and also names that end in `.ext`
             // in case an older row has a NULL extension column.
             let ext = ext.to_ascii_lowercase();
-            conditions
-                .push("(LOWER(IFNULL(f.extension, '')) = ? OR LOWER(f.name) LIKE ?)".to_string());
+            conditions.push(
+                "(LOWER(IFNULL(f.extension, '')) = ? OR LOWER(f.name) LIKE ? ESCAPE '!')"
+                    .to_string(),
+            );
             param_values.push(Box::new(ext.clone()));
-            param_values.push(Box::new(format!("%.{ext}")));
+            // `_` and `%` in the extension are literal, not LIKE wildcards.
+            param_values.push(Box::new(format!("%.{}", escape_like(&ext))));
         }
 
         if let Some(min) = parsed.min_size {
@@ -546,12 +562,12 @@ impl DbManager {
 
         if !parsed.text.is_empty() {
             let like_val = format!("%{}%", escape_like(&parsed.text));
-            conditions.push("d.name LIKE ? ESCAPE '\\'".to_string());
+            conditions.push("d.name LIKE ? ESCAPE '!'".to_string());
             param_values.push(Box::new(like_val));
         }
         if let Some(ref name) = parsed.name {
             let like_val = format!("%{}%", escape_like(name));
-            conditions.push("d.name LIKE ? ESCAPE '\\'".to_string());
+            conditions.push("d.name LIKE ? ESCAPE '!'".to_string());
             param_values.push(Box::new(like_val));
         }
 
@@ -909,49 +925,57 @@ impl DbManager {
             Err(e) => return Err(e.into()),
         };
 
-        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    continue;
-                }
-                live.insert(name.to_string());
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0) as i64;
-                let created = meta
-                    .created()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0) as i64;
-                conn.execute(
-                    "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
-                     ON CONFLICT(directory_id, name) DO UPDATE SET
-                        size = excluded.size,
-                        modified_at = excluded.modified_at,
-                        created_at = excluded.created_at,
-                        extension = excluded.extension",
-                    rusqlite::params![dir_id, name, meta.len() as i64, modified, created, ext],
-                )?;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Gone: drop it from the index. Any other error leaves the rows as
+            // they were; an unreadable folder is not an empty one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::delete_from_index_conn(&conn, dir)?;
+                return Ok(());
             }
+            Err(e) => return Err(e.into()),
+        };
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if ft.is_dir() {
+                continue;
+            }
+            live.insert(name.to_string());
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0) as i64;
+            let created = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0) as i64;
+            conn.execute(
+                "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                 ON CONFLICT(directory_id, name) DO UPDATE SET
+                    size = excluded.size,
+                    modified_at = excluded.modified_at,
+                    created_at = excluded.created_at,
+                    extension = excluded.extension",
+                rusqlite::params![dir_id, name, meta.len() as i64, modified, created, ext],
+            )?;
         }
 
         let mut stmt = conn.prepare("SELECT name FROM files WHERE directory_id = ?1")?;
@@ -974,9 +998,12 @@ impl DbManager {
             [dir_id],
             |row| row.get(0),
         )?;
+        // Leave `mtime` alone: this pass does not reconcile subfolders, so the
+        // directory is not fully synced. Keeping the old stamp makes the next
+        // `sync_roots` list it and pick up any subfolder changes.
         conn.execute(
-            "UPDATE directories SET direct_size = ?1, mtime = ?2, indexed_at = ?3 WHERE id = ?4",
-            rusqlite::params![sum, path_mtime(dir), now_secs(), dir_id],
+            "UPDATE directories SET direct_size = ?1, indexed_at = ?2 WHERE id = ?3",
+            rusqlite::params![sum, now_secs(), dir_id],
         )?;
         Ok(())
     }
@@ -1059,6 +1086,9 @@ impl DbManager {
 
             stats.dirs_listed += 1;
             let listed = Self::list_and_diff_dir(&conn, dir_id, &dir)?;
+            if listed.unreadable {
+                continue;
+            }
             stats.files_upserted += listed.upserted;
             stats.files_removed += listed.removed;
             stack.extend(listed.child_dirs);
@@ -1181,31 +1211,44 @@ impl DbManager {
         let mut child_dirs = Vec::new();
         let mut upserted = 0usize;
 
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Self::delete_from_index_conn(conn, dir)?;
+                }
+                return Ok(ListedDir {
+                    upserted: 0,
+                    removed: 0,
+                    child_dirs,
+                    unreadable: true,
+                });
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if skip_dir(name) {
+                    continue;
+                }
+                live_dirs.insert(name.to_string());
+                let _ = Self::ensure_directory_conn(conn, &path);
+                child_dirs.push(path);
+            } else if ft.is_file() {
+                live_files.insert(name.to_string());
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    if skip_dir(name) {
-                        continue;
-                    }
-                    live_dirs.insert(name.to_string());
-                    let _ = Self::ensure_directory_conn(conn, &path);
-                    child_dirs.push(path);
-                } else if ft.is_file() {
-                    live_files.insert(name.to_string());
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let ext = path
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-                    let changed = conn.execute(
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase());
+                let changed = conn.execute(
                         "INSERT INTO files (directory_id, name, size, modified_at, created_at, attributes, extension)
                          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
                          ON CONFLICT(directory_id, name) DO UPDATE SET
@@ -1224,9 +1267,8 @@ impl DbManager {
                             ext
                         ],
                     )?;
-                    if changed > 0 {
-                        upserted += 1;
-                    }
+                if changed > 0 {
+                    upserted += 1;
                 }
             }
         }
@@ -1280,6 +1322,7 @@ impl DbManager {
             upserted,
             removed,
             child_dirs,
+            unreadable: false,
         })
     }
 
@@ -1291,15 +1334,15 @@ impl DbManager {
             |row| row.get(0),
         );
         if dir_result.is_ok() {
-            let like = format!("{}/%", escape_like(&path_str));
+            let like = descendants_pattern(&path_str);
             conn.execute(
                 "DELETE FROM files WHERE directory_id IN (
-                     SELECT id FROM directories WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'
+                     SELECT id FROM directories WHERE path = ?1 OR path LIKE ?2 ESCAPE '!'
                  )",
                 rusqlite::params![path_str.as_ref(), like],
             )?;
             conn.execute(
-                "DELETE FROM directories WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+                "DELETE FROM directories WHERE path = ?1 OR path LIKE ?2 ESCAPE '!'",
                 rusqlite::params![path_str.as_ref(), like],
             )?;
         } else if let Some(parent) = target_path.parent() {
@@ -1541,6 +1584,17 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "Report.PDF");
         assert!(!hits[0].is_dir);
+    }
+
+    #[test]
+    fn query_disk_index_treats_extension_wildcards_literally() {
+        let tmp = TempDir::new("db_query_ext_wild");
+        tmp.file("x.aXb", b"no");
+        tmp.file("y.a_b", b"yes");
+        let db_dir = TempDir::new("db_query_ext_wild_db");
+        let db = index_into(&tmp, &db_dir);
+        sync(&db, tmp.path());
+        assert_eq!(names_in_index(&db, "ext:a_b"), vec!["y.a_b"]);
     }
 
     #[test]
@@ -1942,5 +1996,91 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         DbManager::sync_roots(&db_path, &[tmp.path().to_path_buf()], &cancel, &tx).expect("sync");
         println!("no-op resync in {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn refresh_directory_does_not_stop_sync_from_indexing_new_subfolders() {
+        let tmp = TempDir::new("db_refresh_subdir");
+        tmp.file("a.txt", b"a");
+        let db_dir = TempDir::new("db_refresh_subdir_db");
+        let db = index_into(&tmp, &db_dir);
+
+        // A new subfolder changes the parent's mtime. The refresh re-reads only
+        // files, so it must leave the stored mtime stale for sync to notice.
+        tmp.file("fresh/inner.rs", b"fn x() {}");
+        DbManager::refresh_directory(&db, tmp.path()).expect("refresh");
+        sync(&db, tmp.path());
+
+        assert_eq!(names_in_index(&db, "ext:rs"), vec!["inner.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_keeps_its_indexed_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("db_unreadable");
+        tmp.file("locked/keep.txt", b"k");
+        tmp.file("open.txt", b"o");
+        let db_dir = TempDir::new("db_unreadable_db");
+        let db = index_into(&tmp, &db_dir);
+
+        let locked = tmp.path().join("locked");
+        let restore = || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            // Root, or a filesystem without permission checks: cannot be unreadable.
+            restore().unwrap();
+            return;
+        }
+
+        let refreshed = DbManager::refresh_directory(&db, &locked);
+        sync(&db, tmp.path());
+        restore().unwrap();
+
+        assert!(refreshed.is_err());
+        let names = names_in_index(&db, "txt");
+        assert_eq!(names, vec!["keep.txt", "open.txt"], "{names:?}");
+    }
+
+    #[test]
+    fn escape_like_round_trips_wildcards_and_the_escape_char() {
+        let conn = Connection::open_in_memory().unwrap();
+        for s in ["plain", "a%b", "a_b", "a!b", "!%_!!", "a\\b"] {
+            let matched: bool = conn
+                .query_row(
+                    "SELECT ?1 LIKE ?2 ESCAPE '!'",
+                    rusqlite::params![s, escape_like(s)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(matched, "{s:?} should match its own escaped pattern");
+        }
+    }
+
+    #[test]
+    fn descendants_pattern_matches_only_strict_descendants() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+        let scope = format!("{sep}data{sep}100%_done!x");
+        let cases = [
+            (format!("{scope}{sep}a.txt"), true),
+            (format!("{scope}{sep}deep{sep}b.txt"), true),
+            (scope.clone(), false),
+            (format!("{sep}data{sep}100X_done!x{sep}a.txt"), false),
+            (format!("{sep}data{sep}100ab_done!x{sep}a.txt"), false),
+            (format!("{sep}data{sep}100%_done!x2{sep}a.txt"), false),
+            (format!("{scope}!{sep}a"), false),
+        ];
+        let pattern = descendants_pattern(&scope);
+        for (path, expect) in cases {
+            let matched: bool = conn
+                .query_row(
+                    "SELECT ?1 LIKE ?2 ESCAPE '!'",
+                    rusqlite::params![path, pattern],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(matched, expect, "{path:?}");
+        }
     }
 }

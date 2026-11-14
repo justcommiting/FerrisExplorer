@@ -2,14 +2,11 @@
 // `listing-chunk` events; anything tagged with a request other than the tab's
 // current one is stale and dropped.
 
-import type { ArchiveLocation, VNode } from '@/lib/api'
+import { newRequestId, type ArchiveLocation, type VNode } from '@/lib/api'
 
-let lastRequest = 0
-
-/** A request id, unique within this window. */
+/** A request id, unique across windows (see `newRequestId`). */
 export function nextListingRequest(): number {
-  lastRequest += 1
-  return lastRequest
+  return newRequestId()
 }
 
 export interface ActiveListing {
@@ -17,8 +14,12 @@ export interface ActiveListing {
   dir: string
   /** Batches received so far. The first one replaces the tab's rows. */
   batches: number
-  /** Resolves the `refresh` promise that is waiting for this listing. */
-  finish: () => void
+  /**
+   * Resolves the `refresh` promise waiting for this listing. `completed` is
+   * false when the listing was superseded or abandoned, so callers skip any
+   * follow-up that assumes this folder is the one now shown.
+   */
+  finish: (completed: boolean) => void
   /** The archive check started with the listing, so it runs in parallel. */
   archive: Promise<ArchiveLocation | null>
 }

@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import {
   api,
   errorText,
+  newRequestId,
   type ArchiveLocation,
   type CompareBulk,
   type CompareBy,
@@ -278,11 +279,11 @@ interface Actions {
   setActiveTab(id: number): void
   switchToTabIndex(i: number): void
 
-  navigate(path: string, opts?: { tabId?: number; record?: boolean }): Promise<void>
+  navigate(path: string, opts?: { tabId?: number; record?: boolean }): Promise<boolean>
   goBack(): void
   goForward(): void
   goUp(): void
-  refresh(tabId?: number): Promise<void>
+  refresh(tabId?: number): Promise<boolean>
   openNode(node: VNode): Promise<void>
   openSelection(): Promise<void>
 
@@ -418,7 +419,6 @@ declare global {
 const DIR_SIZE_CAP = 5000
 
 /** Run ids are picked here, so output that arrives before start_shell returns still matches. */
-let shellRunSeq = 0
 let shellOpenSeq = 0
 
 function setInvocation(list: ShellInvocation[], inv: number, patch: Partial<ShellInvocation>): ShellInvocation[] {
@@ -958,6 +958,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (tab) set({ activeTabId: tab.id, focusedPane: 'primary' })
   },
 
+  /** Resolves false when a newer navigation or refresh superseded this one before its listing finished. */
   async navigate(path, opts = {}) {
     const tabId = opts.tabId ?? get().focusedTabId()
     const record = opts.record ?? true
@@ -995,11 +996,13 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     })
     get().syncWatches()
     void get().refreshGit(tabId)
-    await get().refresh(tabId)
+    const completed = await get().refresh(tabId)
+    if (!completed) return false
     const visited = get().tabs.find((x) => x.id === tabId)
     if (visited && !visited.smart && !visited.archive && !visited.listingError) {
       void api.recordVisit(visited.dir).catch(() => {})
     }
+    return true
   },
 
   goBack() {
@@ -1029,15 +1032,19 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
       const from = t.dir
       void get()
         .navigate(parent)
-        .then(() => get().setSelection([from], from, from))
+        .then((completed) => {
+          // A newer navigation took over: its selection must not be replaced by this one.
+          if (completed) get().setSelection([from], from, from)
+        })
     }
   },
 
+  /** Resolves true when the tab's listing finished, false when it was superseded or abandoned. */
   refresh(tabId) {
     const id = tabId ?? get().focusedTabId()
     const tab = get().tabs.find((t) => t.id === id)
-    if (!tab) return Promise.resolve()
-    if (tab.smart) return runSmart(id, true)
+    if (!tab) return Promise.resolve(false)
+    if (tab.smart) return runSmart(id, true).then(() => true)
     const dir = tab.dir
     const request = nextListingRequest()
     // A new listing supersedes the tab's previous one: that one is cancelled
@@ -1045,9 +1052,9 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     const previous = activeListings.get(id)
     if (previous) {
       void api.cancelListing(id, previous.request).catch(() => {})
-      previous.finish()
+      previous.finish(false)
     }
-    const done = new Promise<void>((finish) => {
+    const done = new Promise<boolean>((finish) => {
       activeListings.set(id, { request, dir, batches: 0, finish, archive: api.archiveContext(dir).catch(() => null) })
     })
     get().updateTab(id, { loading: true, listing: null })
@@ -1071,7 +1078,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
           t.dir === dir ? { items: [], loading: false, listing: null, listingError: error, archive } : {},
         ),
       )
-      active.finish()
+      active.finish(true)
       return
     }
     // Rows keep arriving in folder order while streaming; sorting waits for the end.
@@ -1089,7 +1096,7 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (active) {
       activeListings.delete(tabId)
       void api.cancelListing(tabId, active.request).catch(() => {})
-      active.finish()
+      active.finish(false)
     }
     const t = get().tabs.find((x) => x.id === tabId)
     if (!t) return
@@ -1110,7 +1117,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   async openNode(node) {
     if (get().activeTab().archive) {
       // Entries inside an archive are not files on disk; folders still open.
-      if (node.is_dir) return get().navigate(node.path)
+      if (node.is_dir) {
+        await get().navigate(node.path)
+        return
+      }
       toast('Copy it out of the archive to open it')
       return
     }
@@ -1927,8 +1937,8 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     if (!target) return
     const prev = get().shellRun
     if (prev?.status === 'running') throw new Error('A command is already running. Cancel it first.')
-    shellRunSeq += 1
-    const id = shellRunSeq
+    // Unique across windows: one ShellRunner serves them all, and its events reach every window.
+    const id = newRequestId()
     set({
       shellRun: { id, tabId: target.tabId, stopOnError, status: 'running', invocations: [], lines: [], firstSeq: 0 },
       shellPanelOpen: true,
@@ -2168,6 +2178,10 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
   },
 
   onSyncDone(d) {
+    // Checked first: a late or foreign done event must not record undo or toast twice.
+    // A null syncId means runSync has not returned yet; that run is the only one that can be running here.
+    const { syncStatus, syncId } = get()
+    if (syncStatus !== 'running' || (syncId !== null && d.id !== syncId)) return
     const o = d.outcome
     if (o) {
       // Recorded whether or not the dialog is still open: the files did change.
@@ -2191,8 +2205,6 @@ export const useExplorer = create<State & Actions>()((set, get) => ({
     } else if (d.error) {
       toast.error('Sync failed', { description: d.error })
     }
-    const { syncStatus, syncId } = get()
-    if (syncStatus !== 'running' || (syncId !== null && d.id !== syncId)) return
     set({ syncStatus: 'done', syncId: d.id, syncProgress: null, syncOutcome: o, syncError: d.error })
   },
 
@@ -2333,7 +2345,7 @@ async function finishListing(tabId: number, active: ActiveListing) {
       selected: t.activeQuery ? t.selected : t.selected.filter((p) => alive.has(p)),
     }
   })
-  active.finish()
+  active.finish(true)
   if (archive) return
   const tab = useExplorer.getState().tabs.find((t) => t.id === tabId)
   if (!tab || tab.dir !== dir) return

@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -716,30 +716,63 @@ pub fn preview_in(
     }))
 }
 
+/// How long a cancel for a not-yet-started preview is remembered. A queued
+/// preview starts within moments; past this the cancel is stale (the UI's
+/// request ids are per window, so an old one may name a newer request).
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct PreviewRuns {
+    /// Previews currently running, by request id.
+    running: HashMap<u64, Arc<ShellRun>>,
+    /// Cancels that arrived before their preview started. The blocking task
+    /// for a request can sit in the pool queue after the UI has moved on.
+    early_cancels: HashMap<u64, Instant>,
+}
+
 /// Preview runs by request id, so the UI can cancel one when the selection moves on.
-fn runs() -> &'static Mutex<HashMap<u64, Arc<ShellRun>>> {
-    static RUNS: OnceLock<Mutex<HashMap<u64, Arc<ShellRun>>>> = OnceLock::new();
-    RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+fn runs() -> &'static Mutex<PreviewRuns> {
+    static RUNS: OnceLock<Mutex<PreviewRuns>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(PreviewRuns::default()))
 }
 
 pub fn preview(path: &Path, request: u64) -> Result<Option<PluginPreview>, String> {
     let run = Arc::new(ShellRun::new(request));
+    // Register before any disk work, and consume an early cancel under the
+    // same lock, so a cancel lands either here or on the registered run.
     if let Ok(mut m) = runs().lock() {
-        m.insert(request, run.clone());
+        if m.early_cancels
+            .remove(&request)
+            .is_some_and(|at| at.elapsed() < EARLY_CANCEL_TTL)
+        {
+            return Ok(Some(PluginPreview {
+                plugin: String::new(),
+                text: String::new(),
+                truncated: false,
+                error: None,
+                cancelled: true,
+            }));
+        }
+        m.running.insert(request, run.clone());
     }
     let out = preview_in(&plugin_dir(), &PluginTrustStore::load(), path, &run);
     if let Ok(mut m) = runs().lock() {
-        m.remove(&request);
+        m.running.remove(&request);
     }
     out
 }
 
-/// Stop a running preview. A request that has not started yet is not cancelled,
-/// and its own timeout still bounds it.
+/// Stop a preview. A request that has not started yet is remembered and
+/// cancelled when it does. Its own timeout still bounds it if it never starts.
 pub fn cancel_preview(request: u64) {
-    if let Ok(m) = runs().lock() {
-        if let Some(run) = m.get(&request) {
+    if let Ok(mut m) = runs().lock() {
+        if let Some(run) = m.running.get(&request) {
             run.cancel();
+        } else {
+            let now = Instant::now();
+            m.early_cancels
+                .retain(|_, at| now.duration_since(*at) < EARLY_CANCEL_TTL);
+            m.early_cancels.insert(request, now);
         }
     }
 }
@@ -750,7 +783,6 @@ pub fn cancel_preview(request: u64) {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
-    use std::time::Instant;
 
     const VALID: &str = r#"
 name = "Demo"
@@ -1229,5 +1261,16 @@ max_output = 4096
         assert_eq!(m.actions.len(), 2);
         assert_eq!(m.previewers.len(), 1);
         assert!(m.actions[1].confirm);
+    }
+
+    #[test]
+    fn cancel_that_arrives_before_the_preview_starts_wins() {
+        let request = 9_100_000_001;
+        cancel_preview(request);
+        let out = preview(Path::new("/nonexistent/example.txt"), request).expect("preview");
+        assert!(out.is_some_and(|p| p.cancelled));
+        let m = runs().lock().expect("runs lock");
+        assert!(!m.running.contains_key(&request));
+        assert!(!m.early_cancels.contains_key(&request));
     }
 }

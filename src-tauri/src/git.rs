@@ -103,6 +103,7 @@ pub fn query(dir: &Path) -> Option<GitInfo> {
         .args([
             "status",
             "--porcelain=v1",
+            "-z",
             "-b",
             "--ignored=matching",
             "--untracked-files=normal",
@@ -115,7 +116,9 @@ pub fn query(dir: &Path) -> Option<GitInfo> {
     parse_porcelain(&root, &String::from_utf8_lossy(&output.stdout))
 }
 
-/// Parse `git status --porcelain=v1 -b --ignored` stdout.
+/// Parse `git status --porcelain=v1 -z -b --ignored` stdout. With `-z`, paths
+/// are never quoted or escaped, and each record ends in NUL. A rename or copy
+/// is `XY new` followed by a record holding the old path.
 pub fn parse_porcelain(root: &Path, stdout: &str) -> Option<GitInfo> {
     let mut branch = String::new();
     let mut ahead = 0;
@@ -123,27 +126,31 @@ pub fn parse_porcelain(root: &Path, stdout: &str) -> Option<GitInfo> {
     let mut marks: HashMap<PathBuf, GitMark> = HashMap::new();
     let mut staged = Vec::new();
 
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
+    let mut records = stdout.split('\0');
+    while let Some(record) = records.next() {
+        if let Some(rest) = record.strip_prefix("## ") {
             (branch, ahead, behind) = parse_branch_header(rest);
             continue;
         }
-        if line.len() < 3 {
+        if record.len() < 3 {
             continue;
         }
-        let x = line.as_bytes()[0] as char;
-        let y = line.as_bytes()[1] as char;
-        // `get` (not `[3..]`): a malformed line may have a multi-byte char there.
-        let Some(rest) = line.get(3..) else {
+        let x = record.as_bytes()[0] as char;
+        let y = record.as_bytes()[1] as char;
+        // `get` (not `[3..]`): a malformed record may have a multi-byte char there.
+        let Some(rest) = record.get(3..) else {
             continue;
         };
-        let rel = porcelain_path(rest);
-        if rel.is_empty() {
+        if matches!(x, 'R' | 'C') {
+            // Skip the original path, which is its own record.
+            records.next();
+        }
+        if rest.is_empty() {
             continue;
         }
         // Normalise separators: porcelain paths use `/` even on Windows, and
         // listings must compare equal to `read_dir` paths.
-        let abs: PathBuf = root.join(rel).components().collect();
+        let abs: PathBuf = root.join(rest).components().collect();
         if !matches!(x, ' ' | '?' | '!') {
             staged.push(abs.clone());
         }
@@ -548,17 +555,6 @@ fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn porcelain_path(rest: &str) -> &str {
-    let rest = rest.trim();
-    // Renames: `old -> new` — we care about the new name.
-    let path = if let Some((_, new)) = rest.split_once(" -> ") {
-        new
-    } else {
-        rest
-    };
-    path.trim_matches('"')
-}
-
 fn classify(x: char, y: char) -> Option<GitMark> {
     if x == '?' && y == '?' {
         return Some(GitMark::Untracked);
@@ -612,14 +608,7 @@ mod tests {
 
     #[test]
     fn parse_porcelain_branch_and_marks() {
-        let stdout = "\
-## main...origin/main [ahead 1]
- M src/main.rs
-A  src/new.rs
-?? scratch.txt
-!! target/foo.rlib
- D gone.rs
-";
+        let stdout = "## main...origin/main [ahead 1]\0 M src/main.rs\0A  src/new.rs\0?? scratch.txt\0!! target/foo.rlib\0 D gone.rs\0";
         let info = parse_porcelain(Path::new("/repo"), stdout).expect("parse");
         assert_eq!(info.branch, "main");
         assert_eq!(
@@ -645,21 +634,44 @@ A  src/new.rs
     }
 
     #[test]
-    fn parse_porcelain_handles_rename_and_quoted_paths() {
-        let stdout = "\
-## feature
-R  old.rs -> new.rs
-?? \"file with spaces.txt\"
-";
+    fn parse_porcelain_handles_rename_and_unquoted_paths() {
+        // `-z` output: a rename is `XY new` then the old path as its own record.
+        // Names with quotes, backslashes, tabs, newlines and " -> " come through
+        // as-is, because -z never quotes or escapes them.
+        let stdout = "## feature\0R  new name -> x.rs\0old.rs\0?? \"q\\\\t\tab\n.txt\0?? file with spaces.txt\0";
         let info = parse_porcelain(Path::new("/r"), stdout).expect("parse");
         assert_eq!(info.branch, "feature");
         assert_eq!(
-            info.marks.get(Path::new("/r/new.rs")),
+            info.marks.get(Path::new("/r/new name -> x.rs")),
             Some(&GitMark::Modified)
+        );
+        assert!(!info.marks.contains_key(Path::new("/r/old.rs")));
+        assert_eq!(
+            info.marks.get(Path::new("/r/\"q\\\\t\tab\n.txt")),
+            Some(&GitMark::Untracked)
         );
         assert_eq!(
             info.marks.get(Path::new("/r/file with spaces.txt")),
             Some(&GitMark::Untracked)
+        );
+    }
+
+    #[test]
+    fn parse_porcelain_non_ascii_and_copy_records() {
+        let stdout = "## main\0 M caf\u{e9}.rs\0C  copy.rs\0source.rs\0A  added.rs\0";
+        let info = parse_porcelain(Path::new("/r"), stdout).expect("parse");
+        assert_eq!(
+            info.marks.get(Path::new("/r/caf\u{e9}.rs")),
+            Some(&GitMark::Modified)
+        );
+        assert_eq!(
+            info.marks.get(Path::new("/r/copy.rs")),
+            Some(&GitMark::Modified)
+        );
+        assert!(!info.marks.contains_key(Path::new("/r/source.rs")));
+        assert_eq!(
+            info.staged,
+            vec![PathBuf::from("/r/copy.rs"), PathBuf::from("/r/added.rs")]
         );
     }
 
@@ -814,7 +826,7 @@ R  old.rs -> new.rs
 
     #[test]
     fn porcelain_reports_staged_paths() {
-        let stdout = "## main\nM  staged.rs\n M unstaged.rs\nA  added.rs\n?? new.rs\n";
+        let stdout = "## main\0M  staged.rs\0 M unstaged.rs\0A  added.rs\0?? new.rs\0";
         let info = parse_porcelain(Path::new("/r"), stdout).expect("parse");
         assert_eq!(info.ahead, 0);
         assert_eq!(
