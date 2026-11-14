@@ -13,7 +13,7 @@ with a SQLite-backed search index that stays current while the app runs.
 
 ## Install
 
-Download from the [Releases](https://github.com/justcommiting/FerrisExplorer/releases) page.
+Download from the [Releases](https://github.com/justcommiting/FerrisExplorer-releases/releases) page.
 
 Builds are unsigned:
 - **macOS**: Right-click the app, Open, the first time (or `xattr -dr com.apple.quarantine /Applications/FerrisExplorer.app`).
@@ -87,7 +87,9 @@ app refuses to delete a filesystem root or your home directory, whether to the T
 On start, FerrisExplorer checks GitHub Releases for a newer version and shows a bar if one exists.
 Nothing installs until you click *Update and restart*, and every update is signature-verified
 against the public key built into the app. The first install of an unsigned build still triggers
-Gatekeeper (macOS) or SmartScreen (Windows).
+Gatekeeper (macOS) or SmartScreen (Windows). Updates come from the public
+[FerrisExplorer-releases](https://github.com/justcommiting/FerrisExplorer-releases/releases) repository;
+v0.3.1 cannot self-update because its feed URL is private, so install v0.3.2 manually once.
 
 ## Plugins
 
