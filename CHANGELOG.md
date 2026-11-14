@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-14
+
 ### Added
 - In-app auto-updater (click to install, signature-verified).
 - Persistent log files and a crash recovery screen.
@@ -73,5 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed directory listing performance and scroll snapping in large folders.
 - Fixed search query parsing bugs and tab routing for background scan results.
 
+[0.3.1]: https://github.com/justcommiting/FerrisExplorer/releases/tag/v0.3.1
 [0.3.0]: https://github.com/justcommiting/FerrisExplorer/releases/tag/v0.3.0
 [0.2.1]: https://github.com/justcommiting/FerrisExplorer/releases/tag/v0.2.1
