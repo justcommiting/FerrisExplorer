@@ -52,6 +52,9 @@ jobs:
       - name: Lint the UI
         run: npm run lint
 
+      - name: Unit tests for the UI
+        run: npm test
+
       - name: Rust formatting
         working-directory: src-tauri
         run: cargo fmt --check
