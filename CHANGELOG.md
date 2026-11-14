@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-14
+
 ### Fixed
 - Downloads and the update feed now come from the public FerrisExplorer-releases repository; v0.3.1 installs must be updated manually once.
 
@@ -78,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed directory listing performance and scroll snapping in large folders.
 - Fixed search query parsing bugs and tab routing for background scan results.
 
+[0.3.2]: https://github.com/justcommiting/FerrisExplorer-releases/releases/tag/v0.3.2
 [0.3.1]: https://github.com/justcommiting/FerrisExplorer-releases/releases/tag/v0.3.1
 [0.3.0]: https://github.com/justcommiting/FerrisExplorer-releases/releases/tag/v0.3.0
 [0.2.1]: https://github.com/justcommiting/FerrisExplorer-releases/releases/tag/v0.2.1
