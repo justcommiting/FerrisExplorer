@@ -1145,6 +1145,49 @@ pub async fn reveal_path(path: PathBuf) -> CmdResult<()> {
     blocking(move || crate::sys::reveal_in_finder(&path).map_err(|e| e.to_string())).await
 }
 
+/// Opens the OS log folder, creating it first so the open never fails on a
+/// fresh install where the logger has not written yet.
+#[tauri::command]
+pub async fn open_log_dir(app: tauri::AppHandle) -> CmdResult<()> {
+    use tauri::Manager;
+    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::desktop::launch_file(&dir)
+    })
+    .await
+}
+
+/// Cap on each frontend-reported string, so a runaway error loop cannot grow
+/// the log without bound.
+const FRONTEND_LOG_CAP: usize = 8 * 1024;
+
+/// Truncates to at most `max` bytes, backing up to a char boundary.
+fn clip_utf8(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+/// Records an error the webview hit (uncaught exception, rejected promise,
+/// render crash). Fire-and-forget: it never fails and never panics.
+#[tauri::command]
+pub fn log_frontend_error(message: String, stack: Option<String>) {
+    let message = clip_utf8(message, FRONTEND_LOG_CAP);
+    match stack {
+        Some(stack) => {
+            let stack = clip_utf8(stack, FRONTEND_LOG_CAP);
+            log::error!(target: "frontend", "{message}\n{stack}");
+        }
+        None => log::error!(target: "frontend", "{message}"),
+    }
+}
+
 #[tauri::command]
 pub async fn open_terminal(dir: PathBuf) -> CmdResult<()> {
     blocking(move || {
@@ -1937,4 +1980,28 @@ pub async fn install_update(
         .await
         .map_err(|e| e.to_string())?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_utf8;
+
+    #[test]
+    fn clip_utf8_keeps_short_strings_whole() {
+        assert_eq!(clip_utf8("boom".into(), 8), "boom");
+        assert_eq!(clip_utf8("boom".into(), 4), "boom");
+    }
+
+    #[test]
+    fn clip_utf8_cuts_at_the_limit() {
+        assert_eq!(clip_utf8("abcdef".into(), 3), "abc");
+    }
+
+    #[test]
+    fn clip_utf8_backs_up_to_a_char_boundary() {
+        // "é" is two bytes, so a cut at byte 1 must back up to 0.
+        assert_eq!(clip_utf8("é".into(), 1), "");
+        // Three-byte char "€" starting at byte 2; cutting at 3 backs up to 2.
+        assert_eq!(clip_utf8("ab€c".into(), 3), "ab");
+    }
 }

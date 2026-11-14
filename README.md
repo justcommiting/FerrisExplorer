@@ -59,6 +59,12 @@ Everything lives in your home directory:
 | `.ferris_explorer_plugins.json` | which plugin files are enabled, by content hash |
 | `plugins/*.toml` in the same folder | plugin manifests, see [Plugins](#plugins) |
 
+Logs go to the OS app-log folder: `~/Library/Logs/dev.ferrisexplorer.app` on macOS,
+`%LOCALAPPDATA%\dev.ferrisexplorer.app\logs` on Windows, `~/.local/share/dev.ferrisexplorer.app/logs`
+on Linux (each file is capped at 5 MB, and only the latest is kept). A crash log is also written to
+`~/.ferris_explorer_crash.log`. The app sends no telemetry; its only network request is the update
+check against GitHub Releases.
+
 Delete moves items to the system Trash (Shift+Delete, or Shift+⌘⌫ on macOS, deletes permanently
 with a confirmation). Undo (⌘Z / Ctrl+Z) reverses renames, new folders, moves, copies, duplicates
 and trashing; Redo (⇧⌘Z / Ctrl+Y) reapplies them. Undo restores trashed items on Windows and

@@ -378,15 +378,15 @@ fn run_index_maintainer(
     match sync_result {
         Ok(Ok(_)) => {}
         Ok(Err(e)) if crate::db::is_corruption(e.as_ref()) => {
-            eprintln!("index is damaged ({e}); moving it aside");
+            log::warn!("index is damaged ({e}); moving it aside");
             if let Err(e) = crate::db::quarantine_index(&db) {
-                eprintln!("could not quarantine damaged index: {e}");
+                log::error!("could not quarantine damaged index: {e}");
             }
             send("Index damaged — use Rebuild Index".into(), false);
             return;
         }
         Ok(Err(e)) => {
-            eprintln!("index sync failed: {e}");
+            log::error!("index sync failed: {e}");
             send("Index sync failed — results may be stale".into(), false);
             return;
         }
@@ -402,13 +402,13 @@ fn run_index_maintainer(
     let mut watcher = match RecommendedWatcher::new(raw_tx, notify::Config::default()) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("index watcher unavailable: {e}");
+            log::warn!("index watcher unavailable: {e}");
             return;
         }
     };
     for root in &roots {
         if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-            eprintln!("index watch {}: {e}", root.display());
+            log::warn!("index watch {}: {e}", root.display());
         }
     }
 

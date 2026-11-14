@@ -43,8 +43,9 @@ fn install_panic_hook() {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let thread = std::thread::current();
+        let detail = info.to_string();
         let entry = format!(
-            "[{when}] thread '{}' panicked: {info}\n{}\n",
+            "[{when}] thread '{}' panicked: {detail}\n{}\n",
             thread.name().unwrap_or("<unnamed>"),
             std::backtrace::Backtrace::capture()
         );
@@ -55,6 +56,12 @@ fn install_panic_hook() {
         {
             let _ = f.write_all(entry.as_bytes());
         }
+        // A panic inside the logger must not escape the hook: a panic in a
+        // panic hook aborts the process. The crash-log write above is the
+        // durable record, so a failed log call is simply dropped.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log::error!("panic: {detail}");
+        }));
         default_hook(info);
     }));
 }
@@ -65,6 +72,24 @@ fn main() {
     let (state, channels) = state::AppState::new();
 
     tauri::Builder::default()
+        // First, so startup logs from the other plugins and setup are captured.
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: None,
+                    }),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                ])
+                .level(if cfg!(debug_assertions) {
+                    log::LevelFilter::Debug
+                } else {
+                    log::LevelFilter::Info
+                })
+                .max_file_size(5_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
@@ -175,6 +200,8 @@ fn main() {
             api::cancel_plugin_preview,
             api::check_for_update,
             api::install_update,
+            api::log_frontend_error,
+            api::open_log_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FerrisExplorer");

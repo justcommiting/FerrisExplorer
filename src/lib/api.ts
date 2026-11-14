@@ -634,6 +634,12 @@ export const api = {
   openTerminal: (dir: string) => invoke<void>('open_terminal', { dir }),
   openInEditor: (path: string) => invoke<void>('open_in_editor', { path }),
 
+  /** Records a webview error in the app log. Callers should swallow failures. */
+  logFrontendError: (message: string, stack?: string) =>
+    invoke<void>('log_frontend_error', { message, stack: stack ?? null }),
+  /** Opens the app log folder in the OS file manager. */
+  openLogDir: () => invoke<void>('open_log_dir'),
+
   renamePath: (path: string, newName: string) => invoke<string>('rename_path', { path, newName }),
   renameBatch: (renames: [string, string][]) => invoke<RenameOutcome>('rename_batch', { renames }),
   createFolder: (dir: string, name: string) => invoke<string>('create_folder', { dir, name }),
