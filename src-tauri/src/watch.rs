@@ -37,7 +37,7 @@ impl DirWatcher {
             let mut watcher = match RecommendedWatcher::new(raw_tx, notify::Config::default()) {
                 Ok(w) => w,
                 Err(e) => {
-                    eprintln!("filesystem watcher unavailable: {e}");
+                    log::warn!("filesystem watcher unavailable: {e}");
                     return;
                 }
             };

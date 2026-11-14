@@ -76,7 +76,7 @@ impl SavedSearchesStore {
     pub fn save(searches: &[SavedSearch]) {
         if let Ok(json) = serde_json::to_string_pretty(searches) {
             if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
-                eprintln!("Failed to save searches: {e}");
+                log::warn!("Failed to save searches: {e}");
             }
         }
     }
@@ -120,7 +120,7 @@ impl SearchHistoryStore {
     fn save(history: &[String]) {
         if let Ok(json) = serde_json::to_string(history) {
             if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
-                eprintln!("Failed to save search history: {e}");
+                log::warn!("Failed to save search history: {e}");
             }
         }
     }
@@ -159,7 +159,7 @@ impl ShellHistoryStore {
         remember(history, command, MAX_SHELL_HISTORY);
         if let Ok(json) = serde_json::to_string(history) {
             if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
-                eprintln!("Failed to save command history: {e}");
+                log::warn!("Failed to save command history: {e}");
             }
         }
     }
@@ -322,7 +322,7 @@ impl FrecencyStore {
         record_visit(&mut entries, path, now);
         if let Ok(json) = serde_json::to_string(&entries) {
             if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
-                eprintln!("Failed to save folder visits: {e}");
+                log::warn!("Failed to save folder visits: {e}");
             }
         }
     }
@@ -351,7 +351,7 @@ impl KeyPrefsStore {
     pub fn save(prefs: &KeyPrefs) {
         if let Ok(json) = serde_json::to_string_pretty(prefs) {
             if let Err(e) = write_atomic(&Self::path(), json.as_bytes()) {
-                eprintln!("Failed to save key preferences: {e}");
+                log::warn!("Failed to save key preferences: {e}");
             }
         }
     }
@@ -508,13 +508,13 @@ impl WorkspacesStore {
         match serde_json::from_slice::<WorkspacesFile>(&bytes) {
             Ok(file) => file,
             Err(e) => {
-                eprintln!("Workspaces file is unreadable ({e}); moving it aside");
+                log::warn!("Workspaces file is unreadable ({e}); moving it aside");
                 let mut moved = path.as_os_str().to_os_string();
                 moved.push(".corrupt");
                 let moved = PathBuf::from(moved);
                 let _ = std::fs::remove_file(&moved);
                 if let Err(e) = std::fs::rename(path, &moved) {
-                    eprintln!("Could not move the workspaces file aside: {e}");
+                    log::error!("Could not move the workspaces file aside: {e}");
                 }
                 WorkspacesFile::default()
             }

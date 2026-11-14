@@ -769,7 +769,7 @@ pub fn open_terminal(dir: &Path) {
         }
     };
     if let Err(e) = result {
-        eprintln!("Failed to open terminal: {e}");
+        log::error!("Failed to open terminal: {e}");
     }
 }
 
