@@ -2,7 +2,9 @@ name: Release
 
 # Push a tag like v0.2.0 (matching "version" in src-tauri/tauri.conf.json), or
 # run this workflow by hand, to build installers for every platform and attach
-# them to a draft GitHub Release. Review the draft, then publish it.
+# them to a draft GitHub Release in this repo. The mirror job also creates a
+# matching draft in justcommiting/FerrisExplorer-releases (the public downloads
+# repo). Review both drafts, then publish both.
 on:
   push:
     tags: ['v*']
@@ -104,9 +106,9 @@ jobs:
             These builds are not code-signed yet: Windows SmartScreen and macOS Gatekeeper will warn
             on first launch. On macOS, right-click the app and choose Open the first time.
 
-            Existing installs (v0.3.1 and later) update themselves from inside the app.
+            Existing installs (v0.3.2 and later) update themselves from inside the app.
 
-            See CHANGELOG.md for what changed: https://github.com/justcommiting/FerrisExplorer/blob/private/CHANGELOG.md
+            Public downloads: https://github.com/justcommiting/FerrisExplorer-releases/releases
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
@@ -144,3 +146,93 @@ jobs:
           cat ../SHA256SUMS.txt
           cd ..
           gh release upload "$TAG" SHA256SUMS.txt --clobber
+
+  mirror:
+    name: Mirror to public releases repo
+    needs: checksums
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download draft assets
+        run: |
+          set -euo pipefail
+          VERSION=$(jq -r '.version' src-tauri/tauri.conf.json)
+          TAG="v$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          rm -rf dist && mkdir dist
+          if ! gh release download "$TAG" --dir dist --pattern '*'; then
+            echo "gh release download failed; falling back to the REST API"
+            release_id=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+            if [ -z "$release_id" ]; then
+              echo "::error::No release found for tag $TAG"
+              exit 1
+            fi
+            gh api "repos/$GH_REPO/releases/$release_id/assets" --paginate --jq '.[] | "\(.id) \(.name)"' |
+              while read -r asset_id asset_name; do
+                gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$asset_id" > "dist/$asset_name"
+              done
+          fi
+          ls -la dist
+
+      - name: Point latest.json at the public repo
+        run: |
+          set -euo pipefail
+          from="https://github.com/$GH_REPO/releases/download/"
+          to="https://github.com/justcommiting/FerrisExplorer-releases/releases/download/"
+          jq --arg from "$from" --arg to "$to" \
+            'walk(if type == "string" and startswith($from) then $to + .[($from | length):] else . end)' \
+            dist/latest.json > dist/latest.json.tmp
+          mv dist/latest.json.tmp dist/latest.json
+          if jq -r '.. | strings' dist/latest.json | grep -F "$from"; then
+            echo "::error::latest.json still points at the private source repo"
+            exit 1
+          fi
+          jq -r '.. | strings | select(startswith("https://"))' dist/latest.json
+
+      - name: Recompute SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Build release notes
+        run: |
+          set -euo pipefail
+          section=$(awk -v h="## [$VERSION]" 'index($0, h) == 1 {f = 1; next} f && /^## \[/ {exit} f' CHANGELOG.md | sed '/./,$!d')
+          if [ -z "$(printf '%s' "$section" | tr -d '[:space:]')" ]; then
+            echo "::error::No non-empty CHANGELOG.md section for $VERSION"
+            exit 1
+          fi
+          {
+            printf '%s\n\n' "$section"
+            cat <<'NOTES'
+          Installers for Windows (.msi / setup .exe), macOS (.dmg) and Linux (.deb / .AppImage / .rpm).
+
+          These builds are not code-signed yet: Windows SmartScreen and macOS Gatekeeper will warn
+          on first launch. On macOS, right-click the app and choose Open the first time.
+
+          Existing installs (v0.3.2 and later) update themselves from inside the app.
+          NOTES
+          } > notes.md
+          cat notes.md
+
+      - name: Create or update the public draft release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          PUBLIC_REPO=justcommiting/FerrisExplorer-releases
+          existing=$(gh api "repos/$PUBLIC_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id" | sed -n '1p')
+          if [ -n "$existing" ]; then
+            gh release upload "$TAG" dist/* --repo "$PUBLIC_REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$PUBLIC_REPO" --target main \
+              --title "FerrisExplorer $TAG" --notes-file notes.md --draft
+          fi

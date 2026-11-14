@@ -31,7 +31,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyRkY0QTIzNDlDOEQ3OTYKUldTVzE4aEpJMHIvRXIwbTdtK2Q5UFJEZmRVaDdDVHVkOUNGOWU4bjhwTGt2NEc4WGx6WUVtZU0K",
       "endpoints": [
-        "https://github.com/justcommiting/FerrisExplorer/releases/latest/download/latest.json"
+        "https://github.com/justcommiting/FerrisExplorer-releases/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
