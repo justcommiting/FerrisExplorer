@@ -1052,6 +1052,7 @@ mod tests {
         "trailing\\",
     ];
 
+    #[cfg(unix)]
     fn posix_round_trip(name: &str) {
         let quoted = quote_posix(name);
         let out = Command::new("/bin/sh")
@@ -1292,6 +1293,7 @@ mod tests {
     }
 
     /// Runs `commands` with a collector and returns every event.
+    #[cfg(unix)]
     fn run_collect(commands: &[&str], stop_on_error: bool) -> (Arc<ShellRun>, Vec<ShellEvent>) {
         let dir = TempDir::new("shell_run");
         let run = Arc::new(ShellRun::new(7));
@@ -1303,6 +1305,7 @@ mod tests {
         (run, events)
     }
 
+    #[cfg(unix)]
     fn all_lines(events: &[ShellEvent]) -> Vec<(bool, String)> {
         events
             .iter()
@@ -1315,6 +1318,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn exits(events: &[ShellEvent]) -> Vec<Option<i32>> {
         events
             .iter()
