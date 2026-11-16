@@ -10,7 +10,7 @@ import { useExplorer } from '@/store/explorer'
 
 const GLYPH = { copy: Copy, move: MoveRight, delete: Trash2, duplicate: CopyPlus, compress: Archive, extract: PackageOpen }
 
-export function opPercent(op: OpProgress): number {
+function opPercent(op: OpProgress): number {
   if (op.done && !op.error) return 100
   const f = op.bytes_total ? op.bytes_done / op.bytes_total : op.files_total ? op.files_done / op.files_total : 0
   return Math.round(Math.min(1, f) * 100)
