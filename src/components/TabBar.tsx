@@ -27,7 +27,7 @@ interface DragState {
   y: number
   /** Insertion point among the tabs (0..n), when over the tab strip. */
   over: number | null
-  /** The pointer has left the window: dropping tears the tab off. */
+  /** The pointer has left the tab strip: dropping tears the tab off. */
   outside: boolean
 }
 
@@ -79,8 +79,11 @@ export function TabBar() {
     if (!p) return
     if (!p.dragging && Math.hypot(e.clientX - p.x, e.clientY - p.y) < DRAG_THRESHOLD) return
     p.dragging = true
-    const outside = e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight
-    setDrag({ id: p.id, x: e.clientX, y: e.clientY, over: outside ? null : insertionPoint(e.clientX, e.clientY), outside })
+    const outsideWindow =
+      e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight
+    const over = outsideWindow ? null : insertionPoint(e.clientX, e.clientY)
+    // Pulling the tab off the strip is enough to tear it off; no need to reach the window edge.
+    setDrag({ id: p.id, x: e.clientX, y: e.clientY, over, outside: over === null })
   }
 
   const finish = async (e: React.PointerEvent) => {
