@@ -485,41 +485,28 @@ restored it, confirmed green. Also rebuilt and drove the real app end to end
 
 ---
 
-## Remaining findings (not fixed)
+## Remaining findings
 
-Nothing here is a regression from this work; all of it predates it.
+Reviewed 2026-11-16 against the Tauri/React app. The six findings that were
+listed here came from the earlier egui version and are all resolved or gone:
 
-1. **Navigation still blocks the UI thread.** Iteration 3 made it ~8× cheaper
-   (~13 ms for a 10,000-entry local directory), but a slow or network mount
-   will still stall the window. The fix is to load in the background behind a
-   loading state. That needs a loader handle on `Tab` — `Tab` must stay
-   `Clone` for detached viewports, so an mpsc `Sender` rather than a
-   `Receiver` — plus routing by `TabId`, which iteration 4 already put in
-   place.
+1. Navigation blocking the UI: listings stream from the blocking pool
+   (`api::list_dir_stream`, `listing-chunk`).
+2. Re-sorting every frame: `FileList` and `ColumnView` memoise the sort.
+3. Eager folder sizing: only visible rows are sized unless sorting by size
+   (`sizeRequests` in `src/lib/listing.ts`).
+4. Unreadable folder shown as empty: `tab.listingError` renders "Can't read
+   this folder" (`FileList.tsx`).
+5. Unbounded `dir_sizes`: the store prunes sizes (`pruneSizes`).
+6. `update_node_size` and `search_service.rs` no longer exist.
 
-2. ~~`show_file_list` clones the display vector every frame.~~ Fixed in
-   iteration 8: it now sorts borrowed references instead of cloning. The list
-   is still fully re-sorted every frame rather than cached and invalidated on
-   change, which would be the next step if profiling shows the sort itself
-   (rather than the clone) mattering at very large directory sizes.
+Fixed in the same review: favorites, saved searches, search and shell
+history, frecency, key prefs and plugin trust read an unparsable file as
+empty, and the next save overwrote it. They now share `load_json` /
+`move_aside` in `persistence.rs`, which keeps the file as `<name>.corrupt`,
+as the workspaces store already did.
 
-3. **Sizing every directory in a listing is eager.** `queue_dir_sizes` covers
-   the whole listing so sort-by-size settles, which means browsing into a
-   large folder still queues a recursive walk per subdirectory. Bounded by the
-   pool, so it no longer harms responsiveness, but it is real I/O. Could be
-   made lazy (visible rows only) *except* when sorting by size.
-
-4. **`Tab::refresh` swallows the listing error** (`unwrap_or_default()`), so a
-   directory that cannot be read is indistinguishable from an empty one — the
-   UI says "This folder is empty." `list_dir` returns a proper error; the call
-   site just drops it.
-
-5. **`dir_sizes` grows without bound** as you browse; entries are only removed
-   on delete. A long session accumulates one entry per directory ever seen.
-
-6. Minor: `update_node_size` takes `&PathBuf` rather than `&Path`;
-   `search_service.rs` is entirely `#[allow(dead_code)]` and unused — either
-   wire it up or delete it.
+No open findings.
 
 ## Performance
 

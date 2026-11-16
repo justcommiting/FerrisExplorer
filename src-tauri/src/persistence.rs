@@ -15,6 +15,28 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// Move a settings file that does not parse aside as `<name>.corrupt`
+/// (replacing an older backup), so the next save can't destroy what it held.
+fn move_aside(path: &Path, err: impl std::fmt::Display) {
+    log::warn!("{} is unreadable ({err}); moving it aside", path.display());
+    let mut moved = path.as_os_str().to_os_string();
+    moved.push(".corrupt");
+    let moved = PathBuf::from(moved);
+    let _ = std::fs::remove_file(&moved);
+    if let Err(e) = std::fs::rename(path, &moved) {
+        log::error!("Could not move {} aside: {e}", path.display());
+    }
+}
+
+/// Read a JSON settings file. A missing file is `None`; one that does not
+/// parse is moved aside (see `move_aside`) and is also `None`.
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| move_aside(path, e))
+        .ok()
+}
+
 const MAX_SEARCH_HISTORY: usize = 30;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -55,21 +77,26 @@ impl SavedSearchesStore {
     }
 
     pub fn load() -> Vec<SavedSearch> {
-        let Some(raw) = std::fs::read_to_string(Self::path()).ok() else {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Vec<SavedSearch> {
+        let Ok(raw) = std::fs::read(path) else {
             return Self::defaults();
         };
-        if let Ok(v) = serde_json::from_str::<Vec<SavedSearch>>(&raw) {
+        if let Ok(v) = serde_json::from_slice::<Vec<SavedSearch>>(&raw) {
             if v.is_empty() {
                 return Self::defaults();
             }
             return v;
         }
-        if let Ok(v) = serde_json::from_str::<Vec<String>>(&raw) {
+        if let Ok(v) = serde_json::from_slice::<Vec<String>>(&raw) {
             return v
                 .into_iter()
                 .map(|q| SavedSearch::new(q.clone(), q))
                 .collect();
         }
+        move_aside(path, "not a list of saved searches");
         Self::defaults()
     }
 
@@ -90,10 +117,7 @@ impl FavoritesStore {
     }
 
     pub fn load() -> Vec<PathBuf> {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        load_json(&Self::path()).unwrap_or_default()
     }
 
     pub fn save(paths: &[PathBuf]) {
@@ -111,10 +135,7 @@ impl SearchHistoryStore {
     }
 
     pub fn load() -> Vec<String> {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        load_json(&Self::path()).unwrap_or_default()
     }
 
     fn save(history: &[String]) {
@@ -149,10 +170,7 @@ impl ShellHistoryStore {
     }
 
     pub fn load() -> Vec<String> {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        load_json(&Self::path()).unwrap_or_default()
     }
 
     pub fn push(history: &mut Vec<String>, command: String) {
@@ -239,23 +257,23 @@ pub fn record_visit(entries: &mut Vec<FrecencyEntry>, path: &str, now: u64) {
     }
 }
 
-/// Read the frecency file. A missing or unreadable file is empty, and a file
-/// written before entries had counts or times is read as one visit each.
-pub fn parse_frecency(raw: &str) -> Vec<FrecencyEntry> {
-    if let Ok(v) = serde_json::from_str::<Vec<FrecencyEntry>>(raw) {
-        return v;
+/// Read the frecency file; `None` if it does not parse. A file written before
+/// entries had counts or times is read as one visit each.
+pub fn parse_frecency(raw: &[u8]) -> Option<Vec<FrecencyEntry>> {
+    if let Ok(v) = serde_json::from_slice::<Vec<FrecencyEntry>>(raw) {
+        return Some(v);
     }
-    if let Ok(paths) = serde_json::from_str::<Vec<String>>(raw) {
-        return paths
+    let paths = serde_json::from_slice::<Vec<String>>(raw).ok()?;
+    Some(
+        paths
             .into_iter()
             .map(|path| FrecencyEntry {
                 path,
                 count: 1.0,
                 last: 0,
             })
-            .collect();
-    }
-    Vec::new()
+            .collect(),
+    )
 }
 
 /// zoxide-style match: each fragment must appear in the path, in order, and
@@ -312,9 +330,14 @@ impl FrecencyStore {
     }
 
     pub fn load() -> Vec<FrecencyEntry> {
-        std::fs::read_to_string(Self::path())
-            .map(|raw| parse_frecency(&raw))
-            .unwrap_or_default()
+        let path = Self::path();
+        let Ok(raw) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        parse_frecency(&raw).unwrap_or_else(|| {
+            move_aside(&path, "not a list of folder visits");
+            Vec::new()
+        })
     }
 
     pub fn record(path: &str, now: u64) {
@@ -343,9 +366,7 @@ impl KeyPrefsStore {
     }
 
     pub fn load() -> KeyPrefs {
-        std::fs::read_to_string(Self::path())
-            .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
-            .unwrap_or_default()
+        load_json(&Self::path()).unwrap_or_default()
     }
 
     pub fn save(prefs: &KeyPrefs) {
@@ -502,23 +523,7 @@ impl WorkspacesStore {
     /// A missing file is empty. A file that does not parse is moved aside as
     /// `<name>.corrupt` and read as empty, so the evidence is kept.
     pub fn load_from(path: &Path) -> WorkspacesFile {
-        let Ok(bytes) = std::fs::read(path) else {
-            return WorkspacesFile::default();
-        };
-        match serde_json::from_slice::<WorkspacesFile>(&bytes) {
-            Ok(file) => file,
-            Err(e) => {
-                log::warn!("Workspaces file is unreadable ({e}); moving it aside");
-                let mut moved = path.as_os_str().to_os_string();
-                moved.push(".corrupt");
-                let moved = PathBuf::from(moved);
-                let _ = std::fs::remove_file(&moved);
-                if let Err(e) = std::fs::rename(path, &moved) {
-                    log::error!("Could not move the workspaces file aside: {e}");
-                }
-                WorkspacesFile::default()
-            }
-        }
+        load_json(path).unwrap_or_default()
     }
 
     /// Apply `change` to the stored file and write it back.
@@ -564,10 +569,7 @@ impl PluginTrustStore {
 
     /// A missing or unreadable file means nothing is enabled.
     pub fn load_from(path: &Path) -> PluginTrust {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default()
+        load_json(path).unwrap_or_default()
     }
 
     pub fn save(trust: &PluginTrust) -> std::io::Result<()> {
@@ -746,13 +748,32 @@ mod tests {
 
     #[test]
     fn missing_or_garbage_frecency_file_is_empty() {
-        assert!(parse_frecency("").is_empty());
-        assert!(parse_frecency("{not json").is_empty());
+        assert!(parse_frecency(b"").is_none());
+        assert!(parse_frecency(b"{not json").is_none());
+        assert_eq!(parse_frecency(b"[]"), Some(vec![]));
+    }
+
+    #[test]
+    fn unparsable_saved_searches_are_kept_as_backup() {
+        let tmp = crate::testutil::TempDir::new("ss_corrupt");
+        let path = tmp.file("searches.json", b"{ not json");
+        assert_eq!(
+            SavedSearchesStore::load_from(&path),
+            SavedSearchesStore::defaults()
+        );
+        assert!(!path.exists());
+        let backup = tmp.path().join("searches.json.corrupt");
+        assert_eq!(std::fs::read(backup).unwrap(), b"{ not json");
+
+        // The old format of bare queries still loads and is left in place.
+        std::fs::write(&path, br#"["ext:rs"]"#).unwrap();
+        assert_eq!(SavedSearchesStore::load_from(&path)[0].query, "ext:rs");
+        assert!(path.exists());
     }
 
     #[test]
     fn old_frecency_file_of_bare_paths_loads_as_one_visit_each() {
-        let e = parse_frecency(r#"["/a","/b"]"#);
+        let e = parse_frecency(br#"["/a","/b"]"#).unwrap();
         assert_eq!(e.len(), 2);
         assert_eq!(
             e[0],
@@ -766,7 +787,7 @@ mod tests {
 
     #[test]
     fn frecency_entry_missing_fields_takes_defaults() {
-        let e = parse_frecency(r#"[{"path":"/a"}]"#);
+        let e = parse_frecency(br#"[{"path":"/a"}]"#).unwrap();
         assert_eq!(
             e,
             vec![FrecencyEntry {
