@@ -432,10 +432,10 @@ export function DetailsPanel() {
           </div>
           <Meta
             rows={[
-              ['Path', <span className="font-mono text-[11.5px]">{tab.dir}</span>],
+              ['Path', <span key="v" className="font-mono text-[11.5px]">{tab.dir}</span>],
               ...(tab.git
                 ? ([
-                    ['Branch', <span className="inline-flex items-center gap-1 font-mono"><GitBranch className="size-3" />{tab.git.branch}</span>, 'text-git-modified'],
+                    ['Branch', <span key="v" className="inline-flex items-center gap-1 font-mono"><GitBranch className="size-3" />{tab.git.branch}</span>, 'text-git-modified'],
                     ['Changes', String(Object.values(tab.git.marks).filter((m) => m !== 'I').length)],
                   ] as [string, React.ReactNode, string?][])
                 : []),
@@ -473,11 +473,11 @@ export function DetailsPanel() {
                 ['Modified', formatFullDate(n.modified_at)],
                 ['Created', formatFullDate(n.created_at)],
                 ...(mark ? ([['Git', GIT_LABEL[mark]?.[0] ?? mark, GIT_LABEL[mark]?.[1]]] as [string, React.ReactNode, string?][]) : []),
-                ['Access', <span className="font-mono">{n.readonly ? 'read-only' : 'read/write'}</span>],
+                ['Access', <span key="v" className="font-mono">{n.readonly ? 'read-only' : 'read/write'}</span>],
                 ...(n.is_dir && typeof size !== 'number' && size !== 'pending'
-                  ? ([['Size', <button className="text-primary hover:underline" onClick={() => calculateDirSizes([n.path])}>Calculate</button>]] as [string, React.ReactNode, string?][])
+                  ? ([['Size', <button key="v" className="text-primary hover:underline" onClick={() => calculateDirSizes([n.path])}>Calculate</button>]] as [string, React.ReactNode, string?][])
                   : []),
-                ['Path', <span className="font-mono text-[11.5px]">{n.path}</span>],
+                ['Path', <span key="v" className="font-mono text-[11.5px]">{n.path}</span>],
               ]}
             />
             {!n.is_dir && (blame && tab.git ? <BlameView key={n.path} path={n.path} /> : <PreviewView key={n.path} path={n.path} />)}

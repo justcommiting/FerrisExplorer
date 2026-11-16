@@ -36,7 +36,7 @@ function worst(row: number[], side: number): number {
   return Math.max((s2 * max) / sum2, sum2 / (s2 * min))
 }
 
-export function squarify<T>(items: T[], sizeOf: (t: T) => number, box: Rect): Placed<T>[] {
+function squarify<T>(items: T[], sizeOf: (t: T) => number, box: Rect): Placed<T>[] {
   const total = items.reduce((a, t) => a + sizeOf(t), 0)
   if (!total || box.w <= 0 || box.h <= 0) return []
   const scale = (box.w * box.h) / total
@@ -342,13 +342,20 @@ export function SpaceUsage() {
     setLoading(false)
   }, [])
 
+  const [wasOpen, setWasOpen] = useState(open)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) setTrail([])
+    else setData(null)
+  }
+
   useEffect(() => {
     if (open) {
-      setTrail([])
+      // Starting the scan is the external sync; its loading flag must flip with it.
+      // oxlint-disable-next-line react/set-state-in-effect
       void load(useExplorer.getState().activeTab().dir ?? home)
     } else {
       void api.cancelSpaceScan()
-      setData(null)
     }
   }, [open, load, home])
 

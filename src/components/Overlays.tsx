@@ -221,22 +221,23 @@ export function QuickOpen() {
   const [results, setResults] = useState<VNode[]>([])
   const [loading, setLoading] = useState(false)
   const gen = useRef(0)
+  const [wasOpen, setWasOpen] = useState(open)
+
+  const onQuery = (q: string) => {
+    setQuery(q)
+    setLoading(!!q.trim())
+    if (!q.trim()) setResults([])
+  }
+
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (!open) onQuery('')
+  }
 
   useEffect(() => {
-    if (!open) {
-      setQuery('')
-      setResults([])
-    }
-  }, [open])
-
-  useEffect(() => {
+    // Bumping gen also drops any in-flight search for an older query.
     const g = ++gen.current
-    if (!query.trim()) {
-      setResults([])
-      setLoading(false)
-      return
-    }
-    setLoading(true)
+    if (!query.trim()) return
     const t = setTimeout(() => {
       api
         .quickSearch(query)
@@ -271,7 +272,7 @@ export function QuickOpen() {
     >
       {/* Results are already ranked by Rust, so cmdk must not re-filter. */}
       <Command shouldFilter={false}>
-      <CommandInput placeholder={indexExists ? 'Go to file or folder anywhere…' : 'Build the index first (sidebar ↙)'} value={query} onValueChange={setQuery} />
+      <CommandInput placeholder={indexExists ? 'Go to file or folder anywhere…' : 'Build the index first (sidebar ↙)'} value={query} onValueChange={onQuery} />
       <CommandList className="max-h-[26rem]">
         {query && !loading && <CommandEmpty>No indexed matches.</CommandEmpty>}
         {loading && results.length === 0 && (
@@ -311,10 +312,15 @@ export function PromptDialog() {
   const submitPrompt = useExplorer((s) => s.submitPrompt)
   const [value, setValue] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const [shownPrompt, setShownPrompt] = useState(prompt)
+
+  if (prompt !== shownPrompt) {
+    setShownPrompt(prompt)
+    if (prompt) setValue(prompt.initial)
+  }
 
   useEffect(() => {
     if (!prompt) return
-    setValue(prompt.initial)
     // Select the stem only, so typing replaces the name but keeps the extension.
     setTimeout(() => {
       const el = inputRef.current
@@ -568,10 +574,15 @@ export function DeleteDialog() {
   const [busy, setBusy] = useState(false)
   const [summary, setSummary] = useState<DeleteSummary | null>(null)
   const [typed, setTyped] = useState('')
+  const [shownPaths, setShownPaths] = useState(paths)
 
-  useEffect(() => {
+  if (paths !== shownPaths) {
+    setShownPaths(paths)
     setSummary(null)
     setTyped('')
+  }
+
+  useEffect(() => {
     if (!paths) return
     let live = true
     api
