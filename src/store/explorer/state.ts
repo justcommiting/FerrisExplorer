@@ -1,0 +1,36 @@
+import type { AppState } from './app'
+import type { TabsState } from './tabs'
+import type { TransferState } from './transfer'
+import type { ListingState } from './listing'
+import type { SearchState } from './search'
+import type { OpsState } from './ops'
+import type { UndoState } from './undo'
+import type { GitState } from './git'
+import type { PluginsState } from './plugins'
+import type { ShellState } from './shell'
+import type { DuplicatesState } from './duplicates'
+import type { CompareState } from './compare'
+import type { SpaceState } from './space'
+import type { WorkspaceState } from './workspace'
+import type { SettingsState } from './settings'
+import type { AppActions } from './app'
+import type { TabsActions } from './tabs'
+import type { NavActions } from './nav'
+import type { WindowsActions } from './windows'
+import type { TransferActions } from './transfer'
+import type { ListingActions } from './listing'
+import type { SearchActions } from './search'
+import type { OpsActions } from './ops'
+import type { UndoActions } from './undo'
+import type { GitActions } from './git'
+import type { ShellActions } from './shell'
+import type { DuplicatesActions } from './duplicates'
+import type { CompareActions } from './compare'
+import type { WorkspaceActions } from './workspace'
+import type { SettingsActions } from './settings'
+
+/** Every slice's state, composed into the one store. */
+export interface State extends AppState, TabsState, TransferState, ListingState, SearchState, OpsState, UndoState, GitState, PluginsState, ShellState, DuplicatesState, CompareState, SpaceState, WorkspaceState, SettingsState {}
+
+/** Every slice's actions, composed into the one store. */
+export interface Actions extends AppActions, TabsActions, NavActions, WindowsActions, TransferActions, ListingActions, SearchActions, OpsActions, UndoActions, GitActions, ShellActions, DuplicatesActions, CompareActions, WorkspaceActions, SettingsActions {}
